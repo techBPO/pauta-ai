@@ -1,0 +1,14 @@
+node_modules/
+dist/
+target/
+.turbo/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+*.wav
+*.pcm
+models/
+.DS_Store
+Thumbs.db
