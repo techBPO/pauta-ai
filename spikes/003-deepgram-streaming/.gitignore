@@ -1,0 +1,4 @@
+# Gerados pelos scripts ou pela execução; nunca no Git.
+/data/
+/out/
+/target/

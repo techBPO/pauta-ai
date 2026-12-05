@@ -1,0 +1,21 @@
+Bom dia a todos. Vamos começar a reunião semanal de acompanhamento do projeto. A pauta de hoje tem quatro itens: o status da entrega do aplicativo, o orçamento do trimestre, a migração do servidor e os próximos passos com o cliente.
+
+Começando pelo primeiro item. A equipe de desenvolvimento terminou a tela de cadastro na semana passada e os testes automatizados estão passando. Ainda falta revisar a tela de pagamento, que teve dois problemas apontados pelo time de qualidade. O primeiro é que o botão de confirmar fica desabilitado quando o usuário volta para a etapa anterior. O segundo é que a mensagem de erro aparece em inglês para quem usa o celular em português. A previsão é corrigir os dois até quinta-feira.
+
+Alguém tem dúvida sobre esse item? Não? Então seguimos.
+
+O segundo item é o orçamento. Neste trimestre gastamos cerca de oitenta por cento do valor previsto, principalmente com servidores e licenças. A recomendação do financeiro é revisar os contratos de licença antes de renovar, porque alguns serviços estão subutilizados. Ficou combinado que a gerente de operações vai levantar a lista de assinaturas ativas e trazer uma proposta de corte na próxima reunião.
+
+Também precisamos decidir se vamos contratar mais uma pessoa para o suporte. O volume de chamados cresceu bastante depois do lançamento da nova versão, e o tempo médio de resposta passou de quatro para nove horas. A decisão foi abrir a vaga ainda este mês, com início previsto para o mês que vem.
+
+Passando para o terceiro item, a migração do servidor. O plano é mover o banco de dados para a nova infraestrutura em uma janela de manutenção no sábado de madrugada. Antes disso, vamos fazer um ensaio completo no ambiente de homologação na quarta-feira. Se o ensaio falhar, a migração fica adiada para a semana seguinte. O responsável técnico pediu que todos evitem subir alterações no banco durante a semana da migração.
+
+Um risco que apareceu é a dependência de uma biblioteca antiga que não tem mais suporte. Se ela quebrar na nova versão do sistema operacional, teremos que reescrever o módulo de relatórios. A equipe vai investigar isso nos próximos dias e avisar no canal do projeto.
+
+Agora o último item, os próximos passos com o cliente. O cliente pediu uma demonstração da versão nova no fim do mês. Ele também quer entender melhor como funciona a exportação de relatórios em planilha e se é possível integrar com o sistema de contabilidade que eles já usam. Combinamos de preparar uma apresentação curta, de no máximo vinte minutos, focada nas funcionalidades que mais interessam a eles.
+
+Além disso, o cliente comentou que alguns usuários reclamaram da lentidão na busca. Precisamos medir o tempo das consultas e ver se vale a pena criar um índice novo. Ninguém assumiu essa tarefa ainda, então ela fica em aberto para a próxima reunião.
+
+Para resumir as decisões de hoje: corrigir os dois problemas da tela de pagamento até quinta-feira, abrir a vaga de suporte ainda este mês, fazer o ensaio da migração na quarta-feira e preparar a demonstração para o cliente no fim do mês. As pendências são a lista de assinaturas, a investigação da biblioteca antiga e a análise da lentidão na busca.
+
+Mais alguma coisa antes de encerrar? Então é isso. Obrigado a todos e até a próxima semana.
