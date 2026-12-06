@@ -1,6 +1,6 @@
 import type { DeepgramRegion, SttProvider } from "@pauta/shared";
 
-export const MAX_DEEPGRAM_RECOVERY_RATE = 1.25;
+export const MAX_DEEPGRAM_RECOVERY_RATE = 1.2;
 
 export interface DeepgramConfig {
   region: DeepgramRegion;
@@ -52,6 +52,12 @@ export function buildDeepgramListenUrl(config: DeepgramConfig): string {
     throw new Error(
       `recoveryRate inválido (${config.recoveryRate}): deve estar entre 1.0 e ${MAX_DEEPGRAM_RECOVERY_RATE}`,
     );
+  }
+  if (!Number.isFinite(config.endpointingMs) || config.endpointingMs < 0) {
+    throw new Error(`endpointingMs inválido: ${config.endpointingMs}`);
+  }
+  if (!Number.isFinite(config.utteranceEndMs) || config.utteranceEndMs < 0) {
+    throw new Error(`utteranceEndMs inválido: ${config.utteranceEndMs}`);
   }
 
   const base = REGION_ENDPOINTS[config.region];

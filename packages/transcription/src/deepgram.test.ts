@@ -9,12 +9,13 @@ import {
 } from "./index.ts";
 
 describe("Deepgram Nova-3 contracts (Spec 003)", () => {
-  it("gera configuração padrão com mipOptOut=true, região us, multicanal e recoveryRate <= 1.25", () => {
+  it("gera configuração padrão com mipOptOut=true, região us, multicanal e recoveryRate <= 1.2", () => {
     const cfg = createDefaultDeepgramConfig();
     expect(cfg.region).toBe("us");
     expect(cfg.mipOptOut).toBe(true);
     expect(cfg.multichannel).toBe(true);
     expect(cfg.diarize).toBe(false);
+    expect(MAX_DEEPGRAM_RECOVERY_RATE).toBe(1.2);
     expect(cfg.recoveryRate).toBeLessThanOrEqual(MAX_DEEPGRAM_RECOVERY_RATE);
   });
 
@@ -44,13 +45,51 @@ describe("Deepgram Nova-3 contracts (Spec 003)", () => {
     expect(parsedEu.searchParams.get("diarize")).toBeNull();
   });
 
-  it("rejeita recoveryRate acima do limite documentado da Deepgram (1.25x)", () => {
-    expect(() =>
-      buildDeepgramListenUrl({
-        ...createDefaultDeepgramConfig(),
-        recoveryRate: 1.5,
-      }),
-    ).toThrow();
+  it("rejeita recoveryRate acima do limite da spec (1.2x) e parâmetros numéricos não finitos", () => {
+    for (const recoveryRate of [
+      0.99,
+      1.21,
+      1.25,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      expect(() =>
+        buildDeepgramListenUrl({
+          ...createDefaultDeepgramConfig(),
+          recoveryRate,
+        }),
+      ).toThrow();
+    }
+
+    for (const endpointingMs of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -10,
+    ]) {
+      expect(() =>
+        buildDeepgramListenUrl({
+          ...createDefaultDeepgramConfig(),
+          endpointingMs,
+        }),
+      ).toThrow();
+    }
+
+    for (const utteranceEndMs of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -100,
+    ]) {
+      expect(() =>
+        buildDeepgramListenUrl({
+          ...createDefaultDeepgramConfig(),
+          utteranceEndMs,
+        }),
+      ).toThrow();
+    }
   });
 
   it("INV-04: bloqueia acesso à nuvem quando o provedor escolhido é local_whisper", () => {
@@ -63,6 +102,8 @@ describe("Deepgram Nova-3 contracts (Spec 003)", () => {
     expect(calculateBillableDurationMs(60_000, 1)).toBe(60_000);
     expect(calculateBillableDurationMs(0, 2)).toBe(0);
     expect(() => calculateBillableDurationMs(Number.NaN, 2)).toThrow();
+    expect(() => calculateBillableDurationMs(Number.POSITIVE_INFINITY, 2)).toThrow();
+    expect(() => calculateBillableDurationMs(Number.NEGATIVE_INFINITY, 2)).toThrow();
     expect(() => calculateBillableDurationMs(-100, 2)).toThrow();
   });
 
@@ -72,7 +113,7 @@ describe("Deepgram Nova-3 contracts (Spec 003)", () => {
         fc.constantFrom("us" as const, "eu" as const),
         fc.boolean(),
         fc.boolean(),
-        fc.double({ min: 1.0, max: 1.25, noNaN: true }),
+        fc.double({ min: 1.0, max: 1.2, noNaN: true }),
         (region, diarize, multichannel, recoveryRate) => {
           const url = buildDeepgramListenUrl({
             ...createDefaultDeepgramConfig(),
@@ -90,6 +131,29 @@ describe("Deepgram Nova-3 contracts (Spec 003)", () => {
           if (diarize) {
             expect(parsed.searchParams.get("diarize_model")).toBe("latest");
           }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("propriedade: qualquer recoveryRate fora de [1.0, 1.2] é rejeitado", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.double({ max: 0.999_999, noNaN: true }),
+          fc.double({ min: 1.200_001, noNaN: true }),
+          fc.constant(Number.NaN),
+          fc.constant(Number.POSITIVE_INFINITY),
+          fc.constant(Number.NEGATIVE_INFINITY),
+        ),
+        (recoveryRate) => {
+          expect(() =>
+            buildDeepgramListenUrl({
+              ...createDefaultDeepgramConfig(),
+              recoveryRate,
+            }),
+          ).toThrow();
         },
       ),
       { numRuns: 100 },
