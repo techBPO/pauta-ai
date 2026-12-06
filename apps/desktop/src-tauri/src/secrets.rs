@@ -167,7 +167,7 @@ impl SecretStore for MemorySecretStore {
 #[cfg(windows)]
 pub struct WindowsCredentialStore {
     target_name: String,
-    codex_target_name: String,
+    codex: ChunkedSlotStore<WinCredBlobBackend>,
 }
 
 #[cfg(windows)]
@@ -193,7 +193,6 @@ pub fn split_credential_chunks(bytes: &[u8]) -> Result<Vec<&[u8]>, SecretError> 
     Ok(chunks)
 }
 
-#[cfg(windows)]
 fn parse_v2_header(raw: &str) -> Option<(u8, usize)> {
     let rest = raw.strip_prefix("v2:")?;
     let (slot_str, count_str) = rest.split_once(':')?;
@@ -208,7 +207,6 @@ fn parse_v2_header(raw: &str) -> Option<(u8, usize)> {
     Some((slot, count))
 }
 
-#[cfg(windows)]
 fn zero_bytes(buf: &mut [u8]) {
     for b in buf {
         unsafe {
@@ -217,12 +215,273 @@ fn zero_bytes(buf: &mut [u8]) {
     }
 }
 
+/// Backend de blobs chave-valor (abstrai o Credential Manager para permitir property tests de atomicidade/rollback).
+pub trait BlobBackend: Send {
+    fn write_blob(&mut self, target_name: &str, bytes: &[u8]) -> Result<(), SecretError>;
+    fn read_bytes(&self, target_name: &str) -> Result<Option<Vec<u8>>, SecretError>;
+    fn delete_target(&mut self, target_name: &str) -> Result<(), SecretError>;
+}
+
+/// Armazenamento atômico em 2 slots alternados (`#s0` / `#s1`), serializado por `Mutex` contra corridas.
+pub struct ChunkedSlotStore<B: BlobBackend> {
+    base_target: String,
+    backend: Mutex<B>,
+}
+
+impl<B: BlobBackend> ChunkedSlotStore<B> {
+    pub fn new(base_target: impl Into<String>, backend: B) -> Self {
+        Self {
+            base_target: base_target.into(),
+            backend: Mutex::new(backend),
+        }
+    }
+
+    fn read_string_locked(backend: &B, target_name: &str) -> Result<Option<String>, SecretError> {
+        let Some(mut bytes) = backend.read_bytes(target_name)? else {
+            return Ok(None);
+        };
+        let parsed = std::str::from_utf8(&bytes)
+            .map(str::to_owned)
+            .map_err(|_| SecretError::VaultUnavailable);
+        zero_bytes(&mut bytes);
+        parsed.map(Some)
+    }
+
+    pub fn set(&self, creds: &CodexCredentials) -> Result<(), SecretError> {
+        if creds.access_token.trim().is_empty() {
+            return Err(SecretError::InvalidSecret);
+        }
+        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prev_header = Self::read_string_locked(&backend, &self.base_target)?;
+        let active_slot = prev_header
+            .as_deref()
+            .and_then(|h| parse_v2_header(h.trim()))
+            .map(|(slot, _)| slot);
+        let next_slot: u8 = match active_slot {
+            Some(0) => 1,
+            _ => 0,
+        };
+
+        let mut json = serde_json::to_string(creds).map_err(|_| SecretError::InvalidSecret)?;
+        let write_res = match split_credential_chunks(json.as_bytes()) {
+            Err(err) => Err(err),
+            Ok(chunks) => {
+                let mut written = 0usize;
+                let mut stage_res = Ok(());
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    let target = format!("{}#s{}#{idx}", self.base_target, next_slot);
+                    if let Err(err) = backend.write_blob(&target, chunk) {
+                        stage_res = Err(err);
+                        break;
+                    }
+                    written += 1;
+                }
+
+                if let Err(write_err) = stage_res {
+                    let mut final_err = write_err;
+                    for idx in 0..written {
+                        let target = format!("{}#s{}#{idx}", self.base_target, next_slot);
+                        if let Err(del_err) = backend.delete_target(&target) {
+                            final_err = del_err;
+                        }
+                    }
+                    Err(final_err)
+                } else {
+                    let new_header = format!("v2:{next_slot}:{}", chunks.len());
+                    match backend.write_blob(&self.base_target, new_header.as_bytes()) {
+                        Err(hdr_err) => {
+                            let mut final_err = hdr_err;
+                            for idx in 0..written {
+                                let target = format!("{}#s{}#{idx}", self.base_target, next_slot);
+                                if let Err(del_err) = backend.delete_target(&target) {
+                                    final_err = del_err;
+                                }
+                            }
+                            Err(final_err)
+                        }
+                        Ok(()) => {
+                            let mut cleanup_err: Option<SecretError> = None;
+                            let inactive_slot = 1 - next_slot;
+                            for idx in chunks.len()..CRED_MAX_CHUNKS {
+                                let target = format!("{}#s{}#{idx}", self.base_target, next_slot);
+                                if let Err(err) = backend.delete_target(&target)
+                                    && cleanup_err.is_none()
+                                {
+                                    cleanup_err = Some(err);
+                                }
+                            }
+                            for idx in 0..CRED_MAX_CHUNKS {
+                                let inactive_target =
+                                    format!("{}#s{}#{idx}", self.base_target, inactive_slot);
+                                if let Err(err) = backend.delete_target(&inactive_target)
+                                    && cleanup_err.is_none()
+                                {
+                                    cleanup_err = Some(err);
+                                }
+                                let legacy_target = format!("{}#{idx}", self.base_target);
+                                if let Err(err) = backend.delete_target(&legacy_target)
+                                    && cleanup_err.is_none()
+                                {
+                                    cleanup_err = Some(err);
+                                }
+                            }
+                            match cleanup_err {
+                                Some(err) => Err(err),
+                                None => Ok(()),
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        zero_string(&mut json);
+        if let Some(ref mut old_hdr) = prev_header {
+            zero_string(old_hdr);
+        }
+        write_res
+    }
+
+    pub fn get(&self) -> Result<Option<CodexCredentials>, SecretError> {
+        let backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut header) = Self::read_string_locked(&backend, &self.base_target)? else {
+            return Ok(None);
+        };
+        let parsed = if let Some((slot, count)) = parse_v2_header(header.trim()) {
+            let mut combined: Vec<u8> = Vec::new();
+            let mut read_res: Result<bool, SecretError> = Ok(true);
+            for idx in 0..count {
+                let target = format!("{}#s{}#{idx}", self.base_target, slot);
+                match backend.read_bytes(&target) {
+                    Ok(Some(mut part)) => {
+                        combined.extend_from_slice(&part);
+                        zero_bytes(&mut part);
+                    }
+                    Ok(None) => {
+                        read_res = Ok(false);
+                        break;
+                    }
+                    Err(err) => {
+                        read_res = Err(err);
+                        break;
+                    }
+                }
+            }
+            let res = match read_res {
+                Ok(true) => serde_json::from_slice::<CodexCredentials>(&combined)
+                    .map(Some)
+                    .map_err(|_| SecretError::VaultUnavailable),
+                Ok(false) => Ok(None),
+                Err(err) => Err(err),
+            };
+            zero_bytes(&mut combined);
+            res
+        } else if let Ok(count) = header.trim().parse::<usize>()
+            && (1..=CRED_MAX_CHUNKS).contains(&count)
+        {
+            let mut combined: Vec<u8> = Vec::new();
+            let mut read_res: Result<bool, SecretError> = Ok(true);
+            for idx in 0..count {
+                let target = format!("{}#{idx}", self.base_target);
+                match backend.read_bytes(&target) {
+                    Ok(Some(mut part)) => {
+                        combined.extend_from_slice(&part);
+                        zero_bytes(&mut part);
+                    }
+                    Ok(None) => {
+                        read_res = Ok(false);
+                        break;
+                    }
+                    Err(err) => {
+                        read_res = Err(err);
+                        break;
+                    }
+                }
+            }
+            let res = match read_res {
+                Ok(true) => serde_json::from_slice::<CodexCredentials>(&combined)
+                    .map(Some)
+                    .map_err(|_| SecretError::VaultUnavailable),
+                Ok(false) => Ok(None),
+                Err(err) => Err(err),
+            };
+            zero_bytes(&mut combined);
+            res
+        } else {
+            serde_json::from_str::<CodexCredentials>(&header)
+                .map(Some)
+                .map_err(|_| SecretError::VaultUnavailable)
+        };
+        zero_string(&mut header);
+        parsed
+    }
+
+    pub fn delete(&self) -> Result<(), SecretError> {
+        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first_err: Option<SecretError> = None;
+        if let Err(err) = backend.delete_target(&self.base_target)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        for slot in 0u8..=1 {
+            for idx in 0..CRED_MAX_CHUNKS {
+                let target = format!("{}#s{}#{idx}", self.base_target, slot);
+                if let Err(err) = backend.delete_target(&target)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+        }
+        for idx in 0..CRED_MAX_CHUNKS {
+            let target = format!("{}#{idx}", self.base_target);
+            if let Err(err) = backend.delete_target(&target)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    pub fn inspect_backend<R>(&self, f: impl FnOnce(&B) -> R) -> R {
+        let backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        f(&backend)
+    }
+
+    pub fn mutate_backend<R>(&self, f: impl FnOnce(&mut B) -> R) -> R {
+        let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut backend)
+    }
+}
+
+#[cfg(windows)]
+struct WinCredBlobBackend;
+
+#[cfg(windows)]
+impl BlobBackend for WinCredBlobBackend {
+    fn write_blob(&mut self, target_name: &str, bytes: &[u8]) -> Result<(), SecretError> {
+        WindowsCredentialStore::write_blob(target_name, "pauta-codex", bytes)
+    }
+
+    fn read_bytes(&self, target_name: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        WindowsCredentialStore::read_bytes(target_name)
+    }
+
+    fn delete_target(&mut self, target_name: &str) -> Result<(), SecretError> {
+        WindowsCredentialStore::delete_target(target_name)
+    }
+}
+
 #[cfg(windows)]
 impl WindowsCredentialStore {
     pub fn new(target_name: impl Into<String>) -> Self {
         Self {
             target_name: target_name.into(),
-            codex_target_name: "Pauta/codex_oauth_credentials".into(),
+            codex: ChunkedSlotStore::new("Pauta/codex_oauth_credentials", WinCredBlobBackend),
         }
     }
 
@@ -352,210 +611,15 @@ impl SecretStore for WindowsCredentialStore {
     }
 
     fn set_codex_credentials(&self, creds: &CodexCredentials) -> Result<(), SecretError> {
-        if creds.access_token.trim().is_empty() {
-            return Err(SecretError::InvalidSecret);
-        }
-        // Lê o cabeçalho anterior antes de serializar o segredo para evitar early-return com `json` em memória.
-        let mut prev_header = Self::read_string(&self.codex_target_name)?;
-        let active_slot = prev_header
-            .as_deref()
-            .and_then(|h| parse_v2_header(h.trim()))
-            .map(|(slot, _)| slot);
-        // Ping-pong entre dois slots fixos (0 e 1): atomicidade sem nunca criar chunks órfãos inalcançáveis.
-        let next_slot: u8 = match active_slot {
-            Some(0) => 1,
-            _ => 0,
-        };
-
-        let mut json = serde_json::to_string(creds).map_err(|_| SecretError::InvalidSecret)?;
-        let write_res = match split_credential_chunks(json.as_bytes()) {
-            Err(err) => Err(err),
-            Ok(chunks) => {
-                let mut written = 0usize;
-                let mut stage_res = Ok(());
-                for (idx, chunk) in chunks.iter().enumerate() {
-                    let target = format!("{}#s{}#{idx}", self.codex_target_name, next_slot);
-                    if let Err(err) = Self::write_blob(&target, "pauta-codex", chunk) {
-                        stage_res = Err(err);
-                        break;
-                    }
-                    written += 1;
-                }
-
-                if let Err(write_err) = stage_res {
-                    let mut final_err = write_err;
-                    for idx in 0..written {
-                        let target = format!("{}#s{}#{idx}", self.codex_target_name, next_slot);
-                        if let Err(del_err) = Self::delete_target(&target) {
-                            final_err = del_err;
-                        }
-                    }
-                    Err(final_err)
-                } else {
-                    // Commit atômico: o cabeçalho só aponta para `next_slot` após todos os chunks gravados.
-                    let new_header = format!("v2:{next_slot}:{}", chunks.len());
-                    match Self::write_blob(
-                        &self.codex_target_name,
-                        "pauta-codex",
-                        new_header.as_bytes(),
-                    ) {
-                        Err(hdr_err) => {
-                            let mut final_err = hdr_err;
-                            for idx in 0..written {
-                                let target =
-                                    format!("{}#s{}#{idx}", self.codex_target_name, next_slot);
-                                if let Err(del_err) = Self::delete_target(&target) {
-                                    final_err = del_err;
-                                }
-                            }
-                            Err(final_err)
-                        }
-                        Ok(()) => {
-                            let mut cleanup_err: Option<SecretError> = None;
-                            let inactive_slot = 1 - next_slot;
-                            for idx in chunks.len()..CRED_MAX_CHUNKS {
-                                let target =
-                                    format!("{}#s{}#{idx}", self.codex_target_name, next_slot);
-                                if let Err(err) = Self::delete_target(&target)
-                                    && cleanup_err.is_none()
-                                {
-                                    cleanup_err = Some(err);
-                                }
-                            }
-                            for idx in 0..CRED_MAX_CHUNKS {
-                                let inactive_target =
-                                    format!("{}#s{}#{idx}", self.codex_target_name, inactive_slot);
-                                if let Err(err) = Self::delete_target(&inactive_target)
-                                    && cleanup_err.is_none()
-                                {
-                                    cleanup_err = Some(err);
-                                }
-                                let legacy_target = format!("{}#{idx}", self.codex_target_name);
-                                if let Err(err) = Self::delete_target(&legacy_target)
-                                    && cleanup_err.is_none()
-                                {
-                                    cleanup_err = Some(err);
-                                }
-                            }
-                            match cleanup_err {
-                                Some(err) => Err(err),
-                                None => Ok(()),
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        zero_string(&mut json);
-        if let Some(ref mut old_hdr) = prev_header {
-            zero_string(old_hdr);
-        }
-        write_res
+        self.codex.set(creds)
     }
 
     fn get_codex_credentials(&self) -> Result<Option<CodexCredentials>, SecretError> {
-        let Some(mut header) = Self::read_string(&self.codex_target_name)? else {
-            return Ok(None);
-        };
-        let parsed = if let Some((slot, count)) = parse_v2_header(header.trim()) {
-            let mut combined: Vec<u8> = Vec::new();
-            let mut read_res: Result<bool, SecretError> = Ok(true);
-            for idx in 0..count {
-                let target = format!("{}#s{}#{idx}", self.codex_target_name, slot);
-                match Self::read_bytes(&target) {
-                    Ok(Some(mut part)) => {
-                        combined.extend_from_slice(&part);
-                        zero_bytes(&mut part);
-                    }
-                    Ok(None) => {
-                        read_res = Ok(false);
-                        break;
-                    }
-                    Err(err) => {
-                        read_res = Err(err);
-                        break;
-                    }
-                }
-            }
-            let res = match read_res {
-                Ok(true) => serde_json::from_slice::<CodexCredentials>(&combined)
-                    .map(Some)
-                    .map_err(|_| SecretError::VaultUnavailable),
-                Ok(false) => Ok(None),
-                Err(err) => Err(err),
-            };
-            zero_bytes(&mut combined);
-            res
-        } else if let Ok(count) = header.trim().parse::<usize>()
-            && (1..=CRED_MAX_CHUNKS).contains(&count)
-        {
-            let mut combined: Vec<u8> = Vec::new();
-            let mut read_res: Result<bool, SecretError> = Ok(true);
-            for idx in 0..count {
-                let target = format!("{}#{idx}", self.codex_target_name);
-                match Self::read_bytes(&target) {
-                    Ok(Some(mut part)) => {
-                        combined.extend_from_slice(&part);
-                        zero_bytes(&mut part);
-                    }
-                    Ok(None) => {
-                        read_res = Ok(false);
-                        break;
-                    }
-                    Err(err) => {
-                        read_res = Err(err);
-                        break;
-                    }
-                }
-            }
-            let res = match read_res {
-                Ok(true) => serde_json::from_slice::<CodexCredentials>(&combined)
-                    .map(Some)
-                    .map_err(|_| SecretError::VaultUnavailable),
-                Ok(false) => Ok(None),
-                Err(err) => Err(err),
-            };
-            zero_bytes(&mut combined);
-            res
-        } else {
-            // Compatibilidade com credencial salva em entrada única (< 2560 bytes).
-            serde_json::from_str::<CodexCredentials>(&header)
-                .map(Some)
-                .map_err(|_| SecretError::VaultUnavailable)
-        };
-        zero_string(&mut header);
-        parsed
+        self.codex.get()
     }
 
     fn delete_codex_credentials(&self) -> Result<(), SecretError> {
-        let mut first_err: Option<SecretError> = None;
-        if let Err(err) = Self::delete_target(&self.codex_target_name)
-            && first_err.is_none()
-        {
-            first_err = Some(err);
-        }
-        for slot in 0u8..=1 {
-            for idx in 0..CRED_MAX_CHUNKS {
-                let target = format!("{}#s{}#{idx}", self.codex_target_name, slot);
-                if let Err(err) = Self::delete_target(&target)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-            }
-        }
-        for idx in 0..CRED_MAX_CHUNKS {
-            let target = format!("{}#{idx}", self.codex_target_name);
-            if let Err(err) = Self::delete_target(&target)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.codex.delete()
     }
 }
 

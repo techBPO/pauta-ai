@@ -567,4 +567,84 @@ proptest! {
         let reassembled: Vec<u8> = chunks.into_iter().flat_map(|c| c.iter().copied()).collect();
         prop_assert_eq!(reassembled, payload);
     }
+
+    /// Propriedade de atomicidade e rollback dos slots alternados `s0`/`s1`:
+    /// qualquer falha de gravação (em chunk ou cabeçalho) preserva a credencial anterior intacta
+    /// e não deixa chunks parciais no slot inativo; `delete` remove todas as entradas sem órfãos.
+    #[test]
+    fn vault_slots_preservam_credencial_anterior_em_falha_e_limpam_no_delete(
+        len1 in 10usize..6_000,
+        len2 in 10usize..6_000,
+        fail_write_at in 0usize..6,
+    ) {
+        use std::collections::BTreeMap;
+        use pauta_desktop::secrets::{BlobBackend, ChunkedSlotStore, SecretError};
+
+        #[derive(Default)]
+        struct FaultyMapBackend {
+            map: BTreeMap<String, Vec<u8>>,
+            writes_seen: usize,
+            fail_on_write: Option<usize>,
+            fail_delete: bool,
+        }
+        impl BlobBackend for FaultyMapBackend {
+            fn write_blob(&mut self, target_name: &str, bytes: &[u8]) -> Result<(), SecretError> {
+                if self.fail_on_write == Some(self.writes_seen) {
+                    return Err(SecretError::VaultUnavailable);
+                }
+                self.writes_seen += 1;
+                self.map.insert(target_name.to_owned(), bytes.to_vec());
+                Ok(())
+            }
+            fn read_bytes(&self, target_name: &str) -> Result<Option<Vec<u8>>, SecretError> {
+                Ok(self.map.get(target_name).cloned())
+            }
+            fn delete_target(&mut self, target_name: &str) -> Result<(), SecretError> {
+                if self.fail_delete {
+                    return Err(SecretError::VaultUnavailable);
+                }
+                self.map.remove(target_name);
+                Ok(())
+            }
+        }
+
+        let store = ChunkedSlotStore::new("Pauta/codex_test", FaultyMapBackend::default());
+        let c1 = test_creds(&"a".repeat(len1));
+        let c2 = test_creds(&"b".repeat(len2));
+
+        // 1) Gravação inicial bem-sucedida
+        store.set(&c1).unwrap();
+        prop_assert_eq!(store.get().unwrap(), Some(c1.clone()));
+
+        // 2) Segunda gravação com falha injetada em um chunk ou no cabeçalho
+        store.mutate_backend(|b| {
+            b.writes_seen = 0;
+            b.fail_on_write = Some(fail_write_at);
+        });
+        let res = store.set(&c2);
+        if res.is_err() {
+            // Credencial anterior DEVE permanecer 100% íntegra e legível
+            prop_assert_eq!(store.get().unwrap(), Some(c1.clone()));
+            // Nenhum chunk parcial do slot inativo (slot 1) deve sobrar
+            store.inspect_backend(|b| {
+                assert!(b.map.keys().all(|k| !k.contains("#s1#")));
+            });
+        } else {
+            // Se fail_write_at foi além do total de escritas, c2 foi gravado com sucesso
+            prop_assert_eq!(store.get().unwrap(), Some(c2.clone()));
+        }
+
+        // 3) Falha de delete deve propagar erro
+        store.mutate_backend(|b| {
+            b.fail_on_write = None;
+            b.fail_delete = true;
+        });
+        prop_assert_eq!(store.delete(), Err(SecretError::VaultUnavailable));
+
+        // 4) Delete bem-sucedido limpa todas as entradas sem órfãos
+        store.mutate_backend(|b| b.fail_delete = false);
+        store.delete().unwrap();
+        prop_assert_eq!(store.get().unwrap(), None);
+        store.inspect_backend(|b| assert!(b.map.is_empty()));
+    }
 }
