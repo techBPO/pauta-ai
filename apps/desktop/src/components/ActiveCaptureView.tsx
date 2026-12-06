@@ -12,7 +12,13 @@ import {
   Volume2,
   WifiOff,
 } from "lucide-react";
-import type { AudioDevice, MeetingDto, TranscriptionMode } from "../lib/backend.ts";
+import { useEffect, useRef, useState } from "react";
+import {
+  type AudioDevice,
+  extractErrorMessage,
+  type MeetingDto,
+  type TranscriptionMode,
+} from "../lib/backend.ts";
 import { dbfsToMeterPercent, formatDurationMs, formatGapSummary } from "../lib/format.ts";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
 import { Button } from "./ui/Primitives.tsx";
@@ -43,6 +49,9 @@ interface ActiveCaptureViewProps {
   onStop: () => void;
   onRetry: () => void;
   onOpenSaved: () => void;
+  notes: string;
+  onNotesChange: (value: string) => void;
+  onSaveNotes: (value: string) => Promise<void>;
 }
 
 export function ActiveCaptureView({
@@ -71,6 +80,9 @@ export function ActiveCaptureView({
   onStop,
   onRetry,
   onOpenSaved,
+  notes,
+  onNotesChange,
+  onSaveNotes,
 }: ActiveCaptureViewProps) {
   const status = meeting?.status ?? "draft";
   const activeProvider: SttProvider = meeting?.sttProvider ?? sttProvider;
@@ -79,6 +91,54 @@ export function ActiveCaptureView({
   const latestGap = gaps[gaps.length - 1] ?? null;
   const micPct = dbfsToMeterPercent(micLevelDbfs);
   const sysPct = dbfsToMeterPercent(systemLevelDbfs);
+  const notesDebounceRef = useRef<number | null>(null);
+  const lastSavedNotesRef = useRef(notes);
+  const lastMeetingIdRef = useRef<string | null>(meeting?.id ?? null);
+  const [notesError, setNotesError] = useState<string | null>(null);
+
+  if (lastMeetingIdRef.current !== (meeting?.id ?? null)) {
+    lastMeetingIdRef.current = meeting?.id ?? null;
+    lastSavedNotesRef.current = notes;
+    if (notesError !== null) setNotesError(null);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (notesDebounceRef.current !== null) {
+        window.clearTimeout(notesDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const persistNotes = async (value: string) => {
+    if (value === lastSavedNotesRef.current) return;
+    try {
+      await onSaveNotes(value);
+      lastSavedNotesRef.current = value;
+      setNotesError(null);
+    } catch (err) {
+      setNotesError(extractErrorMessage(err));
+    }
+  };
+
+  const flushNotes = (value: string) => {
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+      notesDebounceRef.current = null;
+    }
+    void persistNotes(value);
+  };
+
+  const handleNotesChange = (value: string) => {
+    onNotesChange(value);
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+    }
+    notesDebounceRef.current = window.setTimeout(() => {
+      notesDebounceRef.current = null;
+      void persistNotes(value);
+    }, 600);
+  };
 
   if (status === "draft") {
     return (
@@ -349,6 +409,44 @@ export function ActiveCaptureView({
                 <RotateCcw className="h-3.5 w-3.5" />
                 Tentar novamente
               </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {errorMessage && status !== "failed" && (
+        <div
+          role="alert"
+          className="border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-2.5 text-xs text-[var(--danger)]"
+        >
+          {errorMessage}
+        </div>
+      )}
+
+      {(status === "recording" || status === "paused" || status === "finalizing") && (
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3">
+          <div className="mx-auto max-w-[680px]">
+            <label
+              htmlFor="active-meeting-notes"
+              className="block text-[11px] font-medium text-[var(--text-secondary)]"
+            >
+              Anotações manuais (salvas localmente)
+            </label>
+            <textarea
+              id="active-meeting-notes"
+              rows={2}
+              value={notes}
+              onChange={(e) => handleNotesChange(e.target.value)}
+              onBlur={(e) => {
+                flushNotes(e.target.value);
+              }}
+              placeholder="Anote pontos importantes, decisões ou lembretes durante a reunião…"
+              className="mt-1 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            />
+            {notesError && (
+              <p role="alert" className="mt-1.5 text-xs text-[var(--danger)]">
+                {notesError}
+              </p>
             )}
           </div>
         </div>

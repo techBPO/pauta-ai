@@ -13,6 +13,49 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type TranscriptionMode = "live" | "post_meeting";
 export type ModelStatus = "not_installed" | "unverified" | "ready";
+export type SummaryTemplateKind = "technical" | "commercial" | "management" | "custom";
+export type ActionItemStatus = "pending_review" | "confirmed" | "dismissed";
+
+export interface SummaryTemplate {
+  id: string;
+  kind: SummaryTemplateKind;
+  name: string;
+  instructions: string;
+}
+
+export interface SummaryDecision {
+  id: string;
+  text: string;
+  segmentIds: string[];
+  status: ActionItemStatus;
+}
+
+export interface SummaryActionItem {
+  id: string;
+  title: string;
+  assignee: string | null;
+  dueDate: string | null;
+  segmentIds: string[];
+  status: ActionItemStatus;
+}
+
+export interface SummaryVersion {
+  id: string;
+  meetingId: string;
+  templateId: string;
+  summary: string;
+  decisions: SummaryDecision[];
+  actionItems: SummaryActionItem[];
+  openQuestions: string[];
+  topics: string[];
+  createdAt: string;
+}
+
+export interface CodexStatus {
+  connected: boolean;
+  accountLabel: string | null;
+  codexAvailable: boolean;
+}
 
 export interface ModelInfo {
   name: string;
@@ -31,6 +74,8 @@ export interface AppStatus {
   deepgramRegion: DeepgramRegion;
   deepgramDiarize: boolean;
   hasDeepgramApiKey: boolean;
+  codexConnected: boolean;
+  codexAccountLabel: string | null;
   model: ModelInfo;
   activeMeetingId: string | null;
 }
@@ -68,6 +113,8 @@ export interface MeetingDetailDto {
   meeting: MeetingDto;
   segments: TranscriptSegment[];
   gaps: CaptureGap[];
+  notes: string;
+  latestSummary: SummaryVersion | null;
 }
 
 export interface StartRecordingRequest {
@@ -114,6 +161,25 @@ export interface DesktopBackend {
   setDeepgramDiarize(enabled: boolean): Promise<void>;
   setDeepgramApiKey(apiKey: string): Promise<void>;
   deleteDeepgramApiKey(): Promise<void>;
+  getCodexStatus(): Promise<CodexStatus>;
+  startCodexLogin(): Promise<CodexStatus>;
+  disconnectCodex(): Promise<void>;
+  saveMeetingNotes(meetingId: string, content: string): Promise<void>;
+  listSummaryTemplates(): Promise<SummaryTemplate[]>;
+  saveCustomTemplate(
+    id: string | null,
+    name: string,
+    instructions: string,
+  ): Promise<SummaryTemplate>;
+  generateMeetingSummary(meetingId: string, templateId: string): Promise<SummaryVersion>;
+  updateActionItem(
+    id: string,
+    title: string,
+    assignee: string | null,
+    dueDate: string | null,
+    status: ActionItemStatus,
+  ): Promise<void>;
+  updateDecisionStatus(id: string, status: ActionItemStatus): Promise<void>;
   getModelStatus(): Promise<ModelInfo>;
   verifyModel(): Promise<ModelInfo>;
   startModelDownload(): Promise<ModelInfo>;
@@ -153,6 +219,16 @@ export function extractErrorMessage(err: unknown): string {
   return "Não foi possível concluir a operação.";
 }
 
+export function extractErrorCode(err: unknown): string | null {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && code.trim().length > 0) {
+      return code;
+    }
+  }
+  return null;
+}
+
 export function createTauriBackend(): DesktopBackend {
   return {
     getAppStatus: () => invoke<AppStatus>("get_app_status"),
@@ -170,6 +246,19 @@ export function createTauriBackend(): DesktopBackend {
     setDeepgramDiarize: (enabled) => invoke<void>("set_deepgram_diarize", { enabled }),
     setDeepgramApiKey: (apiKey) => invoke<void>("set_deepgram_api_key", { apiKey }),
     deleteDeepgramApiKey: () => invoke<void>("delete_deepgram_api_key"),
+    getCodexStatus: () => invoke<CodexStatus>("get_codex_status"),
+    startCodexLogin: () => invoke<CodexStatus>("start_codex_login"),
+    disconnectCodex: () => invoke<void>("disconnect_codex"),
+    saveMeetingNotes: (meetingId, content) =>
+      invoke<void>("save_meeting_notes", { meetingId, content }),
+    listSummaryTemplates: () => invoke<SummaryTemplate[]>("list_summary_templates"),
+    saveCustomTemplate: (id, name, instructions) =>
+      invoke<SummaryTemplate>("save_custom_template", { id, name, instructions }),
+    generateMeetingSummary: (meetingId, templateId) =>
+      invoke<SummaryVersion>("generate_meeting_summary", { meetingId, templateId }),
+    updateActionItem: (id, title, assignee, dueDate, status) =>
+      invoke<void>("update_action_item", { id, title, assignee, dueDate, status }),
+    updateDecisionStatus: (id, status) => invoke<void>("update_decision_status", { id, status }),
     getModelStatus: () => invoke<ModelInfo>("get_model_status"),
     verifyModel: () => invoke<ModelInfo>("verify_model"),
     startModelDownload: () => invoke<ModelInfo>("start_model_download"),

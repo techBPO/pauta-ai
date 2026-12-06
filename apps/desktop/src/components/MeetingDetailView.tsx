@@ -1,6 +1,12 @@
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { extractErrorMessage, type MeetingDetailDto } from "../lib/backend.ts";
+import { useEffect, useRef, useState } from "react";
+import {
+  type ActionItemStatus,
+  extractErrorCode,
+  extractErrorMessage,
+  type MeetingDetailDto,
+  type SummaryTemplate,
+} from "../lib/backend.ts";
 import {
   formatDurationMs,
   formatGapSummary,
@@ -8,30 +14,154 @@ import {
   formatStatusLabel,
   formatTranscriptForCopy,
 } from "../lib/format.ts";
+import { SummaryPanel } from "./SummaryPanel.tsx";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
 import { Button, ConfirmDialog, ToastBar } from "./ui/Primitives.tsx";
 
 interface MeetingDetailViewProps {
   detail: MeetingDetailDto;
+  codexConnected: boolean;
+  templates: SummaryTemplate[];
   onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onSaveNotes: (meetingId: string, content: string) => Promise<void>;
+  onOpenSettings: () => void;
+  onGenerateSummary: (meetingId: string, templateId: string) => Promise<void>;
+  onSaveCustomTemplate: (
+    id: string | null,
+    name: string,
+    instructions: string,
+  ) => Promise<SummaryTemplate>;
+  onUpdateActionItem: (
+    meetingId: string,
+    id: string,
+    title: string,
+    assignee: string | null,
+    dueDate: string | null,
+    status: ActionItemStatus,
+  ) => Promise<void>;
+  onUpdateDecisionStatus: (
+    meetingId: string,
+    id: string,
+    status: ActionItemStatus,
+  ) => Promise<void>;
 }
 
-export function MeetingDetailView({ detail, onRename, onDelete }: MeetingDetailViewProps) {
-  const { meeting, segments, gaps } = detail;
+export function MeetingDetailView({
+  detail,
+  codexConnected,
+  templates,
+  onRename,
+  onDelete,
+  onSaveNotes,
+  onOpenSettings,
+  onGenerateSummary,
+  onSaveCustomTemplate,
+  onUpdateActionItem,
+  onUpdateDecisionStatus,
+}: MeetingDetailViewProps) {
+  const { meeting, segments, gaps, notes: initialNotes, latestSummary } = detail;
   const [title, setTitle] = useState(meeting.title);
+  const [notes, setNotes] = useState(initialNotes);
+  const [notesSaved, setNotesSaved] = useState(false);
   const [gapsOpen, setGapsOpen] = useState(gaps.length > 0);
   const [copied, setCopied] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [summaryErrorCode, setSummaryErrorCode] = useState<string | null>(null);
+  const [summaryErrorMessage, setSummaryErrorMessage] = useState<string | null>(null);
+  const [generatingSummary, setGeneratingSummary] = useState(false);
+  const [highlightedSegmentIds, setHighlightedSegmentIds] = useState<string[]>([]);
+  const [scrollToSegmentId, setScrollToSegmentId] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const notesRef = useRef(initialNotes);
+  const lastSavedNotesRef = useRef(initialNotes);
+  const notesDebounceRef = useRef<number | null>(null);
+  const notesSavedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (notesDebounceRef.current !== null) {
+        window.clearTimeout(notesDebounceRef.current);
+      }
+      if (notesSavedTimerRef.current !== null) {
+        window.clearTimeout(notesSavedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setTitle(meeting.title);
     setGapsOpen(gaps.length > 0);
-    setCopied(false);
-    setActionError(null);
   }, [gaps.length, meeting.title]);
+
+  const persistNotes = async (content: string) => {
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+      notesDebounceRef.current = null;
+    }
+    if (content === lastSavedNotesRef.current) return;
+    setActionError(null);
+    try {
+      await onSaveNotes(meeting.id, content);
+      lastSavedNotesRef.current = content;
+      if (!mountedRef.current) return;
+      setNotesSaved(true);
+      if (notesSavedTimerRef.current !== null) {
+        window.clearTimeout(notesSavedTimerRef.current);
+      }
+      notesSavedTimerRef.current = window.setTimeout(() => {
+        notesSavedTimerRef.current = null;
+        if (mountedRef.current) setNotesSaved(false);
+      }, 1800);
+    } catch (err) {
+      if (mountedRef.current) setActionError(extractErrorMessage(err));
+    }
+  };
+
+  const handleNotesChange = (value: string) => {
+    notesRef.current = value;
+    setNotes(value);
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+    }
+    notesDebounceRef.current = window.setTimeout(() => {
+      notesDebounceRef.current = null;
+      void persistNotes(value);
+    }, 600);
+  };
+
+  const handleNotesBlur = async () => {
+    await persistNotes(notesRef.current);
+  };
+
+  const handleGenerate = async (templateId: string) => {
+    setGeneratingSummary(true);
+    setSummaryErrorCode(null);
+    setSummaryErrorMessage(null);
+    try {
+      if (notesRef.current !== lastSavedNotesRef.current) {
+        await persistNotes(notesRef.current);
+      }
+      await onGenerateSummary(meeting.id, templateId);
+    } catch (err) {
+      if (mountedRef.current) {
+        setSummaryErrorCode(extractErrorCode(err));
+        setSummaryErrorMessage(extractErrorMessage(err));
+      }
+    } finally {
+      if (mountedRef.current) setGeneratingSummary(false);
+    }
+  };
+
+  const handleSelectEvidence = (segmentIds: string[]) => {
+    setHighlightedSegmentIds(segmentIds);
+    setScrollToSegmentId(segmentIds[0] ?? null);
+  };
 
   const handleTitleBlur = async () => {
     const trimmed = title.trim() || "Reunião sem título";
@@ -192,9 +322,62 @@ export function MeetingDetailView({ detail, onRename, onDelete }: MeetingDetailV
         </div>
       </header>
 
+      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-4">
+        <div className="mx-auto max-w-[680px] space-y-4">
+          <div>
+            <div className="flex items-center justify-between">
+              <label
+                htmlFor="detail-meeting-notes"
+                className="block text-xs font-medium text-[var(--text-secondary)]"
+              >
+                Anotações manuais
+              </label>
+              {notesSaved && (
+                <span className="text-[11px] font-medium text-[var(--success)]">
+                  Salvo localmente
+                </span>
+              )}
+            </div>
+            <textarea
+              id="detail-meeting-notes"
+              rows={2}
+              value={notes}
+              onChange={(e) => handleNotesChange(e.target.value)}
+              onBlur={() => {
+                void handleNotesBlur();
+              }}
+              placeholder="Adicione contexto extra ou decisões que não apareceram no áudio…"
+              className="mt-1.5 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            />
+          </div>
+
+          <SummaryPanel
+            meetingStatus={meeting.status}
+            failedStage={meeting.failedStage}
+            hasSegments={segments.length > 0}
+            codexConnected={codexConnected}
+            templates={templates}
+            summary={latestSummary}
+            generating={generatingSummary}
+            errorCode={summaryErrorCode}
+            errorMessage={summaryErrorMessage}
+            onOpenSettings={onOpenSettings}
+            onGenerate={handleGenerate}
+            onSaveCustomTemplate={onSaveCustomTemplate}
+            onUpdateActionItem={(id, itemTitle, assignee, dueDate, status) =>
+              onUpdateActionItem(meeting.id, id, itemTitle, assignee, dueDate, status)
+            }
+            onUpdateDecisionStatus={(id, status) => onUpdateDecisionStatus(meeting.id, id, status)}
+            onSelectEvidence={handleSelectEvidence}
+          />
+        </div>
+      </div>
+
       <TranscriptFeed
         segments={segments}
         gaps={gaps}
+        highlightedSegmentIds={highlightedSegmentIds}
+        scrollToSegmentId={scrollToSegmentId}
         emptyMessage="Nenhuma fala foi detectada nesta reunião."
       />
 

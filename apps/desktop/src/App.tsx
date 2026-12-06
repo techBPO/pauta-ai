@@ -15,6 +15,7 @@ import { SettingsDialog } from "./components/SettingsDialog.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { Button } from "./components/ui/Primitives.tsx";
 import {
+  type ActionItemStatus,
   type AppStatus,
   type AudioDevice,
   createTauriBackend,
@@ -23,6 +24,7 @@ import {
   extractErrorMessage,
   type MeetingDetailDto,
   type MeetingDto,
+  type SummaryTemplate,
   type TranscriptionMode,
 } from "./lib/backend.ts";
 import {
@@ -66,6 +68,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [meetings, setMeetings] = useState<MeetingDto[]>([]);
+  const [templates, setTemplates] = useState<SummaryTemplate[]>([]);
   const [view, setView] = useState<ViewState>({ kind: "empty" });
   const [selectedDetail, setSelectedDetail] = useState<MeetingDetailDto | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
@@ -83,6 +86,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     {},
   );
   const [liveGaps, setLiveGaps] = useState<CaptureGap[]>([]);
+  const [liveNotes, setLiveNotes] = useState("");
   const [reconnecting, setReconnecting] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [micLevelDbfs, setMicLevelDbfs] = useState(-100);
@@ -92,6 +96,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   // Ref estável para evitar recriar listeners e perder lacunas/segmentos durante transições
   const activeMeetingIdRef = useRef<string | null>(null);
+  const selectedMeetingIdRef = useRef<string | null>(null);
   const activeMeetingLiveRef = useRef(false);
   const startingCaptureRef = useRef(false);
   const pendingSegmentsRef = useRef<Map<string, TranscriptSegment[]>>(new Map());
@@ -105,6 +110,10 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         activeMeeting.status === "paused" ||
         activeMeeting.status === "finalizing");
   }, [activeMeeting]);
+
+  useEffect(() => {
+    selectedMeetingIdRef.current = view.kind === "detail" ? view.meetingId : null;
+  }, [view]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -122,8 +131,13 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     if (isPillRoute) return;
     let active = true;
 
-    void Promise.all([backend.getAppStatus(), backend.listMeetings(), backend.listMicrophones()])
-      .then(async ([status, list, mics]) => {
+    void Promise.all([
+      backend.getAppStatus(),
+      backend.listMeetings(),
+      backend.listMicrophones(),
+      backend.listSummaryTemplates(),
+    ])
+      .then(async ([status, list, mics, tpls]) => {
         if (!active) return;
         setAppStatus(status);
         setOnboardingDone(
@@ -138,6 +152,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         setMode(status.transcriptionMode);
         setMeetings(list);
         setDevices(mics);
+        setTemplates(tpls);
 
         if (status.activeMeetingId) {
           activeMeetingIdRef.current = status.activeMeetingId;
@@ -151,6 +166,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             setActiveMeeting(detail.meeting);
             setLiveSegments((prev) => mergeSegments(prev, detail.segments));
             setLiveGaps((prev) => mergeGaps(prev, detail.gaps));
+            setLiveNotes(detail.notes);
             setElapsedMs(ms ?? detail.meeting.durationMs);
             setView({ kind: "capture" });
           } catch (err) {
@@ -193,6 +209,9 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
           const exists = prev.some((m) => m.id === meeting.id);
           return exists ? prev.map((m) => (m.id === meeting.id ? meeting : m)) : [meeting, ...prev];
         });
+        setSelectedDetail((prev) =>
+          prev && prev.meeting.id === meeting.id ? { ...prev, meeting } : prev,
+        );
         const isCurrent = activeMeetingIdRef.current === meeting.id;
         const isNewRecording =
           startingCaptureRef.current &&
@@ -340,6 +359,26 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setAppStatus((prev) => (prev ? { ...prev, hasDeepgramApiKey: false } : prev));
   };
 
+  const handleStartCodexLogin = async () => {
+    const status = await backend.startCodexLogin();
+    setAppStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            codexConnected: status.connected,
+            codexAccountLabel: status.accountLabel,
+          }
+        : prev,
+    );
+  };
+
+  const handleDisconnectCodex = async () => {
+    await backend.disconnectCodex();
+    setAppStatus((prev) =>
+      prev ? { ...prev, codexConnected: false, codexAccountLabel: null } : prev,
+    );
+  };
+
   if (!onboardingDone) {
     return (
       <OnboardingWizard
@@ -371,6 +410,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setLiveSegments([]);
     setLivePartials({});
     setLiveGaps([]);
+    setLiveNotes("");
     setReconnecting(false);
     setElapsedMs(0);
     setCaptureError(null);
@@ -380,7 +420,13 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   const handleSelectMeeting = async (id: string) => {
     setGlobalError(null);
-    if (activeMeeting && activeMeeting.id === id && activeMeeting.status !== "transcribed") {
+    if (
+      activeMeeting &&
+      activeMeeting.id === id &&
+      (activeMeeting.status === "recording" ||
+        activeMeeting.status === "paused" ||
+        activeMeeting.status === "finalizing")
+    ) {
       setView({ kind: "capture" });
       return;
     }
@@ -401,6 +447,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setLiveSegments([]);
     setLivePartials({});
     setLiveGaps([]);
+    setLiveNotes("");
     setReconnecting(false);
     setElapsedMs(0);
     pendingSegmentsRef.current.clear();
@@ -508,6 +555,79 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     }
   };
 
+  const handleSaveNotes = async (meetingId: string, content: string) => {
+    await backend.saveMeetingNotes(meetingId, content);
+    setSelectedDetail((prev) =>
+      prev && prev.meeting.id === meetingId ? { ...prev, notes: content } : prev,
+    );
+  };
+
+  const handleSaveCustomTemplate = async (
+    id: string | null,
+    name: string,
+    instructions: string,
+  ): Promise<SummaryTemplate> => {
+    const saved = await backend.saveCustomTemplate(id, name, instructions);
+    setTemplates((prev) => {
+      const exists = prev.some((t) => t.id === saved.id);
+      return exists ? prev.map((t) => (t.id === saved.id ? saved : t)) : [...prev, saved];
+    });
+    return saved;
+  };
+
+  const handleGenerateSummary = async (meetingId: string, templateId: string) => {
+    const version = await backend.generateMeetingSummary(meetingId, templateId);
+    const [detail] = await Promise.all([backend.getMeeting(meetingId), refreshMeetings()]);
+    if (selectedMeetingIdRef.current === meetingId) {
+      setSelectedDetail((prev) =>
+        prev && prev.meeting.id === meetingId ? { ...detail, latestSummary: version } : prev,
+      );
+    }
+  };
+
+  const handleUpdateActionItem = async (
+    meetingId: string,
+    id: string,
+    title: string,
+    assignee: string | null,
+    dueDate: string | null,
+    status: ActionItemStatus,
+  ) => {
+    await backend.updateActionItem(id, title, assignee, dueDate, status);
+    setSelectedDetail((prev) => {
+      if (!prev || prev.meeting.id !== meetingId || !prev.latestSummary) return prev;
+      return {
+        ...prev,
+        latestSummary: {
+          ...prev.latestSummary,
+          actionItems: prev.latestSummary.actionItems.map((item) =>
+            item.id === id ? { ...item, title, assignee, dueDate, status } : item,
+          ),
+        },
+      };
+    });
+  };
+
+  const handleUpdateDecisionStatus = async (
+    meetingId: string,
+    id: string,
+    status: ActionItemStatus,
+  ) => {
+    await backend.updateDecisionStatus(id, status);
+    setSelectedDetail((prev) => {
+      if (!prev || prev.meeting.id !== meetingId || !prev.latestSummary) return prev;
+      return {
+        ...prev,
+        latestSummary: {
+          ...prev.latestSummary,
+          decisions: prev.latestSummary.decisions.map((dec) =>
+            dec.id === id ? { ...dec, status } : dec,
+          ),
+        },
+      };
+    });
+  };
+
   const handleVerifyModelFromSettings = async () => {
     setVerifyingModel(true);
     setSettingsError(null);
@@ -601,12 +721,30 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             onOpenSaved={() => {
               if (activeMeeting) void handleSelectMeeting(activeMeeting.id);
             }}
+            notes={liveNotes}
+            onNotesChange={setLiveNotes}
+            onSaveNotes={async (content) => {
+              if (!activeMeeting) return;
+              await handleSaveNotes(activeMeeting.id, content);
+            }}
           />
         ) : view.kind === "detail" && selectedDetail ? (
           <MeetingDetailView
+            key={selectedDetail.meeting.id}
             detail={selectedDetail}
+            codexConnected={appStatus.codexConnected}
+            templates={templates}
             onRename={handleRename}
             onDelete={handleDelete}
+            onSaveNotes={handleSaveNotes}
+            onOpenSettings={() => {
+              setSettingsError(null);
+              setSettingsOpen(true);
+            }}
+            onGenerateSummary={handleGenerateSummary}
+            onSaveCustomTemplate={handleSaveCustomTemplate}
+            onUpdateActionItem={handleUpdateActionItem}
+            onUpdateDecisionStatus={handleUpdateDecisionStatus}
           />
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
@@ -641,6 +779,8 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         deepgramRegion={appStatus.deepgramRegion}
         deepgramDiarize={appStatus.deepgramDiarize}
         hasDeepgramApiKey={appStatus.hasDeepgramApiKey}
+        codexConnected={appStatus.codexConnected}
+        codexAccountLabel={appStatus.codexAccountLabel}
         theme={theme}
         model={appStatus.model}
         errorMessage={settingsError}
@@ -684,6 +824,24 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             await handleDeleteApiKey();
           } catch (err) {
             setSettingsError(extractErrorMessage(err));
+          }
+        }}
+        onStartCodexLogin={async () => {
+          setSettingsError(null);
+          try {
+            await handleStartCodexLogin();
+          } catch (err) {
+            setSettingsError(extractErrorMessage(err));
+            throw err;
+          }
+        }}
+        onDisconnectCodex={async () => {
+          setSettingsError(null);
+          try {
+            await handleDisconnectCodex();
+          } catch (err) {
+            setSettingsError(extractErrorMessage(err));
+            throw err;
           }
         }}
         onThemeChange={setTheme}

@@ -1,9 +1,38 @@
 import type { DeepgramRegion, SttProvider } from "@pauta/shared";
-import { Check, Cloud, Cpu, KeyRound, Trash2, X } from "lucide-react";
+import {
+  Check,
+  Cloud,
+  Cpu,
+  ExternalLink,
+  KeyRound,
+  LogOut,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useState } from "react";
 import type { AudioDevice, ModelInfo, TranscriptionMode } from "../lib/backend.ts";
 import type { ThemePreference } from "../lib/theme.ts";
 import { Button } from "./ui/Primitives.tsx";
+
+const CHATGPT_MANAGE_USAGE_URL = "https://chatgpt.com/#settings/Account";
+const FIRST_LOGIN_NOTICE_KEY = "pauta.codex_first_login_notice_dismissed";
+
+function isFirstLoginNoticeDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(FIRST_LOGIN_NOTICE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function dismissFirstLoginNoticeStorage(): void {
+  try {
+    window.localStorage.setItem(FIRST_LOGIN_NOTICE_KEY, "1");
+  } catch {
+    // Ignora storage indisponível.
+  }
+}
 
 interface SettingsDialogProps {
   open: boolean;
@@ -14,6 +43,8 @@ interface SettingsDialogProps {
   deepgramRegion: DeepgramRegion;
   deepgramDiarize: boolean;
   hasDeepgramApiKey: boolean;
+  codexConnected: boolean;
+  codexAccountLabel: string | null;
   theme: ThemePreference;
   model: ModelInfo;
   errorMessage: string | null;
@@ -25,6 +56,8 @@ interface SettingsDialogProps {
   onDiarizeChange: (enabled: boolean) => void;
   onSaveApiKey: (apiKey: string) => Promise<void>;
   onDeleteApiKey: () => Promise<void>;
+  onStartCodexLogin: () => Promise<void>;
+  onDisconnectCodex: () => Promise<void>;
   onThemeChange: (theme: ThemePreference) => void;
   onVerifyModel: () => void;
   onClose: () => void;
@@ -39,6 +72,8 @@ export function SettingsDialog({
   deepgramRegion,
   deepgramDiarize,
   hasDeepgramApiKey,
+  codexConnected,
+  codexAccountLabel,
   theme,
   model,
   errorMessage,
@@ -50,12 +85,18 @@ export function SettingsDialog({
   onDiarizeChange,
   onSaveApiKey,
   onDeleteApiKey,
+  onStartCodexLogin,
+  onDisconnectCodex,
   onThemeChange,
   onVerifyModel,
   onClose,
 }: SettingsDialogProps) {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [savingKey, setSavingKey] = useState(false);
+  const [codexBusy, setCodexBusy] = useState(false);
+  const [firstLoginNoticeDismissed, setFirstLoginNoticeDismissed] = useState<boolean>(() =>
+    isFirstLoginNoticeDismissed(),
+  );
 
   if (!open) return null;
 
@@ -79,6 +120,28 @@ export function SettingsDialog({
       await onDeleteApiKey();
     } finally {
       setSavingKey(false);
+    }
+  };
+
+  const handleStartCodexLogin = async () => {
+    setCodexBusy(true);
+    try {
+      await onStartCodexLogin();
+    } catch {
+      // Erro exibido pelo dialog via settingsError.
+    } finally {
+      setCodexBusy(false);
+    }
+  };
+
+  const handleDisconnectCodex = async () => {
+    setCodexBusy(true);
+    try {
+      await onDisconnectCodex();
+    } catch {
+      // Erro exibido pelo dialog via settingsError.
+    } finally {
+      setCodexBusy(false);
     }
   };
 
@@ -284,6 +347,96 @@ export function SettingsDialog({
               </div>
             </div>
           )}
+
+          <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <Sparkles className="h-3.5 w-3.5" />
+                Resumo estruturado (Codex / ChatGPT)
+              </span>
+              {codexConnected && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
+                  <Check className="h-3 w-3" />
+                  Using ChatGPT plan
+                </span>
+              )}
+            </div>
+
+            <p className="mt-1.5 text-[var(--text-secondary)]">
+              Ao gerar um resumo, apenas o texto da transcrição e das notas manuais é enviado ao
+              Codex — nunca áudio. Nada sai do dispositivo sem você clicar em{" "}
+              <strong>Gerar resumo</strong>.
+            </p>
+
+            {codexConnected ? (
+              <div className="mt-3 space-y-2">
+                {!firstLoginNoticeDismissed && (
+                  <div
+                    role="status"
+                    className="flex items-start justify-between gap-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] text-[var(--text-primary)]"
+                  >
+                    <span>
+                      <strong>You're using your ChatGPT plan.</strong> O uso de resumos consome a
+                      cota da sua assinatura conectada.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dismissFirstLoginNoticeStorage();
+                        setFirstLoginNoticeDismissed(true);
+                      }}
+                      className="shrink-0 font-medium text-[var(--text-secondary)] underline underline-offset-2 hover:text-[var(--text-primary)]"
+                    >
+                      Entendi
+                    </button>
+                  </div>
+                )}
+                {codexAccountLabel && codexAccountLabel !== "ChatGPT plan" && (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Conta conectada:{" "}
+                    <strong className="text-[var(--text-primary)]">{codexAccountLabel}</strong>
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <a
+                    href={CHATGPT_MANAGE_USAGE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] underline underline-offset-2 hover:opacity-80"
+                  >
+                    Manage usage
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={codexBusy}
+                    onClick={() => void handleDisconnectCodex()}
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    Desconectar
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 space-y-2.5">
+                <p className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] text-[var(--text-secondary)]">
+                  O login abre o navegador oficial da OpenAI (PKCE S256) e salva os tokens apenas no
+                  cofre do Windows.
+                </p>
+                <div className="flex justify-end">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={codexBusy}
+                    onClick={() => void handleStartCodexLogin()}
+                  >
+                    {codexBusy ? "Conectando…" : "Continue with ChatGPT"}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
 
           <div>
             <span className="block text-xs font-medium text-[var(--text-secondary)]">Tema</span>
