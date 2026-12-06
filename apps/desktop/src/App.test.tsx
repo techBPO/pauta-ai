@@ -1,0 +1,602 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App.tsx";
+import type {
+  AppStatus,
+  CommandError,
+  DesktopBackend,
+  DownloadProgress,
+  GapEventPayload,
+  LevelEventPayload,
+  MeetingDetailDto,
+  MeetingDto,
+  ModelInfo,
+  SegmentsEventPayload,
+} from "./lib/backend.ts";
+
+interface MockControllers {
+  emitStatus: (m: MeetingDto) => void;
+  emitGap: (p: GapEventPayload) => void;
+  emitLevel: (p: LevelEventPayload) => void;
+  emitSegments: (p: SegmentsEventPayload) => void;
+  emitModelProgress: (p: DownloadProgress) => void;
+  emitModelStatus: (m: ModelInfo) => void;
+  emitModelError: (e: CommandError) => void;
+}
+
+function createMockBackend(
+  initialStatus: AppStatus,
+  initialMeetings: MeetingDetailDto[] = [],
+): { backend: DesktopBackend; controls: MockControllers } {
+  const statusListeners: Array<(m: MeetingDto) => void> = [];
+  const gapListeners: Array<(p: GapEventPayload) => void> = [];
+  const levelListeners: Array<(p: LevelEventPayload) => void> = [];
+  const segmentListeners: Array<(p: SegmentsEventPayload) => void> = [];
+  const modelProgressListeners: Array<(p: DownloadProgress) => void> = [];
+  const modelStatusListeners: Array<(m: ModelInfo) => void> = [];
+  const modelErrorListeners: Array<(e: CommandError) => void> = [];
+
+  const state = {
+    status: structuredClone(initialStatus),
+    meetings: new Map(initialMeetings.map((d) => [d.meeting.id, structuredClone(d)])),
+  };
+
+  const backend: DesktopBackend = {
+    getAppStatus: vi.fn(async () => structuredClone(state.status)),
+    acceptConsent: vi.fn(async () => {
+      state.status.consentAccepted = true;
+    }),
+    listMicrophones: vi.fn(async () => [
+      { id: "mic-brio", name: "Microfone (Logitech Brio 4K)", isDefault: true },
+      { id: "mic-jabra", name: "Jabra Evolve2 65", isDefault: false },
+    ]),
+    measureMicrophoneLevel: vi.fn(async () => ({ rmsDbfs: -24, peakDbfs: -12 })),
+    setMicrophone: vi.fn(async (deviceId: string) => {
+      state.status.microphoneId = deviceId;
+    }),
+    setTranscriptionMode: vi.fn(async (mode) => {
+      state.status.transcriptionMode = mode;
+    }),
+    getModelStatus: vi.fn(async () => structuredClone(state.status.model)),
+    verifyModel: vi.fn(async () => structuredClone(state.status.model)),
+    startModelDownload: vi.fn(async () => {
+      state.status.model.downloading = true;
+      return structuredClone(state.status.model);
+    }),
+    cancelModelDownload: vi.fn(async () => {
+      state.status.model.downloading = false;
+    }),
+    startRecording: vi.fn(async (req) => {
+      const m: MeetingDto = {
+        id: "m-live-1",
+        title: req.title?.trim() || "Reunião sem título",
+        status: "recording",
+        failedStage: null,
+        mode: req.mode ?? "live",
+        startedAt: "2026-12-06T14:00:00Z",
+        endedAt: null,
+        durationMs: 0,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 0,
+      };
+      state.meetings.set(m.id, { meeting: m, segments: [], gaps: [] });
+      state.status.activeMeetingId = m.id;
+      return m;
+    }),
+    pauseRecording: vi.fn(async () => {
+      const id = state.status.activeMeetingId ?? "m-live-1";
+      const detail = state.meetings.get(id);
+      if (!detail) throw new Error("not found");
+      detail.meeting.status = "paused";
+      return structuredClone(detail.meeting);
+    }),
+    resumeRecording: vi.fn(async () => {
+      const id = state.status.activeMeetingId ?? "m-live-1";
+      const detail = state.meetings.get(id);
+      if (!detail) throw new Error("not found");
+      detail.meeting.status = "recording";
+      return structuredClone(detail.meeting);
+    }),
+    recordingElapsedMs: vi.fn(async () => 862_000),
+    stopRecording: vi.fn(async () => {
+      const id = state.status.activeMeetingId ?? "m-live-1";
+      const detail = state.meetings.get(id);
+      if (!detail) throw new Error("not found");
+      detail.meeting.status = "finalizing";
+      return structuredClone(detail.meeting);
+    }),
+    retryMeeting: vi.fn(async (id: string) => {
+      const detail = state.meetings.get(id);
+      if (!detail) throw new Error("not found");
+      detail.meeting.status = "recording";
+      detail.meeting.failedStage = null;
+      return structuredClone(detail.meeting);
+    }),
+    listMeetings: vi.fn(async () =>
+      Array.from(state.meetings.values()).map((d) => structuredClone(d.meeting)),
+    ),
+    getMeeting: vi.fn(async (id: string) => {
+      const detail = state.meetings.get(id);
+      if (!detail) throw new Error("not found");
+      return structuredClone(detail);
+    }),
+    renameMeeting: vi.fn(async (id: string, title: string) => {
+      const detail = state.meetings.get(id);
+      if (!detail) throw new Error("not found");
+      detail.meeting.title = title;
+      return structuredClone(detail.meeting);
+    }),
+    deleteMeeting: vi.fn(async (id: string) => state.meetings.delete(id)),
+    focusMain: vi.fn(async () => {}),
+    onMeetingStatus: vi.fn(async (cb) => {
+      statusListeners.push(cb);
+      return () => {};
+    }),
+    onCaptureGap: vi.fn(async (cb) => {
+      gapListeners.push(cb);
+      return () => {};
+    }),
+    onCaptureLevel: vi.fn(async (cb) => {
+      levelListeners.push(cb);
+      return () => {};
+    }),
+    onTranscriptSegments: vi.fn(async (cb) => {
+      segmentListeners.push(cb);
+      return () => {};
+    }),
+    onModelProgress: vi.fn(async (cb) => {
+      modelProgressListeners.push(cb);
+      return () => {};
+    }),
+    onModelStatus: vi.fn(async (cb) => {
+      modelStatusListeners.push(cb);
+      return () => {};
+    }),
+    onModelError: vi.fn(async (cb) => {
+      modelErrorListeners.push(cb);
+      return () => {};
+    }),
+  };
+
+  return {
+    backend,
+    controls: {
+      emitStatus: (m) => {
+        for (const cb of statusListeners) cb(m);
+      },
+      emitGap: (p) => {
+        for (const cb of gapListeners) cb(p);
+      },
+      emitLevel: (p) => {
+        for (const cb of levelListeners) cb(p);
+      },
+      emitSegments: (p) => {
+        for (const cb of segmentListeners) cb(p);
+      },
+      emitModelProgress: (p) => {
+        for (const cb of modelProgressListeners) cb(p);
+      },
+      emitModelStatus: (m) => {
+        state.status.model = m;
+        for (const cb of modelStatusListeners) cb(m);
+      },
+      emitModelError: (e) => {
+        for (const cb of modelErrorListeners) cb(e);
+      },
+    },
+  };
+}
+
+const READY_STATUS: AppStatus = {
+  consentAccepted: true,
+  microphoneId: "mic-brio",
+  transcriptionMode: "live",
+  model: {
+    name: "small",
+    status: "ready",
+    approxSizeBytes: 487_601_967,
+    path: "C:\\Users\\demo\\AppData\\Local\\Pauta\\models\\ggml-small.bin",
+    downloading: false,
+    engineAvailable: true,
+  },
+  activeMeetingId: null,
+};
+
+afterEach(() => {
+  cleanup();
+  window.location.hash = "";
+  vi.restoreAllMocks();
+});
+
+describe("Pauta Desktop UI (Spec 002)", () => {
+  it("bloqueia avanço no onboarding sem consentimento e bloqueia conclusão com checksum inválido", async () => {
+    const user = userEvent.setup();
+    const { backend, controls } = createMockBackend({
+      ...READY_STATUS,
+      consentAccepted: false,
+      model: { ...READY_STATUS.model, status: "not_installed" },
+    });
+
+    render(<App backend={backend} />);
+
+    const nextBtn = await screen.findByRole("button", { name: /Avançar/i });
+    expect(nextBtn).toBeDisabled();
+
+    await user.click(screen.getByRole("checkbox"));
+    expect(nextBtn).toBeEnabled();
+    await user.click(nextBtn);
+
+    // Passo 2: Microfone
+    await screen.findByText(/Passo 2 de 3/i);
+    await user.click(screen.getByRole("button", { name: /Avançar/i }));
+
+    // Passo 3: Modelo small
+    await screen.findByText(/Passo 3 de 3/i);
+    const finishBtn = screen.getByRole("button", { name: /Concluir/i });
+    expect(finishBtn).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: /Baixar modelo small/i }));
+    act(() => {
+      controls.emitModelError({
+        code: "checksum_mismatch",
+        message: "o arquivo do modelo está corrompido (SHA-256 não confere) e foi descartado",
+      });
+    });
+
+    expect(await screen.findByText(/SHA-256 não confere/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Tentar novamente/i })).toBeInTheDocument();
+    expect(finishBtn).toBeDisabled();
+  });
+
+  it("INV-03 e INV-12: toda lacuna emitida aparece no banner e na linha do tempo sem logar transcrição", async () => {
+    const user = userEvent.setup();
+    const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { backend, controls } = createMockBackend(READY_STATUS);
+
+    render(<App backend={backend} />);
+
+    await user.click(await screen.findByRole("button", { name: /Nova reunião/i }));
+    await user.click(screen.getByRole("button", { name: /Iniciar gravação/i }));
+
+    await screen.findByRole("button", { name: /Encerrar/i });
+
+    act(() => {
+      controls.emitSegments({
+        meetingId: "m-live-1",
+        segments: [
+          {
+            id: "seg-1",
+            startMs: 12_000,
+            endMs: 15_000,
+            text: "Informacao confidencial da reuniao",
+            source: "microphone",
+            final: true,
+          },
+        ],
+      });
+      controls.emitGap({
+        meetingId: "m-live-1",
+        gap: {
+          id: "gap-1",
+          meetingId: "m-live-1",
+          kind: "device_change",
+          source: "system",
+          startMs: 16_000,
+          durationMs: 120,
+          reason: "saída alterada para fone Bluetooth",
+        },
+      });
+    });
+
+    expect(await screen.findByText("Informacao confidencial da reuniao")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/120 ms/i);
+    expect(screen.getByTestId("inline-gap-gap-1")).toHaveTextContent(
+      /saída alterada para fone Bluetooth/i,
+    );
+
+    // INV-12: nenhum texto transcrito no console
+    for (const call of consoleSpy.mock.calls) {
+      expect(call.join(" ")).not.toContain("Informacao confidencial da reuniao");
+    }
+  });
+
+  it("recupera reunião persistida após reinício, permite copiar e excluir com confirmação", async () => {
+    const user = userEvent.setup();
+    const savedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-saved-1",
+        title: "Revisão de arquitetura — Q4",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-05T13:30:00Z",
+        endedAt: "2026-12-05T14:08:00Z",
+        durationMs: 2_280_000,
+        interrupted: false,
+        gapCount: 1,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "s-1",
+          startMs: 60_000,
+          endMs: 65_000,
+          text: "Tudo salvo no SQLite local.",
+          source: "system",
+          final: true,
+        },
+      ],
+      gaps: [
+        {
+          id: "g-1",
+          meetingId: "m-saved-1",
+          kind: "discontinuity",
+          source: "microphone",
+          startMs: 120_000,
+          durationMs: 85,
+          reason: "descontinuidade",
+        },
+      ],
+    };
+
+    const { backend } = createMockBackend(READY_STATUS, [savedMeeting]);
+    render(<App backend={backend} />);
+
+    await user.click(await screen.findByText("Revisão de arquitetura — Q4"));
+    expect(await screen.findByText("Tudo salvo no SQLite local.")).toBeInTheDocument();
+    expect(screen.getByText(/1 lacuna registrada/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Excluir/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar exclusão/i }));
+
+    await waitFor(() => {
+      expect(backend.deleteMeeting).toHaveBeenCalledWith("m-saved-1");
+    });
+  });
+
+  it("renderiza a pill flutuante na rota #/pill e sinaliza lacunas (INV-03)", async () => {
+    window.location.hash = "#/pill";
+    const { backend, controls } = createMockBackend({
+      ...READY_STATUS,
+      activeMeetingId: "m-live-1",
+    });
+
+    render(<App backend={backend} />);
+    await screen.findByText(/14:22/);
+
+    act(() => {
+      controls.emitGap({
+        meetingId: "m-live-1",
+        gap: {
+          id: "gap-pill-1",
+          meetingId: "m-live-1",
+          kind: "stream_drop",
+          source: "system",
+          startMs: 5000,
+          durationMs: 210,
+          reason: "queda momentânea",
+        },
+      });
+    });
+
+    expect(await screen.findByText(/Lacuna/i)).toBeInTheDocument();
+  });
+
+  it("restaura sessão ativa e lacunas ao reabrir a janela principal e a pill em estado pausado", async () => {
+    const pausedDetail: MeetingDetailDto = {
+      meeting: {
+        id: "m-active-paused",
+        title: "Sessão em andamento",
+        status: "paused",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-06T12:00:00Z",
+        endedAt: null,
+        durationMs: 300_000,
+        interrupted: false,
+        gapCount: 1,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "seg-prev",
+          startMs: 10_000,
+          endMs: 14_000,
+          text: "Segmento já salvo antes de reabrir.",
+          source: "microphone",
+          final: true,
+        },
+      ],
+      gaps: [
+        {
+          id: "gap-prev",
+          meetingId: "m-active-paused",
+          kind: "device_change",
+          source: "system",
+          startMs: 20_000,
+          durationMs: 140,
+          reason: "fone reconectado",
+        },
+      ],
+    };
+
+    const { backend } = createMockBackend({ ...READY_STATUS, activeMeetingId: "m-active-paused" }, [
+      pausedDetail,
+    ]);
+
+    // 1) Janela principal restaura captura ativa + segmentos + lacunas
+    render(<App backend={backend} />);
+    expect(await screen.findByText("Segmento já salvo antes de reabrir.")).toBeInTheDocument();
+    expect(screen.getByTestId("inline-gap-gap-prev")).toHaveTextContent(/fone reconectado/i);
+    expect(screen.getByRole("button", { name: /Retomar/i })).toBeInTheDocument();
+
+    // 2) Pill hidrata status Pausada e badge Lacuna imediatamente
+    cleanup();
+    window.location.hash = "#/pill";
+    render(<App backend={backend} />);
+    expect(await screen.findByText(/Pausada/i)).toBeInTheDocument();
+    expect(screen.getByText(/Lacuna/i)).toBeInTheDocument();
+  });
+
+  it("exibe erros ao falhar rename ou cópia, reverte título e não confirma cópia", async () => {
+    const user = userEvent.setup();
+    const savedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-err-1",
+        title: "Título original",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-05T13:30:00Z",
+        endedAt: "2026-12-05T14:00:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "s-1",
+          startMs: 1000,
+          endMs: 3000,
+          text: "Texto da reunião",
+          source: "microphone",
+          final: true,
+        },
+      ],
+      gaps: [],
+    };
+
+    const { backend } = createMockBackend(READY_STATUS, [savedMeeting]);
+    backend.renameMeeting = vi.fn(async () => {
+      throw { code: "sqlite_error", message: "falha ao renomear no banco" };
+    });
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async () => {
+          throw new Error("clipboard bloqueado");
+        }),
+      },
+    });
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByText("Título original"));
+
+    const titleInput = await screen.findByLabelText("Título da reunião");
+    await user.clear(titleInput);
+    await user.type(titleInput, "Novo título");
+    titleInput.blur();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/falha ao renomear no banco/i);
+    expect(titleInput).toHaveValue("Título original");
+
+    await user.click(screen.getByRole("button", { name: /Copiar transcrição/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/clipboard bloqueado/i);
+    expect(screen.queryByText(/^Copiado$/i)).not.toBeInTheDocument();
+  });
+
+  it("acompanha mudanças dinâmicas de tema do Windows quando preferência é system", async () => {
+    let matches = false;
+    let changeHandler: (() => void) | null = null;
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        get matches() {
+          return matches;
+        },
+        addEventListener: (_ev: string, fn: () => void) => {
+          changeHandler = fn;
+        },
+        removeEventListener: () => {
+          changeHandler = null;
+        },
+      })),
+    );
+
+    const { backend } = createMockBackend(READY_STATUS);
+    render(<App backend={backend} />);
+    await screen.findByRole("button", { name: /Nova reunião/i });
+
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    matches = true;
+    act(() => {
+      changeHandler?.();
+    });
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("não desvia a captura ativa se outra reunião concluir durante startRecording e exibe erro da pill", async () => {
+    const user = userEvent.setup();
+    const { backend, controls } = createMockBackend(READY_STATUS);
+
+    let resolveStart: ((m: MeetingDto) => void) | null = null;
+    backend.startRecording = vi.fn(
+      () =>
+        new Promise<MeetingDto>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByRole("button", { name: /Nova reunião/i }));
+    await user.click(screen.getByRole("button", { name: /Iniciar gravação/i }));
+
+    // Outra reunião finaliza em segundo plano enquanto startRecording ainda aguarda
+    act(() => {
+      controls.emitStatus({
+        id: "m-old-bg",
+        title: "Reunião antiga",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-06T10:00:00Z",
+        endedAt: "2026-12-06T10:30:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 3,
+      });
+    });
+
+    // Agora startRecording resolve com a nova reunião
+    const newMeeting: MeetingDto = {
+      id: "m-new-live",
+      title: "Nova gravação real",
+      status: "recording",
+      failedStage: null,
+      mode: "live",
+      startedAt: "2026-12-06T12:00:00Z",
+      endedAt: null,
+      durationMs: 0,
+      interrupted: false,
+      gapCount: 0,
+      segmentCount: 0,
+    };
+    backend.getMeeting = vi.fn(async () => ({ meeting: newMeeting, segments: [], gaps: [] }));
+
+    act(() => {
+      resolveStart?.(newMeeting);
+    });
+
+    // Continua na tela de captura da reunião nova, sem abrir detalhe da antiga
+    expect(await screen.findByRole("button", { name: /^Encerrar$/i })).toBeInTheDocument();
+    expect(screen.getByText("Nova gravação real")).toBeInTheDocument();
+
+    // Pill exibe alerta quando getMeeting falha na hidratação
+    cleanup();
+    window.location.hash = "#/pill";
+    const pillMock = createMockBackend({ ...READY_STATUS, activeMeetingId: "m-err-pill" });
+    pillMock.backend.getMeeting = vi.fn(async () => {
+      throw { code: "sqlite_error", message: "erro ao ler sessão" };
+    });
+    render(<App backend={pillMock.backend} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Erro/i);
+  });
+});

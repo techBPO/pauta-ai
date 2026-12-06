@@ -1,0 +1,565 @@
+import type { CaptureGap, TranscriptSegment } from "@pauta/shared";
+import { Mic, Plus } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActiveCaptureView } from "./components/ActiveCaptureView.tsx";
+import { MeetingDetailView } from "./components/MeetingDetailView.tsx";
+import { OnboardingWizard } from "./components/OnboardingWizard.tsx";
+import { PillWindow } from "./components/PillWindow.tsx";
+import { SettingsDialog } from "./components/SettingsDialog.tsx";
+import { Sidebar } from "./components/Sidebar.tsx";
+import { Button } from "./components/ui/Primitives.tsx";
+import {
+  type AppStatus,
+  type AudioDevice,
+  createTauriBackend,
+  type DesktopBackend,
+  type DownloadProgress,
+  extractErrorMessage,
+  type MeetingDetailDto,
+  type MeetingDto,
+  type TranscriptionMode,
+} from "./lib/backend.ts";
+import {
+  applyTheme,
+  loadThemePreference,
+  saveThemePreference,
+  subscribeSystemTheme,
+  type ThemePreference,
+} from "./lib/theme.ts";
+
+type ViewState = { kind: "empty" } | { kind: "capture" } | { kind: "detail"; meetingId: string };
+
+function mergeGaps(existing: CaptureGap[], incoming: CaptureGap[]): CaptureGap[] {
+  const byId = new Map(existing.map((g) => [g.id, g]));
+  for (const gap of incoming) {
+    byId.set(gap.id, gap);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.startMs - b.startMs);
+}
+
+function mergeSegments(
+  existing: TranscriptSegment[],
+  incoming: TranscriptSegment[],
+): TranscriptSegment[] {
+  const byId = new Map(existing.map((s) => [s.id, s]));
+  for (const seg of incoming) {
+    byId.set(seg.id, seg);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.startMs - b.startMs);
+}
+
+export function App({ backend: injectedBackend }: { backend?: DesktopBackend } = {}) {
+  const backend = useMemo(() => injectedBackend ?? createTauriBackend(), [injectedBackend]);
+  const isPillRoute = window.location.hash === "#/pill";
+
+  const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
+  const [appStatus, setAppStatus] = useState<AppStatus | null>(null);
+  const [onboardingDone, setOnboardingDone] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+
+  const [devices, setDevices] = useState<AudioDevice[]>([]);
+  const [meetings, setMeetings] = useState<MeetingDto[]>([]);
+  const [view, setView] = useState<ViewState>({ kind: "empty" });
+  const [selectedDetail, setSelectedDetail] = useState<MeetingDetailDto | null>(null);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [verifyingModel, setVerifyingModel] = useState(false);
+
+  // Estado da captura ativa
+  const [draftTitle, setDraftTitle] = useState("");
+  const [selectedMicId, setSelectedMicId] = useState("");
+  const [mode, setMode] = useState<TranscriptionMode>("live");
+  const [activeMeeting, setActiveMeeting] = useState<MeetingDto | null>(null);
+  const [liveSegments, setLiveSegments] = useState<TranscriptSegment[]>([]);
+  const [liveGaps, setLiveGaps] = useState<CaptureGap[]>([]);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [micLevelDbfs, setMicLevelDbfs] = useState(-100);
+  const [systemLevelDbfs, setSystemLevelDbfs] = useState(-100);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Ref estável para evitar recriar listeners e perder lacunas/segmentos durante transições
+  const activeMeetingIdRef = useRef<string | null>(null);
+  const startingCaptureRef = useRef(false);
+  const pendingSegmentsRef = useRef<Map<string, TranscriptSegment[]>>(new Map());
+  const pendingGapsRef = useRef<Map<string, CaptureGap[]>>(new Map());
+
+  useEffect(() => {
+    activeMeetingIdRef.current = activeMeeting?.id ?? null;
+  }, [activeMeeting]);
+
+  useEffect(() => {
+    applyTheme(theme);
+    saveThemePreference(theme);
+    return subscribeSystemTheme(theme, () => applyTheme(theme));
+  }, [theme]);
+
+  const refreshMeetings = useCallback(async () => {
+    const list = await backend.listMeetings();
+    setMeetings(list);
+  }, [backend]);
+
+  // Hidratação inicial (incluindo restauração de sessão ativa ao reabrir a janela)
+  useEffect(() => {
+    if (isPillRoute) return;
+    let active = true;
+
+    void Promise.all([backend.getAppStatus(), backend.listMeetings(), backend.listMicrophones()])
+      .then(async ([status, list, mics]) => {
+        if (!active) return;
+        setAppStatus(status);
+        setOnboardingDone(status.consentAccepted && status.model.status === "ready");
+        setSelectedMicId(
+          status.microphoneId ?? mics.find((d) => d.isDefault)?.id ?? mics[0]?.id ?? "",
+        );
+        setMode(status.transcriptionMode);
+        setMeetings(list);
+        setDevices(mics);
+
+        if (status.activeMeetingId) {
+          activeMeetingIdRef.current = status.activeMeetingId;
+          try {
+            const [detail, ms] = await Promise.all([
+              backend.getMeeting(status.activeMeetingId),
+              backend.recordingElapsedMs(),
+            ]);
+            if (!active) return;
+            setActiveMeeting(detail.meeting);
+            setLiveSegments((prev) => mergeSegments(prev, detail.segments));
+            setLiveGaps((prev) => mergeGaps(prev, detail.gaps));
+            setElapsedMs(ms ?? detail.meeting.durationMs);
+            setView({ kind: "capture" });
+          } catch (err) {
+            if (active) setGlobalError(extractErrorMessage(err));
+          }
+        }
+      })
+      .catch((err) => {
+        if (active) setGlobalError(extractErrorMessage(err));
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [backend, isPillRoute]);
+
+  // Listeners estáveis (montados uma única vez para nunca perder eventos INV-03)
+  useEffect(() => {
+    if (isPillRoute) return;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    void Promise.all([
+      backend.onModelProgress((p) => {
+        if (active) setDownloadProgress(p);
+      }),
+      backend.onModelStatus((info) => {
+        if (!active) return;
+        setAppStatus((prev) => (prev ? { ...prev, model: info } : prev));
+        if (info.status === "ready") {
+          setModelError(null);
+        }
+      }),
+      backend.onModelError((err) => {
+        if (active) setModelError(err.message);
+      }),
+      backend.onMeetingStatus((meeting) => {
+        if (!active) return;
+        setMeetings((prev) => {
+          const exists = prev.some((m) => m.id === meeting.id);
+          return exists ? prev.map((m) => (m.id === meeting.id ? meeting : m)) : [meeting, ...prev];
+        });
+        const isCurrent = activeMeetingIdRef.current === meeting.id;
+        const isNewRecording =
+          startingCaptureRef.current &&
+          activeMeetingIdRef.current === null &&
+          meeting.status === "recording";
+        if (isCurrent || isNewRecording) {
+          activeMeetingIdRef.current = meeting.id;
+          setActiveMeeting(meeting);
+        }
+        if (meeting.status === "transcribed" && isCurrent) {
+          void backend
+            .getMeeting(meeting.id)
+            .then((detail) => {
+              if (!active) return;
+              setSelectedDetail(detail);
+              setView({ kind: "detail", meetingId: meeting.id });
+            })
+            .catch((err) => {
+              if (active) setGlobalError(extractErrorMessage(err));
+            });
+        }
+      }),
+      backend.onTranscriptSegments(({ meetingId, segments }) => {
+        if (!active) return;
+        const currentId = activeMeetingIdRef.current;
+        if (currentId === meetingId) {
+          setLiveSegments((prev) => mergeSegments(prev, segments));
+          return;
+        }
+        if (currentId === null && startingCaptureRef.current) {
+          const prev = pendingSegmentsRef.current.get(meetingId) ?? [];
+          pendingSegmentsRef.current.set(meetingId, mergeSegments(prev, segments));
+        }
+      }),
+      backend.onCaptureGap(({ meetingId, gap }) => {
+        if (!active) return;
+        const currentId = activeMeetingIdRef.current;
+        if (currentId === meetingId) {
+          setLiveGaps((prev) => mergeGaps(prev, [gap]));
+          return;
+        }
+        if (currentId === null && startingCaptureRef.current) {
+          const prev = pendingGapsRef.current.get(meetingId) ?? [];
+          pendingGapsRef.current.set(meetingId, mergeGaps(prev, [gap]));
+        }
+      }),
+      backend.onCaptureLevel(({ source, level }) => {
+        if (!active) return;
+        if (source === "microphone") setMicLevelDbfs(level.rmsDbfs);
+        else setSystemLevelDbfs(level.rmsDbfs);
+      }),
+    ]).then((fns) => {
+      if (!active) {
+        for (const fn of fns) fn();
+        return;
+      }
+      unlisteners.push(...fns);
+    });
+
+    return () => {
+      active = false;
+      for (const fn of unlisteners) fn();
+    };
+  }, [backend, isPillRoute]);
+
+  useEffect(() => {
+    if (activeMeeting?.status !== "recording") return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void backend
+        .recordingElapsedMs()
+        .then((ms) => {
+          if (active && ms !== null) setElapsedMs(ms);
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [activeMeeting?.status, backend]);
+
+  if (isPillRoute) {
+    return <PillWindow backend={backend} />;
+  }
+
+  if (!appStatus) {
+    return (
+      <div className="flex h-full items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--text-muted)]">
+        {globalError ?? "Carregando Pauta…"}
+      </div>
+    );
+  }
+
+  if (!onboardingDone) {
+    return (
+      <OnboardingWizard
+        backend={backend}
+        initialConsent={appStatus.consentAccepted}
+        initialMicId={appStatus.microphoneId}
+        model={appStatus.model}
+        downloadProgress={downloadProgress}
+        modelError={modelError}
+        onComplete={() => setOnboardingDone(true)}
+      />
+    );
+  }
+
+  const handleOpenNewMeeting = () => {
+    setDraftTitle("");
+    setActiveMeeting(null);
+    activeMeetingIdRef.current = null;
+    setLiveSegments([]);
+    setLiveGaps([]);
+    setElapsedMs(0);
+    setCaptureError(null);
+    setGlobalError(null);
+    setView({ kind: "capture" });
+  };
+
+  const handleSelectMeeting = async (id: string) => {
+    setGlobalError(null);
+    if (activeMeeting && activeMeeting.id === id && activeMeeting.status !== "transcribed") {
+      setView({ kind: "capture" });
+      return;
+    }
+    try {
+      const detail = await backend.getMeeting(id);
+      setSelectedDetail(detail);
+      setView({ kind: "detail", meetingId: id });
+    } catch (err) {
+      setGlobalError(extractErrorMessage(err));
+    }
+  };
+
+  const handleStartRecording = async () => {
+    setBusy(true);
+    setCaptureError(null);
+    setGlobalError(null);
+    // Limpa estado antes de iniciar para não descartar eventos emitidos durante startRecording
+    setLiveSegments([]);
+    setLiveGaps([]);
+    setElapsedMs(0);
+    pendingSegmentsRef.current.clear();
+    pendingGapsRef.current.clear();
+    startingCaptureRef.current = true;
+    try {
+      const m = await backend.startRecording({
+        title: draftTitle.trim() || undefined,
+        microphoneId: selectedMicId || undefined,
+        mode,
+      });
+      activeMeetingIdRef.current = m.id;
+      setActiveMeeting(m);
+      const bufferedSegments = pendingSegmentsRef.current.get(m.id) ?? [];
+      const bufferedGaps = pendingGapsRef.current.get(m.id) ?? [];
+      if (bufferedSegments.length > 0) {
+        setLiveSegments((prev) => mergeSegments(prev, bufferedSegments));
+      }
+      if (bufferedGaps.length > 0) {
+        setLiveGaps((prev) => mergeGaps(prev, bufferedGaps));
+      }
+      try {
+        const detail = await backend.getMeeting(m.id);
+        setLiveSegments((prev) => mergeSegments(prev, detail.segments));
+        setLiveGaps((prev) => mergeGaps(prev, detail.gaps));
+      } catch (err) {
+        setCaptureError(extractErrorMessage(err));
+      }
+      await refreshMeetings();
+    } catch (err) {
+      setCaptureError(extractErrorMessage(err));
+    } finally {
+      pendingSegmentsRef.current.clear();
+      pendingGapsRef.current.clear();
+      startingCaptureRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handlePause = async () => {
+    setBusy(true);
+    setCaptureError(null);
+    try {
+      setActiveMeeting(await backend.pauseRecording());
+    } catch (err) {
+      setCaptureError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResume = async () => {
+    setBusy(true);
+    setCaptureError(null);
+    try {
+      setActiveMeeting(await backend.resumeRecording());
+    } catch (err) {
+      setCaptureError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStop = async () => {
+    setBusy(true);
+    setCaptureError(null);
+    try {
+      setActiveMeeting(await backend.stopRecording());
+    } catch (err) {
+      setCaptureError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRetry = async () => {
+    if (!activeMeeting) return;
+    setBusy(true);
+    setCaptureError(null);
+    try {
+      setActiveMeeting(await backend.retryMeeting(activeMeeting.id));
+    } catch (err) {
+      setCaptureError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRename = async (id: string, title: string) => {
+    const updated = await backend.renameMeeting(id, title);
+    setMeetings((prev) => prev.map((m) => (m.id === id ? updated : m)));
+    setSelectedDetail((prev) =>
+      prev && prev.meeting.id === id ? { ...prev, meeting: updated } : prev,
+    );
+  };
+
+  const handleDelete = async (id: string) => {
+    await backend.deleteMeeting(id);
+    setMeetings((prev) => prev.filter((m) => m.id !== id));
+    if (selectedDetail?.meeting.id === id) {
+      setSelectedDetail(null);
+      setView({ kind: "empty" });
+    }
+  };
+
+  const handleVerifyModelFromSettings = async () => {
+    setVerifyingModel(true);
+    setSettingsError(null);
+    try {
+      const info = await backend.verifyModel();
+      setAppStatus((prev) => (prev ? { ...prev, model: info } : prev));
+    } catch (err) {
+      setSettingsError(extractErrorMessage(err));
+    } finally {
+      setVerifyingModel(false);
+    }
+  };
+
+  const isRecording = activeMeeting?.status === "recording";
+
+  return (
+    <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <Sidebar
+        meetings={meetings}
+        selectedMeetingId={
+          view.kind === "detail"
+            ? view.meetingId
+            : view.kind === "capture"
+              ? (activeMeeting?.id ?? null)
+              : null
+        }
+        activeMeetingId={
+          activeMeeting &&
+          (activeMeeting.status === "recording" || activeMeeting.status === "paused")
+            ? activeMeeting.id
+            : null
+        }
+        isRecording={isRecording}
+        model={appStatus.model}
+        onNewMeeting={handleOpenNewMeeting}
+        onSelectMeeting={(id) => void handleSelectMeeting(id)}
+        onOpenSettings={() => {
+          setSettingsError(null);
+          setSettingsOpen(true);
+        }}
+      />
+
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {globalError && (
+          <div
+            role="alert"
+            className="border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-2.5 text-xs text-[var(--danger)]"
+          >
+            {globalError}
+          </div>
+        )}
+
+        {view.kind === "capture" ? (
+          <ActiveCaptureView
+            meeting={activeMeeting}
+            draftTitle={draftTitle}
+            onDraftTitleChange={setDraftTitle}
+            devices={devices}
+            selectedMicId={selectedMicId}
+            onSelectMic={(id) => {
+              setSelectedMicId(id);
+              void backend
+                .setMicrophone(id)
+                .catch((err) => setCaptureError(extractErrorMessage(err)));
+            }}
+            mode={mode}
+            onModeChange={(next) => {
+              setMode(next);
+              void backend
+                .setTranscriptionMode(next)
+                .catch((err) => setCaptureError(extractErrorMessage(err)));
+            }}
+            elapsedMs={elapsedMs}
+            micLevelDbfs={micLevelDbfs}
+            systemLevelDbfs={systemLevelDbfs}
+            segments={liveSegments}
+            gaps={liveGaps}
+            errorMessage={captureError}
+            busy={busy}
+            onStart={() => void handleStartRecording()}
+            onPause={() => void handlePause()}
+            onResume={() => void handleResume()}
+            onStop={() => void handleStop()}
+            onRetry={() => void handleRetry()}
+            onOpenSaved={() => {
+              if (activeMeeting) void handleSelectMeeting(activeMeeting.id);
+            }}
+          />
+        ) : view.kind === "detail" && selectedDetail ? (
+          <MeetingDetailView
+            detail={selectedDetail}
+            onRename={handleRename}
+            onDelete={handleDelete}
+          />
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+            <div className="max-w-sm">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+                <Mic className="h-5 w-5" />
+              </div>
+              <h1 className="mt-4 text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+                {meetings.length === 0 ? "Nenhuma reunião gravada ainda" : "Selecione uma reunião"}
+              </h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
+                Tudo fica salvo localmente em SQLite e o áudio temporário é descartado
+                automaticamente ao encerrar a transcrição.
+              </p>
+              <div className="mt-5">
+                <Button variant="primary" onClick={handleOpenNewMeeting}>
+                  <Plus className="h-4 w-4" />
+                  Iniciar primeira reunião
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      <SettingsDialog
+        open={settingsOpen}
+        devices={devices}
+        selectedMicId={selectedMicId}
+        mode={mode}
+        theme={theme}
+        model={appStatus.model}
+        errorMessage={settingsError}
+        verifying={verifyingModel}
+        onSelectMic={(id) => {
+          setSelectedMicId(id);
+          void backend.setMicrophone(id).catch((err) => setSettingsError(extractErrorMessage(err)));
+        }}
+        onModeChange={(next) => {
+          setMode(next);
+          void backend
+            .setTranscriptionMode(next)
+            .catch((err) => setSettingsError(extractErrorMessage(err)));
+        }}
+        onThemeChange={setTheme}
+        onVerifyModel={() => {
+          void handleVerifyModelFromSettings();
+        }}
+        onClose={() => setSettingsOpen(false)}
+      />
+    </div>
+  );
+}
