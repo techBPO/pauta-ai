@@ -14,6 +14,8 @@ import type {
   MeetingDetailDto,
   MeetingDto,
   ModelInfo,
+  PartialEventPayload,
+  ReconnectingEventPayload,
   SegmentsEventPayload,
 } from "./lib/backend.ts";
 
@@ -22,6 +24,8 @@ interface MockControllers {
   emitGap: (p: GapEventPayload) => void;
   emitLevel: (p: LevelEventPayload) => void;
   emitSegments: (p: SegmentsEventPayload) => void;
+  emitPartial: (p: PartialEventPayload) => void;
+  emitReconnecting: (p: ReconnectingEventPayload) => void;
   emitModelProgress: (p: DownloadProgress) => void;
   emitModelStatus: (m: ModelInfo) => void;
   emitModelError: (e: CommandError) => void;
@@ -35,6 +39,8 @@ function createMockBackend(
   const gapListeners: Array<(p: GapEventPayload) => void> = [];
   const levelListeners: Array<(p: LevelEventPayload) => void> = [];
   const segmentListeners: Array<(p: SegmentsEventPayload) => void> = [];
+  const partialListeners: Array<(p: PartialEventPayload) => void> = [];
+  const reconnectingListeners: Array<(p: ReconnectingEventPayload) => void> = [];
   const modelProgressListeners: Array<(p: DownloadProgress) => void> = [];
   const modelStatusListeners: Array<(m: ModelInfo) => void> = [];
   const modelErrorListeners: Array<(e: CommandError) => void> = [];
@@ -60,6 +66,21 @@ function createMockBackend(
     setTranscriptionMode: vi.fn(async (mode) => {
       state.status.transcriptionMode = mode;
     }),
+    setSttProvider: vi.fn(async (provider) => {
+      state.status.sttProvider = provider;
+    }),
+    setDeepgramRegion: vi.fn(async (region) => {
+      state.status.deepgramRegion = region;
+    }),
+    setDeepgramDiarize: vi.fn(async (enabled) => {
+      state.status.deepgramDiarize = enabled;
+    }),
+    setDeepgramApiKey: vi.fn(async () => {
+      state.status.hasDeepgramApiKey = true;
+    }),
+    deleteDeepgramApiKey: vi.fn(async () => {
+      state.status.hasDeepgramApiKey = false;
+    }),
     getModelStatus: vi.fn(async () => structuredClone(state.status.model)),
     verifyModel: vi.fn(async () => structuredClone(state.status.model)),
     startModelDownload: vi.fn(async () => {
@@ -76,6 +97,8 @@ function createMockBackend(
         status: "recording",
         failedStage: null,
         mode: req.mode ?? "live",
+        sttProvider: req.sttProvider ?? state.status.sttProvider,
+        billableDurationMs: 0,
         startedAt: "2026-12-06T14:00:00Z",
         endedAt: null,
         durationMs: 0,
@@ -148,6 +171,14 @@ function createMockBackend(
       segmentListeners.push(cb);
       return () => {};
     }),
+    onTranscriptPartial: vi.fn(async (cb) => {
+      partialListeners.push(cb);
+      return () => {};
+    }),
+    onSttReconnecting: vi.fn(async (cb) => {
+      reconnectingListeners.push(cb);
+      return () => {};
+    }),
     onModelProgress: vi.fn(async (cb) => {
       modelProgressListeners.push(cb);
       return () => {};
@@ -177,6 +208,12 @@ function createMockBackend(
       emitSegments: (p) => {
         for (const cb of segmentListeners) cb(p);
       },
+      emitPartial: (p) => {
+        for (const cb of partialListeners) cb(p);
+      },
+      emitReconnecting: (p) => {
+        for (const cb of reconnectingListeners) cb(p);
+      },
       emitModelProgress: (p) => {
         for (const cb of modelProgressListeners) cb(p);
       },
@@ -195,6 +232,10 @@ const READY_STATUS: AppStatus = {
   consentAccepted: true,
   microphoneId: "mic-brio",
   transcriptionMode: "live",
+  sttProvider: "local_whisper",
+  deepgramRegion: "us",
+  deepgramDiarize: false,
+  hasDeepgramApiKey: false,
   model: {
     name: "small",
     status: "ready",
@@ -598,5 +639,252 @@ describe("Pauta Desktop UI (Spec 002)", () => {
     });
     render(<App backend={pillMock.backend} />);
     expect(await screen.findByRole("alert")).toHaveTextContent(/Erro/i);
+  });
+
+  it("Spec 003: permite escolher Deepgram no onboarding, bloqueia sem API key e conclui após salvar chave", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend({
+      ...READY_STATUS,
+      consentAccepted: true,
+      model: { ...READY_STATUS.model, status: "not_installed" },
+    });
+
+    render(<App backend={backend} />);
+
+    // Vai direto para Passo 3 pois consentimento já foi aceito
+    expect(await screen.findByText(/Motor de transcrição/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Nuvem \(Deepgram Nova-3\)/i }));
+    expect(backend.setSttProvider).toHaveBeenCalledWith("deepgram");
+
+    // Exibe aviso de privacidade e bloqueia conclusão sem API key
+    expect(screen.getByText(/mip_opt_out=true/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Concluir$/i })).toBeDisabled();
+
+    // Seleciona UE, ativa diarização e salva chave (nunca reexibe o segredo no DOM)
+    await user.click(screen.getByRole("button", { name: /^UE$/i }));
+    expect(backend.setDeepgramRegion).toHaveBeenCalledWith("eu");
+    await user.click(screen.getByRole("checkbox", { name: /Diarização/i }));
+    expect(backend.setDeepgramDiarize).toHaveBeenCalledWith(true);
+
+    const secret = "dg_onboarding_secret_key_xyz";
+    await user.type(screen.getByLabelText(/API key da Deepgram/i), secret);
+    await user.click(screen.getByRole("button", { name: /Salvar chave/i }));
+
+    expect(backend.setDeepgramApiKey).toHaveBeenCalledWith(secret);
+    expect(await screen.findByText(/Chave salva no cofre do Windows/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(secret);
+
+    const finishBtn = screen.getByRole("button", { name: /^Concluir$/i });
+    expect(finishBtn).toBeEnabled();
+    await user.click(finishBtn);
+
+    expect(await screen.findByText(/Nenhuma reunião gravada ainda/i)).toBeInTheDocument();
+  });
+
+  it("Spec 003: Ajustes troca provedor, bloqueia gravação Deepgram sem chave e mantém local isolado (INV-04)", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(READY_STATUS);
+
+    render(<App backend={backend} />);
+    await screen.findByText(/Nenhuma reunião gravada ainda/i);
+
+    // Abre Ajustes e troca para Deepgram sem API key
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    await user.click(screen.getByRole("button", { name: /Nuvem \(Deepgram Nova-3\)/i }));
+    expect(backend.setSttProvider).toHaveBeenCalledWith("deepgram");
+    await user.click(screen.getByRole("button", { name: /^Fechar$/i }));
+
+    // Ao abrir Nova reunião sem chave cadastrada, o botão Iniciar gravação fica bloqueado
+    await user.click(screen.getByRole("button", { name: /Iniciar primeira reunião/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Cadastre uma API key da Deepgram/i);
+    expect(screen.getByRole("button", { name: /Iniciar gravação/i })).toBeDisabled();
+
+    // Volta para Local nos Ajustes e grava — garante sttProvider === "local_whisper" (INV-04)
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    await user.click(screen.getByRole("button", { name: /Local \(Whisper small\)/i }));
+    await user.click(screen.getByRole("button", { name: /^Fechar$/i }));
+
+    const startBtn = screen.getByRole("button", { name: /Iniciar gravação/i });
+    expect(startBtn).toBeEnabled();
+    await user.click(startBtn);
+    expect(backend.startRecording).toHaveBeenCalledWith(
+      expect.objectContaining({ sttProvider: "local_whisper" }),
+    );
+  });
+
+  it("Spec 003: exibe parciais em tempo real, speakerId, reconexão, network_drop (INV-03) e duração faturável", async () => {
+    const user = userEvent.setup();
+    const { backend, controls } = createMockBackend({
+      ...READY_STATUS,
+      sttProvider: "deepgram",
+      deepgramDiarize: true,
+      hasDeepgramApiKey: true,
+    });
+
+    render(<App backend={backend} />);
+    await screen.findByText(/Nenhuma reunião gravada ainda/i);
+
+    await user.click(screen.getByRole("button", { name: /Iniciar primeira reunião/i }));
+    await user.click(screen.getByRole("button", { name: /Iniciar gravação/i }));
+    expect(await screen.findByRole("button", { name: /^Encerrar$/i })).toBeInTheDocument();
+    expect(screen.getByText(/^Deepgram$/i)).toBeInTheDocument();
+
+    // Emite parcial em tempo real (itálico) e aviso de reconexão
+    act(() => {
+      controls.emitPartial({
+        meetingId: "m-live-1",
+        segment: {
+          id: "partial-1",
+          startMs: 1_000,
+          endMs: 1_400,
+          text: "Texto parcial ao vivo",
+          source: "system",
+          final: false,
+        },
+      });
+      controls.emitReconnecting({ meetingId: "m-live-1", reconnecting: true });
+    });
+
+    expect(await screen.findByText("Texto parcial ao vivo")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(/Reconectando à Deepgram/i);
+
+    // Emite final com speakerId (substituindo o parcial) e lacuna network_drop (INV-03)
+    const finalSeg = {
+      id: "seg-final-1",
+      startMs: 1_000,
+      endMs: 2_000,
+      text: "Texto final confirmado",
+      source: "system" as const,
+      final: true,
+      speakerId: "Falante 1",
+    };
+    const netGap = {
+      id: "gap-net-ui-1",
+      meetingId: "m-live-1",
+      kind: "network_drop" as const,
+      source: "system" as const,
+      startMs: 3_000,
+      durationMs: 1_200,
+      reason: "reconnect_buffer_overflow",
+    };
+    act(() => {
+      controls.emitReconnecting({ meetingId: "m-live-1", reconnecting: false });
+      controls.emitSegments({ meetingId: "m-live-1", segments: [finalSeg] });
+      controls.emitGap({ meetingId: "m-live-1", gap: netGap });
+    });
+
+    expect(await screen.findByText("Texto final confirmado")).toBeInTheDocument();
+    expect(screen.queryByText("Texto parcial ao vivo")).not.toBeInTheDocument();
+    expect(screen.getByText(/Remoto · Falante 1/i)).toBeInTheDocument();
+    expect(screen.getByTestId("inline-gap-gap-net-ui-1")).toHaveTextContent(/queda de rede/i);
+
+    // Finaliza reunião e verifica duração faturável no Detalhe
+    const transcribedMeeting: MeetingDto = {
+      id: "m-live-1",
+      title: "Reunião Deepgram",
+      status: "transcribed",
+      failedStage: null,
+      mode: "live",
+      sttProvider: "deepgram",
+      billableDurationMs: 120_000,
+      startedAt: "2026-12-06T14:00:00Z",
+      endedAt: "2026-12-06T14:01:00Z",
+      durationMs: 60_000,
+      interrupted: false,
+      gapCount: 1,
+      segmentCount: 1,
+    };
+    backend.getMeeting = vi.fn(async () => ({
+      meeting: transcribedMeeting,
+      segments: [finalSeg],
+      gaps: [netGap],
+    }));
+
+    act(() => {
+      controls.emitStatus(transcribedMeeting);
+    });
+
+    expect(await screen.findByText(/Duração faturável: 02:00/i)).toBeInTheDocument();
+    expect(screen.getByText(/Deepgram Nova-3/i)).toBeInTheDocument();
+
+    // Regressão: eventos tardios de partial/reconnecting da reunião já concluída são ignorados
+    act(() => {
+      controls.emitPartial({
+        meetingId: "m-live-1",
+        segment: {
+          id: "partial-late",
+          startMs: 5_000,
+          endMs: 5_500,
+          text: "Parcial tardio proibido",
+          source: "system",
+          final: false,
+        },
+      });
+      controls.emitReconnecting({ meetingId: "m-live-1", reconnecting: true });
+    });
+    expect(screen.queryByText("Parcial tardio proibido")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Reconectando à Deepgram/i)).not.toBeInTheDocument();
+  });
+
+  it("Spec 003 regressão: captura erro de região/diarização no onboarding, desabilita Concluir durante troca e preserva input se falhar salvar chave", async () => {
+    const user = userEvent.setup();
+    let resolveProviderSwitch: (() => void) | null = null;
+    const { backend } = createMockBackend({
+      ...READY_STATUS,
+      consentAccepted: true,
+      sttProvider: "local_whisper",
+      model: { ...READY_STATUS.model, status: "ready" },
+    });
+    // Força onboarding visível com modelo ready mas sem consentimento inicial
+    const mock2 = createMockBackend({
+      ...READY_STATUS,
+      consentAccepted: false,
+      model: { ...READY_STATUS.model, status: "ready" },
+    });
+    mock2.backend.setSttProvider = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveProviderSwitch = resolve;
+        }),
+    );
+    mock2.backend.setDeepgramRegion = vi.fn(async () => {
+      throw { code: "sqlite_error", message: "falha ao salvar região" };
+    });
+
+    render(<App backend={mock2.backend} />);
+    await user.click(await screen.findByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: /^Avançar$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Avançar$/i }));
+
+    // Modelo local está pronto -> Concluir começa habilitado
+    expect(screen.getByRole("button", { name: /^Concluir$/i })).toBeEnabled();
+
+    // Inicia troca para Deepgram: enquanto pendente, Concluir deve ficar desabilitado
+    await user.click(screen.getByRole("button", { name: /Nuvem \(Deepgram Nova-3\)/i }));
+    expect(screen.getByRole("button", { name: /^Concluir$/i })).toBeDisabled();
+
+    act(() => {
+      resolveProviderSwitch?.();
+    });
+    expect(await screen.findByText(/mip_opt_out=true/i)).toBeInTheDocument();
+
+    // Falha ao trocar região exibe alerta sem rejeição não tratada
+    await user.click(screen.getByRole("button", { name: /^UE$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/falha ao salvar região/i);
+
+    // Nos Ajustes: se falhar salvar chave, preserva o input para não perder o texto digitado
+    cleanup();
+    backend.setDeepgramApiKey = vi.fn(async () => {
+      throw { code: "vault_unavailable", message: "cofre indisponível" };
+    });
+    render(<App backend={backend} />);
+    await screen.findByText(/Nenhuma reunião gravada ainda/i);
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    await user.click(screen.getByRole("button", { name: /Nuvem \(Deepgram Nova-3\)/i }));
+    const input = screen.getByLabelText(/API key da Deepgram/i);
+    await user.type(input, "dg_retry_key");
+    await user.click(screen.getByRole("button", { name: /Salvar chave/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/cofre indisponível/i);
+    expect(input).toHaveValue("dg_retry_key");
   });
 });

@@ -1,4 +1,6 @@
-import { Check, X } from "lucide-react";
+import type { DeepgramRegion, SttProvider } from "@pauta/shared";
+import { Check, Cloud, Cpu, KeyRound, Trash2, X } from "lucide-react";
+import { useState } from "react";
 import type { AudioDevice, ModelInfo, TranscriptionMode } from "../lib/backend.ts";
 import type { ThemePreference } from "../lib/theme.ts";
 import { Button } from "./ui/Primitives.tsx";
@@ -8,12 +10,21 @@ interface SettingsDialogProps {
   devices: AudioDevice[];
   selectedMicId: string;
   mode: TranscriptionMode;
+  sttProvider: SttProvider;
+  deepgramRegion: DeepgramRegion;
+  deepgramDiarize: boolean;
+  hasDeepgramApiKey: boolean;
   theme: ThemePreference;
   model: ModelInfo;
   errorMessage: string | null;
   verifying?: boolean;
   onSelectMic: (id: string) => void;
   onModeChange: (mode: TranscriptionMode) => void;
+  onProviderChange: (provider: SttProvider) => void;
+  onRegionChange: (region: DeepgramRegion) => void;
+  onDiarizeChange: (enabled: boolean) => void;
+  onSaveApiKey: (apiKey: string) => Promise<void>;
+  onDeleteApiKey: () => Promise<void>;
   onThemeChange: (theme: ThemePreference) => void;
   onVerifyModel: () => void;
   onClose: () => void;
@@ -24,17 +35,52 @@ export function SettingsDialog({
   devices,
   selectedMicId,
   mode,
+  sttProvider,
+  deepgramRegion,
+  deepgramDiarize,
+  hasDeepgramApiKey,
   theme,
   model,
   errorMessage,
   verifying = false,
   onSelectMic,
   onModeChange,
+  onProviderChange,
+  onRegionChange,
+  onDiarizeChange,
+  onSaveApiKey,
+  onDeleteApiKey,
   onThemeChange,
   onVerifyModel,
   onClose,
 }: SettingsDialogProps) {
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+
   if (!open) return null;
+
+  const handleSaveKey = async () => {
+    const trimmed = apiKeyInput.trim();
+    if (!trimmed) return;
+    setSavingKey(true);
+    try {
+      await onSaveApiKey(trimmed);
+      setApiKeyInput("");
+    } catch {
+      // Erro exibido pelo dialog; preserva o texto digitado para o usuário corrigir.
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleDeleteKey = async () => {
+    setSavingKey(true);
+    try {
+      await onDeleteApiKey();
+    } finally {
+      setSavingKey(false);
+    }
+  };
 
   return (
     <div
@@ -43,7 +89,7 @@ export function SettingsDialog({
       aria-labelledby="settings-dialog-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
     >
-      <div className="w-full max-w-[480px] rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 shadow-lg">
+      <div className="max-h-[90vh] w-full max-w-[500px] overflow-y-auto rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 shadow-lg">
         <div className="flex items-center justify-between">
           <h2
             id="settings-dialog-title"
@@ -86,30 +132,158 @@ export function SettingsDialog({
 
           <div>
             <span className="block text-xs font-medium text-[var(--text-secondary)]">
-              Modo padrão de transcrição
+              Provedor de transcrição
             </span>
             <div className="mt-1.5 grid grid-cols-2 gap-2">
-              {(
-                [
-                  ["live", "Ao vivo"],
-                  ["post_meeting", "Processar ao encerrar"],
-                ] as const
-              ).map(([value, label]) => (
-                <button
-                  key={value}
-                  type="button"
-                  onClick={() => onModeChange(value)}
-                  className={`h-9 rounded-[6px] border px-3 text-xs font-medium ${
-                    mode === value
-                      ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                      : "border-[var(--border-strong)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+              <button
+                type="button"
+                onClick={() => onProviderChange("local_whisper")}
+                className={`flex h-9 items-center justify-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium ${
+                  sttProvider === "local_whisper"
+                    ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                    : "border-[var(--border-strong)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                Local (Whisper {model.name})
+              </button>
+              <button
+                type="button"
+                onClick={() => onProviderChange("deepgram")}
+                className={`flex h-9 items-center justify-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium ${
+                  sttProvider === "deepgram"
+                    ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                    : "border-[var(--border-strong)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                Nuvem (Deepgram Nova-3)
+              </button>
             </div>
           </div>
+
+          {sttProvider === "deepgram" ? (
+            <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs">
+              <p className="text-[var(--text-secondary)]">
+                Na nuvem, o áudio é enviado à Deepgram com{" "}
+                <code className="font-mono-tabular">mip_opt_out=true</code>. A chave fica salva
+                apenas no cofre do Windows e nunca é reexibida.
+              </p>
+
+              <div>
+                <label
+                  htmlFor="settings-dg-key"
+                  className="block font-medium text-[var(--text-secondary)]"
+                >
+                  API key da Deepgram
+                </label>
+                {hasDeepgramApiKey && (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--success)]">
+                      <KeyRound className="h-3.5 w-3.5" />
+                      Chave salva no cofre do Windows
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={savingKey}
+                      onClick={() => void handleDeleteKey()}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Remover chave
+                    </Button>
+                  </div>
+                )}
+                <div className="mt-1.5 flex gap-2">
+                  <input
+                    id="settings-dg-key"
+                    type="password"
+                    autoComplete="off"
+                    value={apiKeyInput}
+                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    placeholder={
+                      hasDeepgramApiKey
+                        ? "Digite uma nova chave para substituir"
+                        : "Cole sua chave da Deepgram"
+                    }
+                    className="h-9 flex-1 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingKey || apiKeyInput.trim().length === 0}
+                    onClick={() => void handleSaveKey()}
+                  >
+                    {hasDeepgramApiKey ? "Substituir" : "Salvar chave"}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <span className="block font-medium text-[var(--text-secondary)]">Região</span>
+                  <div className="mt-1 grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        ["us", "EUA"],
+                        ["eu", "UE"],
+                      ] as const
+                    ).map(([reg, label]) => (
+                      <button
+                        key={reg}
+                        type="button"
+                        onClick={() => onRegionChange(reg)}
+                        className={`h-8 rounded-[6px] border text-xs font-medium ${
+                          deepgramRegion === reg
+                            ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                            : "border-[var(--border-strong)] text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 self-end rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[var(--text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={deepgramDiarize}
+                    onChange={(e) => onDiarizeChange(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--action-primary)]"
+                  />
+                  <span>Diarização (falantes)</span>
+                </label>
+              </div>
+            </div>
+          ) : (
+            <div>
+              <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                Modo padrão de transcrição
+              </span>
+              <div className="mt-1.5 grid grid-cols-2 gap-2">
+                {(
+                  [
+                    ["live", "Ao vivo"],
+                    ["post_meeting", "Processar ao encerrar"],
+                  ] as const
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => onModeChange(value)}
+                    className={`h-9 rounded-[6px] border px-3 text-xs font-medium ${
+                      mode === value
+                        ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                        : "border-[var(--border-strong)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div>
             <span className="block text-xs font-medium text-[var(--text-secondary)]">Tema</span>

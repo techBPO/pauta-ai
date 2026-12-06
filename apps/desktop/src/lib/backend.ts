@@ -1,9 +1,11 @@
 import type {
   AudioSource,
   CaptureGap,
+  DeepgramRegion,
   Meeting,
   MeetingFailureStage,
   MeetingStatus,
+  SttProvider,
   TranscriptSegment,
 } from "@pauta/shared";
 import { invoke } from "@tauri-apps/api/core";
@@ -25,6 +27,10 @@ export interface AppStatus {
   consentAccepted: boolean;
   microphoneId: string | null;
   transcriptionMode: TranscriptionMode;
+  sttProvider: SttProvider;
+  deepgramRegion: DeepgramRegion;
+  deepgramDiarize: boolean;
+  hasDeepgramApiKey: boolean;
   model: ModelInfo;
   activeMeetingId: string | null;
 }
@@ -68,6 +74,7 @@ export interface StartRecordingRequest {
   title?: string;
   microphoneId?: string;
   mode?: TranscriptionMode;
+  sttProvider?: SttProvider;
 }
 
 export interface GapEventPayload {
@@ -78,6 +85,16 @@ export interface GapEventPayload {
 export interface SegmentsEventPayload {
   meetingId: string;
   segments: TranscriptSegment[];
+}
+
+export interface PartialEventPayload {
+  meetingId: string;
+  segment: TranscriptSegment;
+}
+
+export interface ReconnectingEventPayload {
+  meetingId: string;
+  reconnecting: boolean;
 }
 
 export interface LevelEventPayload {
@@ -92,6 +109,11 @@ export interface DesktopBackend {
   measureMicrophoneLevel(deviceId?: string | null, durationMs?: number): Promise<SignalLevel>;
   setMicrophone(deviceId: string): Promise<void>;
   setTranscriptionMode(mode: TranscriptionMode): Promise<void>;
+  setSttProvider(provider: SttProvider): Promise<void>;
+  setDeepgramRegion(region: DeepgramRegion): Promise<void>;
+  setDeepgramDiarize(enabled: boolean): Promise<void>;
+  setDeepgramApiKey(apiKey: string): Promise<void>;
+  deleteDeepgramApiKey(): Promise<void>;
   getModelStatus(): Promise<ModelInfo>;
   verifyModel(): Promise<ModelInfo>;
   startModelDownload(): Promise<ModelInfo>;
@@ -111,6 +133,8 @@ export interface DesktopBackend {
   onCaptureGap(cb: (payload: GapEventPayload) => void): Promise<UnlistenFn>;
   onCaptureLevel(cb: (payload: LevelEventPayload) => void): Promise<UnlistenFn>;
   onTranscriptSegments(cb: (payload: SegmentsEventPayload) => void): Promise<UnlistenFn>;
+  onTranscriptPartial(cb: (payload: PartialEventPayload) => void): Promise<UnlistenFn>;
+  onSttReconnecting(cb: (payload: ReconnectingEventPayload) => void): Promise<UnlistenFn>;
   onModelProgress(cb: (progress: DownloadProgress) => void): Promise<UnlistenFn>;
   onModelStatus(cb: (info: ModelInfo) => void): Promise<UnlistenFn>;
   onModelError(cb: (err: CommandError) => void): Promise<UnlistenFn>;
@@ -141,6 +165,11 @@ export function createTauriBackend(): DesktopBackend {
       }),
     setMicrophone: (deviceId) => invoke<void>("set_microphone", { deviceId }),
     setTranscriptionMode: (mode) => invoke<void>("set_transcription_mode", { mode }),
+    setSttProvider: (provider) => invoke<void>("set_stt_provider", { provider }),
+    setDeepgramRegion: (region) => invoke<void>("set_deepgram_region", { region }),
+    setDeepgramDiarize: (enabled) => invoke<void>("set_deepgram_diarize", { enabled }),
+    setDeepgramApiKey: (apiKey) => invoke<void>("set_deepgram_api_key", { apiKey }),
+    deleteDeepgramApiKey: () => invoke<void>("delete_deepgram_api_key"),
     getModelStatus: () => invoke<ModelInfo>("get_model_status"),
     verifyModel: () => invoke<ModelInfo>("verify_model"),
     startModelDownload: () => invoke<ModelInfo>("start_model_download"),
@@ -161,6 +190,10 @@ export function createTauriBackend(): DesktopBackend {
     onCaptureLevel: (cb) => listen<LevelEventPayload>("capture://level", (e) => cb(e.payload)),
     onTranscriptSegments: (cb) =>
       listen<SegmentsEventPayload>("transcript://segments", (e) => cb(e.payload)),
+    onTranscriptPartial: (cb) =>
+      listen<PartialEventPayload>("transcript://partial", (e) => cb(e.payload)),
+    onSttReconnecting: (cb) =>
+      listen<ReconnectingEventPayload>("stt://reconnecting", (e) => cb(e.payload)),
     onModelProgress: (cb) => listen<DownloadProgress>("model://progress", (e) => cb(e.payload)),
     onModelStatus: (cb) => listen<ModelInfo>("model://status", (e) => cb(e.payload)),
     onModelError: (cb) => listen<CommandError>("model://error", (e) => cb(e.payload)),
