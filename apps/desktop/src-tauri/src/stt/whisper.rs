@@ -120,9 +120,16 @@ impl SttEngine for WhisperCli {
                 break st;
             }
             if Instant::now() >= deadline {
-                // Pode ter acabado entre o `try_wait` e aqui; o `wait` colhe de todo jeito.
+                // Corrida de fronteira: se terminou com sucesso logo antes/durante o kill,
+                // aproveita a saída em vez de classificar incorretamente como Timeout.
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
                 let _ = child.kill();
-                child.wait()?;
+                let st = child.wait()?;
+                if st.success() && json.exists() {
+                    break st;
+                }
                 return Err(SttError::Timeout);
             }
             std::thread::sleep(POLL_EVERY);

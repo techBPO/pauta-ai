@@ -537,8 +537,45 @@ fn stop_recording(state: State<'_, AppState>) -> CmdResult<MeetingDto> {
     Ok(MeetingDto::from(&m))
 }
 
-/// "Tentar novamente" numa reunião com falha: falha de captura/transcrição volta a
-/// gravar; falha de finalização/persistência conclui com os segmentos já salvos.
+/// "Tentar novamente" numa reunião com falha:
+/// - `Capture` / `Transcription`: retoma uma nova gravação na mesma reunião;
+/// - `Finalization`: exige que o áudio temporário saia do disco antes de concluir como `transcribed`;
+/// - `Persistence`: recusa promover silenciosamente para `transcribed` porque lacunas ou segmentos
+///   podem não ter sido gravados no banco (o conteúdo já salvo continua acessível em leitura).
+fn retry_finalization_or_persistence(
+    storage: &mut Storage,
+    temp_root: &std::path::Path,
+    logger: &Logger,
+    id: &str,
+    stage: FailureStage,
+) -> CmdResult<Meeting> {
+    match stage {
+        FailureStage::Persistence => Err(CommandError::new(
+            "persistence_unrecoverable",
+            "falha de persistência não pode ser marcada como completa; os segmentos salvos seguem acessíveis",
+        )),
+        FailureStage::Finalization => {
+            temp::discard_meeting(temp_root, id).map_err(|e| {
+                logger.error(
+                    "meeting.temp_not_discarded",
+                    &[("io", LogValue::Code(crate::session::io_code(e.kind())))],
+                );
+                CommandError::new(
+                    "temp_not_discarded",
+                    "não foi possível apagar o áudio temporário da reunião",
+                )
+            })?;
+            storage.apply_event(id, MeetingEvent::Retry)?;
+            let done = storage.apply_event(id, MeetingEvent::CompleteTranscription)?;
+            Ok(done)
+        }
+        FailureStage::Capture | FailureStage::Transcription => Err(CommandError::new(
+            "invalid_transition",
+            "etapa requer nova sessão de gravação",
+        )),
+    }
+}
+
 #[tauri::command]
 fn retry_meeting(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<MeetingDto> {
     let m = state
@@ -552,10 +589,15 @@ fn retry_meeting(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdR
         ));
     }
     match m.failed_stage {
-        Some(FailureStage::Finalization | FailureStage::Persistence) => {
+        Some(stage @ (FailureStage::Finalization | FailureStage::Persistence)) => {
             let mut s = state.storage();
-            s.apply_event(&id, MeetingEvent::Retry)?;
-            let done = s.apply_event(&id, MeetingEvent::CompleteTranscription)?;
+            let done = retry_finalization_or_persistence(
+                &mut s,
+                &state.temp_root,
+                &state.logger,
+                &id,
+                stage,
+            )?;
             drop(s);
             let _ = app.emit("meeting://status", MeetingDto::from(&done));
             Ok(MeetingDto::from(&done))
@@ -693,4 +735,126 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o Pauta");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::temp::TempAudio;
+    use crate::logging::{LogSink, Logger};
+    use crate::state::TranscriptionMode;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    struct NoopSink;
+    impl LogSink for NoopSink {
+        fn write_line(&self, _line: &str) {}
+    }
+
+    fn test_logger() -> Logger {
+        Logger::new(Arc::new(NoopSink))
+    }
+
+    fn make_failed_meeting(storage: &mut Storage, stage: FailureStage) -> String {
+        let m = storage
+            .create_meeting("Teste retry", TranscriptionMode::Live)
+            .expect("create_meeting");
+        storage
+            .apply_event(&m.id, MeetingEvent::Start)
+            .expect("start");
+        storage
+            .apply_event(&m.id, MeetingEvent::Finish)
+            .expect("finish");
+        storage
+            .apply_event(&m.id, MeetingEvent::Fail(stage))
+            .expect("fail");
+        m.id
+    }
+
+    #[test]
+    fn retry_de_persistence_e_recusado_e_mantem_reuniao_em_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut storage = Storage::open(&dir.path().join("db.sqlite")).expect("open");
+        let logger = test_logger();
+        let id = make_failed_meeting(&mut storage, FailureStage::Persistence);
+
+        let err = retry_finalization_or_persistence(
+            &mut storage,
+            dir.path(),
+            &logger,
+            &id,
+            FailureStage::Persistence,
+        )
+        .expect_err("retry de persistence deve ser recusado");
+        assert_eq!(err.code, "persistence_unrecoverable");
+
+        let after = storage.meeting(&id).expect("meeting").expect("exists");
+        assert_eq!(after.status, MeetingStatus::Failed);
+        assert_eq!(after.failed_stage, Some(FailureStage::Persistence));
+    }
+
+    #[test]
+    fn retry_de_finalization_falha_se_audio_temporario_permanecer_preso_no_disco() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_root = dir.path().join("temp");
+        let mut storage = Storage::open(&dir.path().join("db.sqlite")).expect("open");
+        let logger = test_logger();
+        let id = make_failed_meeting(&mut storage, FailureStage::Finalization);
+
+        let mut temp_audio = TempAudio::create(&temp_root, &id).expect("create temp");
+        temp_audio
+            .append(AudioSource::Microphone, &[0.1, -0.1, 0.2])
+            .expect("append");
+        let locked_file = temp_root.join(&id).join("microphone.f32");
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .expect("lock file");
+
+        let err = retry_finalization_or_persistence(
+            &mut storage,
+            &temp_root,
+            &logger,
+            &id,
+            FailureStage::Finalization,
+        )
+        .expect_err("retry deve falhar enquanto o áudio estiver travado");
+        assert_eq!(err.code, "temp_not_discarded");
+
+        let after = storage.meeting(&id).expect("meeting").expect("exists");
+        assert_eq!(after.status, MeetingStatus::Failed);
+        assert_eq!(after.failed_stage, Some(FailureStage::Finalization));
+
+        drop(_lock);
+        temp_audio.discard().expect("cleanup");
+    }
+
+    #[test]
+    fn retry_de_finalization_conclui_quando_audio_temporario_e_removido() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_root = dir.path().join("temp");
+        let mut storage = Storage::open(&dir.path().join("db.sqlite")).expect("open");
+        let logger = test_logger();
+        let id = make_failed_meeting(&mut storage, FailureStage::Finalization);
+
+        let temp_audio = TempAudio::create(&temp_root, &id).expect("create temp");
+        temp_audio
+            .append(AudioSource::Microphone, &[0.1, -0.1])
+            .expect("append");
+        // Simula áudio sobrando em disco (sem Drop limpando antes do retry):
+        let _ = std::mem::ManuallyDrop::new(temp_audio);
+        assert!(temp_root.join(&id).exists());
+
+        let done = retry_finalization_or_persistence(
+            &mut storage,
+            &temp_root,
+            &logger,
+            &id,
+            FailureStage::Finalization,
+        )
+        .expect("retry deve apagar áudio e concluir");
+        assert_eq!(done.status, MeetingStatus::Transcribed);
+        assert!(!temp_root.join(&id).exists());
+    }
 }
