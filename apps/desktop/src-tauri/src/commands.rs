@@ -18,6 +18,14 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary};
+use crate::ai::oauth::{
+    OAuthError, build_siwc_authorize_url, compute_s256_challenge, exchange_code_for_tokens,
+    generate_pkce_verifier, is_token_expired, parse_oauth_callback, refresh_codex_token,
+};
+use crate::ai::{
+    ActionItemStatus, CodexStatus, SummaryTemplate, SummaryVersion, build_summary_prompt,
+};
 use crate::capture::level::SignalLevel;
 use crate::capture::temp;
 use crate::capture::windows_wasapi::{self, AudioDevice, WasapiBackend};
@@ -40,6 +48,7 @@ const SETTING_WHISPER_CLI: &str = "whisper_cli_path";
 const SETTING_STT_PROVIDER: &str = "stt_provider";
 const SETTING_DEEPGRAM_REGION: &str = "deepgram_region";
 const SETTING_DEEPGRAM_DIARIZE: &str = "deepgram_diarize";
+const SETTING_CODEX_HOST_ID: &str = "codex_ext_agent_host_id";
 
 /// Erro devolvido à UI: código estável + mensagem genérica em pt-BR (nunca conteúdo).
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +92,18 @@ impl From<crate::session::BackendError> for CommandError {
 
 impl From<SecretError> for CommandError {
     fn from(e: SecretError) -> Self {
+        Self::new(e.code(), &e.to_string())
+    }
+}
+
+impl From<CodexError> for CommandError {
+    fn from(e: CodexError) -> Self {
+        Self::new(e.code(), &e.to_string())
+    }
+}
+
+impl From<OAuthError> for CommandError {
+    fn from(e: OAuthError) -> Self {
         Self::new(e.code(), &e.to_string())
     }
 }
@@ -196,6 +217,8 @@ pub struct AppStatus {
     pub deepgram_region: DeepgramRegion,
     pub deepgram_diarize: bool,
     pub has_deepgram_api_key: bool,
+    pub codex_connected: bool,
+    pub codex_account_label: Option<String>,
     pub model: ModelInfo,
     pub active_meeting_id: Option<String>,
 }
@@ -317,6 +340,9 @@ fn get_app_status(state: State<'_, AppState>) -> CmdResult<AppStatus> {
     let deepgram_diarize = s.get_setting(SETTING_DEEPGRAM_DIARIZE)?.as_deref() == Some("true");
     drop(s);
     let has_deepgram_api_key = state.secrets.has_deepgram_api_key().unwrap_or(false);
+    let codex_creds = state.secrets.get_codex_credentials().ok().flatten();
+    let codex_connected = codex_creds.is_some();
+    let codex_account_label = codex_creds.and_then(|c| c.account_label.clone());
     let active = state
         .recording()
         .as_ref()
@@ -329,6 +355,8 @@ fn get_app_status(state: State<'_, AppState>) -> CmdResult<AppStatus> {
         deepgram_region,
         deepgram_diarize,
         has_deepgram_api_key,
+        codex_connected,
+        codex_account_label,
         model: state.model_info(),
         active_meeting_id: active,
     })
@@ -729,10 +757,12 @@ fn retry_finalization_or_persistence(
             let done = storage.apply_event(id, MeetingEvent::CompleteTranscription)?;
             Ok(done)
         }
-        FailureStage::Capture | FailureStage::Transcription => Err(CommandError::new(
-            "invalid_transition",
-            "etapa requer nova sessão de gravação",
-        )),
+        FailureStage::Capture | FailureStage::Transcription | FailureStage::AiProcessing => {
+            Err(CommandError::new(
+                "invalid_transition",
+                "etapa requer nova sessão ou reprocessamento de resumo",
+            ))
+        }
     }
 }
 
@@ -839,6 +869,293 @@ fn delete_meeting(state: State<'_, AppState>, id: String) -> CmdResult<bool> {
 }
 
 // ---------------------------------------------------------------------------
+// Codex App Server (SIWC OSS), notas manuais, templates e resumos (Spec 004)
+
+fn resolve_codex_runner() -> CodexRunnerConfig {
+    if let Ok(bin) = std::env::var("PAUTA_CODEX_BIN")
+        && !bin.trim().is_empty()
+    {
+        return CodexRunnerConfig {
+            command: PathBuf::from(bin),
+            ..CodexRunnerConfig::default()
+        };
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let js = PathBuf::from(appdata)
+            .join("npm")
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.js");
+        if js.is_file() {
+            return CodexRunnerConfig {
+                command: PathBuf::from("node"),
+                prefix_args: vec![js.display().to_string()],
+                ..CodexRunnerConfig::default()
+            };
+        }
+    }
+    CodexRunnerConfig::default()
+}
+
+#[tauri::command]
+fn get_codex_status(state: State<'_, AppState>) -> CmdResult<CodexStatus> {
+    let creds = state.secrets.get_codex_credentials()?;
+    let runner = resolve_codex_runner();
+    let codex_available = runner.command.is_file()
+        || runner.command == std::path::Path::new("codex")
+        || runner.command == std::path::Path::new("node");
+    Ok(CodexStatus {
+        connected: creds.is_some(),
+        account_label: creds.and_then(|c| c.account_label.clone()),
+        codex_available,
+    })
+}
+
+#[tauri::command]
+fn disconnect_codex(state: State<'_, AppState>) -> CmdResult<()> {
+    state.secrets.delete_codex_credentials()?;
+    state.logger.info("codex.disconnected", &[]);
+    Ok(())
+}
+
+/// Fluxo oficial "Sign in with ChatGPT" (SIWC OSS) com PKCE S256 e callback loopback.
+#[tauri::command]
+async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus> {
+    let ext_host_id = {
+        let mut s = state.storage();
+        if let Some(existing) = s.get_setting(SETTING_CODEX_HOST_ID)? {
+            existing
+        } else {
+            let created = format!("urn:uuid:{}", uuid::Uuid::now_v7());
+            s.set_setting(SETTING_CODEX_HOST_ID, &created)?;
+            created
+        }
+    };
+
+    let verifier = generate_pkce_verifier();
+    let challenge = compute_s256_challenge(&verifier);
+    let oauth_state = uuid::Uuid::now_v7().to_string();
+    let nonce = uuid::Uuid::now_v7().to_string();
+    let authorize_url = build_siwc_authorize_url(&oauth_state, &nonce, &challenge, &ext_host_id);
+
+    let secrets = state.secrets.clone();
+    let logger = state.logger.clone();
+
+    let creds = tauri::async_runtime::spawn_blocking(move || -> Result<crate::secrets::CodexCredentials, OAuthError> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:1455").map_err(|_| OAuthError::InvalidCallback)?;
+        let _ = listener.set_nonblocking(true);
+
+        // Abre o navegador padrão do Windows sem passar por `cmd.exe` (evita quebra nos `&` da URL).
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &authorize_url])
+            .spawn();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let code = loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(OAuthError::Timeout);
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if !target.starts_with("/auth/callback?") {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                    let parsed = parse_oauth_callback(target, &oauth_state);
+                    let html = if parsed.is_ok() {
+                        "<html><body><h2>Conectado ao Pauta</h2><p>Você já pode fechar esta aba.</p></body></html>"
+                    } else {
+                        "<html><body><h2>Login não concluído</h2><p>Volte ao Pauta para tentar novamente.</p></body></html>"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break parsed?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => return Err(OAuthError::InvalidCallback),
+            }
+        };
+
+        let creds = exchange_code_for_tokens(&code, &verifier, &nonce, &ext_host_id)?;
+        secrets
+            .set_codex_credentials(&creds)
+            .map_err(|_| OAuthError::TokenExchangeFailed)?;
+        logger.info("codex.connected", &[]);
+        Ok(creds)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))??;
+
+    Ok(CodexStatus {
+        connected: true,
+        account_label: creds.account_label.clone(),
+        codex_available: true,
+    })
+}
+
+#[tauri::command]
+fn save_meeting_notes(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    content: String,
+) -> CmdResult<()> {
+    state.storage().save_meeting_notes(&meeting_id, &content)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn list_summary_templates(state: State<'_, AppState>) -> CmdResult<Vec<SummaryTemplate>> {
+    Ok(state.storage().list_summary_templates()?)
+}
+
+#[tauri::command]
+fn save_custom_template(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    instructions: String,
+) -> CmdResult<SummaryTemplate> {
+    Ok(state
+        .storage()
+        .save_custom_template(id.as_deref(), &name, &instructions)?)
+}
+
+/// Gera ou reprocessa o resumo estruturado da reunião via Codex App Server.
+/// Só executa por ação explícita do usuário (INV-04); nunca perde a transcrição em caso de erro.
+#[tauri::command]
+async fn generate_meeting_summary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    meeting_id: String,
+    template_id: String,
+) -> CmdResult<SummaryVersion> {
+    let mut creds = state
+        .secrets
+        .get_codex_credentials()?
+        .ok_or(CodexError::NotConnected)?;
+
+    if is_token_expired(&creds, crate::storage::now_ms()) {
+        let refreshed = tauri::async_runtime::spawn_blocking({
+            let current = creds.clone();
+            move || refresh_codex_token(&current)
+        })
+        .await
+        .map_err(|_| CommandError::new("internal", "falha interna"))??;
+        state.secrets.set_codex_credentials(&refreshed)?;
+        creds = refreshed;
+    }
+
+    let (detail, template) = {
+        let mut s = state.storage();
+        let detail = s
+            .meeting_detail(&meeting_id)?
+            .ok_or(StorageError::NotFound)?;
+        let template = s
+            .get_summary_template(&template_id)?
+            .ok_or(StorageError::NotFound)?;
+
+        let ev = if detail.meeting.status == MeetingStatus::Failed
+            && detail.meeting.failed_stage == Some(FailureStage::AiProcessing)
+        {
+            MeetingEvent::Retry
+        } else {
+            MeetingEvent::StartAiProcessing
+        };
+        let processing = s.apply_event(&meeting_id, ev)?;
+        let _ = app.emit("meeting://status", MeetingDto::from(&processing));
+        (detail, template)
+    };
+
+    let allowed_ids: std::collections::HashSet<String> =
+        detail.segments.iter().map(|s| s.id.clone()).collect();
+    let meeting_date = crate::storage::iso8601_utc(detail.meeting.started_at_ms);
+    let prompt = build_summary_prompt(
+        &detail.meeting.title,
+        &meeting_date,
+        &template,
+        &detail.segments,
+        &detail.notes,
+    );
+    let runner = resolve_codex_runner();
+    let logger = state.logger.clone();
+
+    let codex_res = tauri::async_runtime::spawn_blocking(move || {
+        run_codex_summary(&runner, &creds, &prompt, &allowed_ids, &logger)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?;
+
+    match codex_res {
+        Ok(output) => {
+            let mut s = state.storage();
+            let version = s.save_summary_version(&meeting_id, &template.id, &output)?;
+            let ready = s.apply_event(&meeting_id, MeetingEvent::CompleteAiProcessing)?;
+            drop(s);
+            let _ = app.emit("meeting://status", MeetingDto::from(&ready));
+            Ok(version)
+        }
+        Err(err) => {
+            let mut s = state.storage();
+            if let Ok(failed) =
+                s.apply_event(&meeting_id, MeetingEvent::Fail(FailureStage::AiProcessing))
+            {
+                let _ = app.emit("meeting://status", MeetingDto::from(&failed));
+            }
+            Err(err.into())
+        }
+    }
+}
+
+#[tauri::command]
+fn update_action_item(
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+    assignee: Option<String>,
+    due_date: Option<String>,
+    status: ActionItemStatus,
+) -> CmdResult<()> {
+    state.storage().update_action_item(
+        &id,
+        &title,
+        assignee.as_deref(),
+        due_date.as_deref(),
+        status,
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+fn update_decision_status(
+    state: State<'_, AppState>,
+    id: String,
+    status: ActionItemStatus,
+) -> CmdResult<()> {
+    state.storage().update_decision_status(&id, status)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Janelas
 
 #[tauri::command]
@@ -894,6 +1211,15 @@ pub fn run() {
             get_meeting,
             rename_meeting,
             delete_meeting,
+            get_codex_status,
+            start_codex_login,
+            disconnect_codex,
+            save_meeting_notes,
+            list_summary_templates,
+            save_custom_template,
+            generate_meeting_summary,
+            update_action_item,
+            update_decision_status,
             show_pill,
             hide_pill,
             focus_main,

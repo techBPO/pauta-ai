@@ -11,8 +11,9 @@ use proptest::prelude::*;
 
 use MeetingStatus::*;
 
-/// Arestas permitidas (Spec 002, R3.2): `draft → recording ⇄ paused → finalizing →
-/// transcribed`, mais `failed` a partir de qualquer etapa ativa e a retentativa.
+/// Arestas permitidas (Spec 002 + Spec 004): `draft → recording ⇄ paused → finalizing →
+/// transcribed → processing → ready` (e `ready → processing`), mais `failed` a partir de
+/// qualquer etapa ativa e a retentativa.
 const ARESTAS: &[(MeetingStatus, MeetingStatus)] = &[
     (Draft, Recording),
     (Draft, Failed),
@@ -24,18 +25,32 @@ const ARESTAS: &[(MeetingStatus, MeetingStatus)] = &[
     (Paused, Failed),
     (Finalizing, Transcribed),
     (Finalizing, Failed),
+    (Transcribed, Processing),
+    (Processing, Ready),
+    (Processing, Failed),
+    (Ready, Processing),
     (Failed, Recording),
     (Failed, Finalizing),
+    (Failed, Processing),
 ];
 
 fn permitida(de: MeetingStatus, para: MeetingStatus) -> bool {
     ARESTAS.contains(&(de, para))
 }
 
-const TODOS: [MeetingStatus; 6] = [Draft, Recording, Paused, Finalizing, Transcribed, Failed];
+const TODOS: [MeetingStatus; 8] = [
+    Draft,
+    Recording,
+    Paused,
+    Finalizing,
+    Transcribed,
+    Processing,
+    Ready,
+    Failed,
+];
 
 #[test]
-fn can_transition_bate_com_o_grafo_da_spec_nos_36_pares() {
+fn can_transition_bate_com_o_grafo_da_spec_nos_64_pares() {
     for de in TODOS {
         for para in TODOS {
             assert_eq!(
@@ -128,6 +143,15 @@ fn falha_guarda_a_etapa_e_a_retentativa_volta_para_a_etapa_certa() {
         .apply(MeetingEvent::Fail(FailureStage::Persistence))
         .unwrap();
     assert_eq!(f.apply(MeetingEvent::Retry).unwrap().status, Finalizing);
+
+    let processando = MeetingState {
+        status: Processing,
+        failed_stage: None,
+    };
+    let f = processando
+        .apply(MeetingEvent::Fail(FailureStage::AiProcessing))
+        .unwrap();
+    assert_eq!(f.apply(MeetingEvent::Retry).unwrap().status, Processing);
 }
 
 #[test]
@@ -153,6 +177,8 @@ fn nomes_iguais_aos_do_contrato_typescript() {
             "paused",
             "finalizing",
             "transcribed",
+            "processing",
+            "ready",
             "failed"
         ]
     );
@@ -161,9 +187,14 @@ fn nomes_iguais_aos_do_contrato_typescript() {
     }
     assert_eq!(MeetingStatus::parse("interrupted"), None);
     assert_eq!(FailureStage::Finalization.as_str(), "finalization");
+    assert_eq!(FailureStage::AiProcessing.as_str(), "ai_processing");
     assert_eq!(
         FailureStage::parse("persistence"),
         Some(FailureStage::Persistence)
+    );
+    assert_eq!(
+        FailureStage::parse("ai_processing"),
+        Some(FailureStage::AiProcessing)
     );
 }
 
@@ -173,6 +204,7 @@ fn etapa() -> impl Strategy<Value = FailureStage> {
         Just(FailureStage::Transcription),
         Just(FailureStage::Finalization),
         Just(FailureStage::Persistence),
+        Just(FailureStage::AiProcessing),
     ]
 }
 
@@ -183,6 +215,8 @@ fn evento() -> impl Strategy<Value = MeetingEvent> {
         Just(MeetingEvent::Resume),
         Just(MeetingEvent::Finish),
         Just(MeetingEvent::CompleteTranscription),
+        Just(MeetingEvent::StartAiProcessing),
+        Just(MeetingEvent::CompleteAiProcessing),
         etapa().prop_map(MeetingEvent::Fail),
         Just(MeetingEvent::Retry),
     ]
@@ -196,10 +230,15 @@ fn destino_esperado(atual: MeetingState, ev: MeetingEvent) -> Option<MeetingStat
         (Paused, MeetingEvent::Resume) => Some(Recording),
         (Recording | Paused, MeetingEvent::Finish) => Some(Finalizing),
         (Finalizing, MeetingEvent::CompleteTranscription) => Some(Transcribed),
-        (Draft | Recording | Paused | Finalizing, MeetingEvent::Fail(_)) => Some(Failed),
+        (Transcribed | Ready, MeetingEvent::StartAiProcessing) => Some(Processing),
+        (Processing, MeetingEvent::CompleteAiProcessing) => Some(Ready),
+        (Draft | Recording | Paused | Finalizing | Processing, MeetingEvent::Fail(_)) => {
+            Some(Failed)
+        }
         (Failed, MeetingEvent::Retry) => match atual.failed_stage? {
             FailureStage::Capture | FailureStage::Transcription => Some(Recording),
             FailureStage::Finalization | FailureStage::Persistence => Some(Finalizing),
+            FailureStage::AiProcessing => Some(Processing),
         },
         _ => None,
     }

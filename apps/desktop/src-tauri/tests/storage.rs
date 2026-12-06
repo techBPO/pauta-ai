@@ -328,7 +328,7 @@ fn configuracoes_do_app() {
 #[test]
 fn migration_v2_persiste_provedor_duracao_faturavel_speaker_e_network_drop() {
     let mut s = Storage::open_in_memory().unwrap();
-    assert_eq!(s.schema_version().unwrap(), 2);
+    assert_eq!(s.schema_version().unwrap(), 3);
 
     let local = s.create_meeting("Local", TranscriptionMode::Live).unwrap();
     assert_eq!(local.stt_provider, SttProvider::LocalWhisper);
@@ -421,9 +421,9 @@ fn migracao_de_banco_v1_preserva_dados_e_integridade_fk() {
         .unwrap();
     }
 
-    // Abre com Storage (dispara migration v1 -> v2).
+    // Abre com Storage (dispara migration v1 -> v2 -> v3).
     let mut s = Storage::open(&db_path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 2);
+    assert_eq!(s.schema_version().unwrap(), 3);
 
     let detail = s.meeting_detail("m-v1").unwrap().unwrap();
     assert_eq!(detail.meeting.title, "Legado 002");
@@ -459,4 +459,123 @@ fn migracao_de_banco_v1_preserva_dados_e_integridade_fk() {
         .map(|r| r.unwrap())
         .collect();
     assert!(violations.is_empty(), "violações de FK: {violations:?}");
+}
+
+#[test]
+fn migration_v3_persiste_notas_templates_resumos_revisao_e_exclui_em_cascata() {
+    use pauta_desktop::ai::{
+        ActionItemStatus, MeetingSummaryOutput, RawActionItemOutput, RawDecisionOutput,
+    };
+
+    let mut s = Storage::open_in_memory().unwrap();
+    assert_eq!(s.schema_version().unwrap(), 3);
+
+    // Templates padrão são semeados na v3
+    let tpls = s.list_summary_templates().unwrap();
+    assert!(tpls.len() >= 3);
+    let custom = s
+        .save_custom_template(None, "Sprint Review", "Destaque bloqueios de entrega")
+        .unwrap();
+    assert_eq!(custom.name, "Sprint Review");
+
+    let m = s
+        .create_meeting("Reunião IA", TranscriptionMode::Live)
+        .unwrap();
+    s.apply_event(&m.id, MeetingEvent::Start).unwrap();
+    s.apply_event(&m.id, MeetingEvent::Finish).unwrap();
+    s.apply_event(&m.id, MeetingEvent::CompleteTranscription)
+        .unwrap();
+    s.apply_event(&m.id, MeetingEvent::StartAiProcessing)
+        .unwrap();
+
+    s.save_meeting_notes(&m.id, "Lembrar de validar erro 429")
+        .unwrap();
+
+    let output = MeetingSummaryOutput {
+        summary: "Resumo validado.".into(),
+        decisions: vec![RawDecisionOutput {
+            text: "Manter local-first".into(),
+            segment_ids: vec!["seg-1".into()],
+        }],
+        action_items: vec![RawActionItemOutput {
+            title: "Criar teste de cota".into(),
+            assignee: None,
+            due_date: None,
+            segment_ids: vec!["seg-1".into()],
+            status: "pending_review".into(),
+        }],
+        open_questions: vec!["Quando sai o piloto?".into()],
+        topics: vec!["Codex".into()],
+    };
+    let version = s.save_summary_version(&m.id, &custom.id, &output).unwrap();
+    let ready = s
+        .apply_event(&m.id, MeetingEvent::CompleteAiProcessing)
+        .unwrap();
+    assert_eq!(ready.status, MeetingStatus::Ready);
+
+    // Revisão de tarefa e decisão
+    s.update_action_item(
+        &version.action_items[0].id,
+        "Criar teste de cota 429",
+        Some("Bruno"),
+        Some("2026-12-15"),
+        ActionItemStatus::Confirmed,
+    )
+    .unwrap();
+    s.update_decision_status(&version.decisions[0].id, ActionItemStatus::Confirmed)
+        .unwrap();
+
+    let detail = s.meeting_detail(&m.id).unwrap().unwrap();
+    assert_eq!(detail.notes, "Lembrar de validar erro 429");
+    let latest = detail.latest_summary.expect("resumo salvo");
+    assert_eq!(latest.decisions[0].status, ActionItemStatus::Confirmed);
+    assert_eq!(latest.action_items[0].status, ActionItemStatus::Confirmed);
+    assert_eq!(latest.action_items[0].assignee.as_deref(), Some("Bruno"));
+    assert_eq!(
+        latest.action_items[0].due_date.as_deref(),
+        Some("2026-12-15")
+    );
+
+    // Exclusão permanente remove notas e resumos em cascata (INV-11)
+    assert!(s.delete_meeting(&m.id).unwrap());
+    assert!(s.latest_summary_version(&m.id).unwrap().is_none());
+    assert_eq!(s.get_meeting_notes(&m.id).unwrap(), "");
+}
+
+#[test]
+fn recover_interrupted_recupera_reuniao_travada_em_processing() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let m = s
+        .create_meeting("Resumo interrompido", TranscriptionMode::Live)
+        .unwrap();
+    s.apply_event(&m.id, MeetingEvent::Start).unwrap();
+    s.apply_event(&m.id, MeetingEvent::Finish).unwrap();
+    s.apply_event(&m.id, MeetingEvent::CompleteTranscription)
+        .unwrap();
+    s.save_segments(
+        &m.id,
+        &[segmento(
+            "seg-p1",
+            0,
+            1000,
+            "Texto preservado",
+            AudioSource::Microphone,
+        )],
+    )
+    .unwrap();
+    s.apply_event(&m.id, MeetingEvent::StartAiProcessing)
+        .unwrap();
+
+    let recovered = s.recover_interrupted().unwrap();
+    assert_eq!(recovered, vec![m.id.clone()]);
+
+    let after = s.meeting(&m.id).unwrap().unwrap();
+    assert_eq!(after.status, MeetingStatus::Failed);
+    assert_eq!(after.failed_stage, Some(FailureStage::AiProcessing));
+    assert!(after.interrupted);
+
+    // Pode tentar novamente voltando para `processing` sem perder segmentos.
+    let retried = s.apply_event(&m.id, MeetingEvent::Retry).unwrap();
+    assert_eq!(retried.status, MeetingStatus::Processing);
+    assert_eq!(s.meeting_detail(&m.id).unwrap().unwrap().segments.len(), 1);
 }

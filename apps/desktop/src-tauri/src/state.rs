@@ -11,16 +11,20 @@ pub enum MeetingStatus {
     Paused,
     Finalizing,
     Transcribed,
+    Processing,
+    Ready,
     Failed,
 }
 
 impl MeetingStatus {
-    pub const ALL: [MeetingStatus; 6] = [
+    pub const ALL: [MeetingStatus; 8] = [
         MeetingStatus::Draft,
         MeetingStatus::Recording,
         MeetingStatus::Paused,
         MeetingStatus::Finalizing,
         MeetingStatus::Transcribed,
+        MeetingStatus::Processing,
+        MeetingStatus::Ready,
         MeetingStatus::Failed,
     ];
 
@@ -31,6 +35,8 @@ impl MeetingStatus {
             MeetingStatus::Paused => "paused",
             MeetingStatus::Finalizing => "finalizing",
             MeetingStatus::Transcribed => "transcribed",
+            MeetingStatus::Processing => "processing",
+            MeetingStatus::Ready => "ready",
             MeetingStatus::Failed => "failed",
         }
     }
@@ -48,14 +54,16 @@ pub enum FailureStage {
     Transcription,
     Finalization,
     Persistence,
+    AiProcessing,
 }
 
 impl FailureStage {
-    pub const ALL: [FailureStage; 4] = [
+    pub const ALL: [FailureStage; 5] = [
         FailureStage::Capture,
         FailureStage::Transcription,
         FailureStage::Finalization,
         FailureStage::Persistence,
+        FailureStage::AiProcessing,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -64,6 +72,7 @@ impl FailureStage {
             FailureStage::Transcription => "transcription",
             FailureStage::Finalization => "finalization",
             FailureStage::Persistence => "persistence",
+            FailureStage::AiProcessing => "ai_processing",
         }
     }
 
@@ -105,6 +114,8 @@ pub enum MeetingEvent {
     Resume,
     Finish,
     CompleteTranscription,
+    StartAiProcessing,
+    CompleteAiProcessing,
     Fail(FailureStage),
     Retry,
 }
@@ -117,6 +128,8 @@ impl MeetingEvent {
             MeetingEvent::Resume => "RESUME",
             MeetingEvent::Finish => "FINISH",
             MeetingEvent::CompleteTranscription => "COMPLETE_TRANSCRIPTION",
+            MeetingEvent::StartAiProcessing => "START_AI_PROCESSING",
+            MeetingEvent::CompleteAiProcessing => "COMPLETE_AI_PROCESSING",
             MeetingEvent::Fail(_) => "FAIL",
             MeetingEvent::Retry => "RETRY",
         }
@@ -130,7 +143,7 @@ pub struct InvalidTransition {
     pub event: &'static str,
 }
 
-/// Arestas do grafo (R3.2).
+/// Arestas do grafo (Spec 002 + Spec 004, INV-06).
 pub fn can_transition(from: MeetingStatus, to: MeetingStatus) -> bool {
     use MeetingStatus::*;
     matches!(
@@ -139,7 +152,10 @@ pub fn can_transition(from: MeetingStatus, to: MeetingStatus) -> bool {
             | (Recording, Paused | Finalizing | Failed)
             | (Paused, Recording | Finalizing | Failed)
             | (Finalizing, Transcribed | Failed)
-            | (Failed, Recording | Finalizing)
+            | (Transcribed, Processing)
+            | (Processing, Ready | Failed)
+            | (Ready, Processing)
+            | (Failed, Recording | Finalizing | Processing)
     )
 }
 
@@ -171,6 +187,8 @@ impl MeetingState {
             (Paused, MeetingEvent::Resume) => Recording,
             (Recording | Paused, MeetingEvent::Finish) => Finalizing,
             (Finalizing, MeetingEvent::CompleteTranscription) => Transcribed,
+            (Transcribed | Ready, MeetingEvent::StartAiProcessing) => Processing,
+            (Processing, MeetingEvent::CompleteAiProcessing) => Ready,
             (from, MeetingEvent::Fail(stage)) if can_transition(from, Failed) => {
                 return Ok(Self {
                     status: Failed,
@@ -180,6 +198,7 @@ impl MeetingState {
             (Failed, MeetingEvent::Retry) => match self.failed_stage.ok_or(invalid)? {
                 FailureStage::Capture | FailureStage::Transcription => Recording,
                 FailureStage::Finalization | FailureStage::Persistence => Finalizing,
+                FailureStage::AiProcessing => Processing,
             },
             _ => return Err(invalid),
         };

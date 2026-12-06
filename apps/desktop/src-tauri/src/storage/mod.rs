@@ -15,6 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
+use crate::ai::{
+    ActionItemStatus, MeetingSummaryOutput, SummaryActionItem, SummaryDecision, SummaryTemplate,
+    SummaryTemplateKind, SummaryVersion, is_valid_iso_date,
+};
 use crate::capture::{AudioSource, CaptureGap, CaptureGapKind};
 use crate::state::{
     FailureStage, InvalidTransition, MeetingEvent, MeetingState, MeetingStatus, TranscriptionMode,
@@ -112,6 +116,8 @@ pub struct MeetingDetail {
     /// Em ordem de início (e fonte, no empate).
     pub segments: Vec<TranscriptSegment>,
     pub gaps: Vec<CaptureGap>,
+    pub notes: String,
+    pub latest_summary: Option<SummaryVersion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -120,6 +126,8 @@ pub struct MeetingDetailDto {
     pub meeting: MeetingDto,
     pub segments: Vec<TranscriptSegment>,
     pub gaps: Vec<CaptureGap>,
+    pub notes: String,
+    pub latest_summary: Option<SummaryVersion>,
 }
 
 impl From<&MeetingDetail> for MeetingDetailDto {
@@ -128,6 +136,8 @@ impl From<&MeetingDetail> for MeetingDetailDto {
             meeting: (&d.meeting).into(),
             segments: d.segments.clone(),
             gaps: d.gaps.clone(),
+            notes: d.notes.clone(),
+            latest_summary: d.latest_summary.clone(),
         }
     }
 }
@@ -230,6 +240,80 @@ DROP TABLE capture_gaps;
 ALTER TABLE capture_gaps_v2 RENAME TO capture_gaps;
 CREATE INDEX capture_gaps_meeting ON capture_gaps (meeting_id, start_ms);
 "#,
+    r#"
+CREATE TABLE meetings_v3 (
+    id                   TEXT PRIMARY KEY NOT NULL,
+    title                TEXT NOT NULL DEFAULT '',
+    status               TEXT NOT NULL CHECK (status IN ('draft','recording','paused','finalizing','transcribed','processing','ready','failed')),
+    failed_stage         TEXT CHECK (failed_stage IN ('capture','transcription','finalization','persistence','ai_processing')),
+    mode                 TEXT NOT NULL CHECK (mode IN ('live','post-meeting')),
+    stt_provider         TEXT NOT NULL DEFAULT 'local_whisper' CHECK (stt_provider IN ('local_whisper','deepgram')),
+    billable_duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (billable_duration_ms >= 0),
+    started_at_ms        INTEGER NOT NULL,
+    ended_at_ms          INTEGER,
+    duration_ms          INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    interrupted          INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms        INTEGER NOT NULL,
+    CHECK ((status = 'failed') = (failed_stage IS NOT NULL))
+);
+INSERT INTO meetings_v3 (id, title, status, failed_stage, mode, stt_provider, billable_duration_ms, started_at_ms, ended_at_ms, duration_ms, interrupted, updated_at_ms)
+    SELECT id, title, status, failed_stage, mode, stt_provider, billable_duration_ms, started_at_ms, ended_at_ms, duration_ms, interrupted, updated_at_ms FROM meetings;
+DROP TABLE meetings;
+ALTER TABLE meetings_v3 RENAME TO meetings;
+CREATE INDEX meetings_started_at ON meetings (started_at_ms DESC, id DESC);
+
+CREATE TABLE meeting_notes (
+    meeting_id    TEXT PRIMARY KEY NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
+    content       TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE summary_templates (
+    id            TEXT PRIMARY KEY NOT NULL,
+    kind          TEXT NOT NULL CHECK (kind IN ('technical','commercial','management','custom')),
+    name          TEXT NOT NULL,
+    instructions  TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO summary_templates (id, kind, name, instructions, updated_at_ms) VALUES
+    ('tpl-technical', 'technical', 'Técnica', 'Priorize decisões de arquitetura, débitos técnicos, bugs, bloqueios, responsáveis e prazos combinados explicitamente.', 0),
+    ('tpl-commercial', 'commercial', 'Comercial', 'Priorize necessidades do cliente, objeções, condições acordadas, próximos passos comerciais e responsáveis explícitos.', 0),
+    ('tpl-management', 'management', 'Gestão', 'Priorize alinhamentos de equipe, prioridades, riscos, dependências, decisões confirmadas e entregas com dono explícito.', 0);
+
+CREATE TABLE summary_versions (
+    id                  TEXT PRIMARY KEY NOT NULL,
+    meeting_id          TEXT NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
+    template_id         TEXT NOT NULL,
+    summary             TEXT NOT NULL,
+    open_questions_json TEXT NOT NULL,
+    topics_json         TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX summary_versions_meeting ON summary_versions (meeting_id, created_at_ms DESC);
+
+CREATE TABLE summary_decisions (
+    id               TEXT PRIMARY KEY NOT NULL,
+    version_id       TEXT NOT NULL REFERENCES summary_versions (id) ON DELETE CASCADE,
+    meeting_id       TEXT NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
+    text             TEXT NOT NULL,
+    segment_ids_json TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('pending_review','confirmed','dismissed'))
+);
+CREATE INDEX summary_decisions_version ON summary_decisions (version_id);
+
+CREATE TABLE summary_action_items (
+    id               TEXT PRIMARY KEY NOT NULL,
+    version_id       TEXT NOT NULL REFERENCES summary_versions (id) ON DELETE CASCADE,
+    meeting_id       TEXT NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
+    title            TEXT NOT NULL,
+    assignee         TEXT,
+    due_date         TEXT,
+    segment_ids_json TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('pending_review','confirmed','dismissed'))
+);
+CREATE INDEX summary_action_items_version ON summary_action_items (version_id);
+"#,
 ];
 
 const MEETING_COLUMNS: &str = "m.id, m.title, m.status, m.failed_stage, m.mode, m.stt_provider, m.billable_duration_ms, \
@@ -299,10 +383,21 @@ impl Storage {
             if version <= current {
                 continue;
             }
-            let tx = self.conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", version)?;
-            tx.commit()?;
+            if version == 3 {
+                // Procedimento oficial do SQLite para recriar tabela-pai preservando FKs.
+                self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+            }
+            let tx_res: Result<()> = (|| {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", version)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            if version == 3 {
+                self.conn.pragma_update(None, "foreign_keys", "ON")?;
+            }
+            tx_res?;
         }
         Ok(())
     }
@@ -395,10 +490,14 @@ impl Storage {
             })?
             .map(|r| r?.ok_or(StorageError::Corrupt))
             .collect::<Result<Vec<_>>>()?;
+        let notes = self.get_meeting_notes(id)?;
+        let latest_summary = self.latest_summary_version(id)?;
         Ok(Some(MeetingDetail {
             meeting,
             segments,
             gaps,
+            notes,
+            latest_summary,
         }))
     }
 
@@ -508,12 +607,12 @@ impl Storage {
         Ok(())
     }
 
-    /// Inicialização: reunião que ficou gravando, pausada ou finalizando (o app caiu)
-    /// vira `failed` com a etapa e a marca `interrupted`, sem perder segmentos.
+    /// Inicialização: reunião que ficou gravando, pausada, finalizando ou processando IA
+    /// (o app caiu) vira `failed` com a etapa e a marca `interrupted`, sem perder segmentos.
     pub fn recover_interrupted(&mut self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM meetings WHERE status IN ('recording','paused','finalizing') ORDER BY started_at_ms")?;
+            .prepare("SELECT id FROM meetings WHERE status IN ('recording','paused','finalizing','processing') ORDER BY started_at_ms")?;
         let ids: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -522,6 +621,7 @@ impl Storage {
             let m = self.meeting(id)?.ok_or(StorageError::NotFound)?;
             let stage = match m.status {
                 MeetingStatus::Finalizing => FailureStage::Finalization,
+                MeetingStatus::Processing => FailureStage::AiProcessing,
                 _ => FailureStage::Capture,
             };
             self.apply_event(id, MeetingEvent::Fail(stage))?;
@@ -531,9 +631,16 @@ impl Storage {
         Ok(ids)
     }
 
-    /// Exclusão permanente (R3.5). Devolve `false` se a reunião não existia.
+    /// Exclusão permanente (R3.5, INV-11). Devolve `false` se a reunião não existia.
     pub fn delete_meeting(&mut self, id: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM summary_action_items WHERE meeting_id = ?1",
+            [id],
+        )?;
+        tx.execute("DELETE FROM summary_decisions WHERE meeting_id = ?1", [id])?;
+        tx.execute("DELETE FROM summary_versions WHERE meeting_id = ?1", [id])?;
+        tx.execute("DELETE FROM meeting_notes WHERE meeting_id = ?1", [id])?;
         tx.execute(
             "DELETE FROM transcript_segments WHERE meeting_id = ?1",
             [id],
@@ -577,5 +684,310 @@ impl Storage {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Notas manuais, templates e resumos (Spec 004)
+
+    pub fn get_meeting_notes(&self, meeting_id: &str) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT content FROM meeting_notes WHERE meeting_id = ?1",
+                [meeting_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn save_meeting_notes(&mut self, meeting_id: &str, content: &str) -> Result<()> {
+        if self.meeting(meeting_id)?.is_none() {
+            return Err(StorageError::NotFound);
+        }
+        self.conn.execute(
+            "INSERT INTO meeting_notes (meeting_id, content, updated_at_ms) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (meeting_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms",
+            params![meeting_id, content, now_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_summary_templates(&self) -> Result<Vec<SummaryTemplate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, name, instructions FROM summary_templates ORDER BY CASE kind \
+             WHEN 'technical' THEN 0 WHEN 'commercial' THEN 1 WHEN 'management' THEN 2 ELSE 3 END, name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let kind: String = r.get(1)?;
+            Ok(
+                SummaryTemplateKind::parse(&kind).map(|kind| SummaryTemplate {
+                    id: r.get(0).unwrap_or_default(),
+                    kind,
+                    name: r.get(2).unwrap_or_default(),
+                    instructions: r.get(3).unwrap_or_default(),
+                }),
+            )
+        })?;
+        rows.map(|r| r?.ok_or(StorageError::Corrupt)).collect()
+    }
+
+    pub fn get_summary_template(&self, id: &str) -> Result<Option<SummaryTemplate>> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, name, instructions FROM summary_templates WHERE id = ?1",
+                [id],
+                |r| {
+                    let kind: String = r.get(1)?;
+                    Ok(
+                        SummaryTemplateKind::parse(&kind).map(|kind| SummaryTemplate {
+                            id: r.get(0).unwrap_or_default(),
+                            kind,
+                            name: r.get(2).unwrap_or_default(),
+                            instructions: r.get(3).unwrap_or_default(),
+                        }),
+                    )
+                },
+            )
+            .optional()?
+            .map(|opt| opt.ok_or(StorageError::Corrupt))
+            .transpose()
+    }
+
+    pub fn save_custom_template(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        instructions: &str,
+    ) -> Result<SummaryTemplate> {
+        let tpl_id = id
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("tpl-custom-{}", uuid::Uuid::now_v7()));
+        let clean_name = if name.trim().is_empty() {
+            "Personalizada"
+        } else {
+            name.trim()
+        };
+        self.conn.execute(
+            "INSERT INTO summary_templates (id, kind, name, instructions, updated_at_ms) VALUES (?1, 'custom', ?2, ?3, ?4) \
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name, instructions = excluded.instructions, updated_at_ms = excluded.updated_at_ms \
+             WHERE summary_templates.kind = 'custom'",
+            params![tpl_id, clean_name, instructions.trim(), now_ms() as i64],
+        )?;
+        self.get_summary_template(&tpl_id)?
+            .ok_or(StorageError::NotFound)
+    }
+
+    pub fn save_summary_version(
+        &mut self,
+        meeting_id: &str,
+        template_id: &str,
+        output: &MeetingSummaryOutput,
+    ) -> Result<SummaryVersion> {
+        if self.meeting(meeting_id)?.is_none() {
+            return Err(StorageError::NotFound);
+        }
+        let version_id = uuid::Uuid::now_v7().to_string();
+        let created_at_ms = now_ms();
+        let open_questions_json =
+            serde_json::to_string(&output.open_questions).map_err(|_| StorageError::Corrupt)?;
+        let topics_json =
+            serde_json::to_string(&output.topics).map_err(|_| StorageError::Corrupt)?;
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO summary_versions (id, meeting_id, template_id, summary, open_questions_json, topics_json, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                version_id,
+                meeting_id,
+                template_id,
+                output.summary,
+                open_questions_json,
+                topics_json,
+                created_at_ms as i64
+            ],
+        )?;
+
+        let mut decisions = Vec::with_capacity(output.decisions.len());
+        for d in &output.decisions {
+            let dec_id = uuid::Uuid::now_v7().to_string();
+            let segs_json =
+                serde_json::to_string(&d.segment_ids).map_err(|_| StorageError::Corrupt)?;
+            tx.execute(
+                "INSERT INTO summary_decisions (id, version_id, meeting_id, text, segment_ids_json, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending_review')",
+                params![dec_id, version_id, meeting_id, d.text, segs_json],
+            )?;
+            decisions.push(SummaryDecision {
+                id: dec_id,
+                text: d.text.clone(),
+                segment_ids: d.segment_ids.clone(),
+                status: ActionItemStatus::PendingReview,
+            });
+        }
+
+        let mut action_items = Vec::with_capacity(output.action_items.len());
+        for item in &output.action_items {
+            let item_id = uuid::Uuid::now_v7().to_string();
+            let segs_json =
+                serde_json::to_string(&item.segment_ids).map_err(|_| StorageError::Corrupt)?;
+            tx.execute(
+                "INSERT INTO summary_action_items (id, version_id, meeting_id, title, assignee, due_date, segment_ids_json, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending_review')",
+                params![
+                    item_id,
+                    version_id,
+                    meeting_id,
+                    item.title,
+                    item.assignee,
+                    item.due_date,
+                    segs_json
+                ],
+            )?;
+            action_items.push(SummaryActionItem {
+                id: item_id,
+                title: item.title.clone(),
+                assignee: item.assignee.clone(),
+                due_date: item.due_date.clone(),
+                segment_ids: item.segment_ids.clone(),
+                status: ActionItemStatus::PendingReview,
+            });
+        }
+
+        tx.commit()?;
+        Ok(SummaryVersion {
+            id: version_id,
+            meeting_id: meeting_id.to_owned(),
+            template_id: template_id.to_owned(),
+            summary: output.summary.clone(),
+            decisions,
+            action_items,
+            open_questions: output.open_questions.clone(),
+            topics: output.topics.clone(),
+            created_at: iso8601_utc(created_at_ms),
+        })
+    }
+
+    pub fn latest_summary_version(&self, meeting_id: &str) -> Result<Option<SummaryVersion>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, template_id, summary, open_questions_json, topics_json, created_at_ms \
+                 FROM summary_versions WHERE meeting_id = ?1 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                [meeting_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? as u64,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, template_id, summary, oq_json, topics_json, created_at_ms)) = row else {
+            return Ok(None);
+        };
+        let open_questions: Vec<String> =
+            serde_json::from_str(&oq_json).map_err(|_| StorageError::Corrupt)?;
+        let topics: Vec<String> =
+            serde_json::from_str(&topics_json).map_err(|_| StorageError::Corrupt)?;
+
+        let mut d_stmt = self.conn.prepare(
+            "SELECT id, text, segment_ids_json, status FROM summary_decisions WHERE version_id = ?1 ORDER BY rowid",
+        )?;
+        let decisions = d_stmt
+            .query_map([&id], |r| {
+                let segs_json: String = r.get(2)?;
+                let status_str: String = r.get(3)?;
+                let segs = serde_json::from_str::<Vec<String>>(&segs_json).ok();
+                let status = ActionItemStatus::parse(&status_str);
+                Ok(segs
+                    .zip(status)
+                    .map(|(segment_ids, status)| SummaryDecision {
+                        id: r.get(0).unwrap_or_default(),
+                        text: r.get(1).unwrap_or_default(),
+                        segment_ids,
+                        status,
+                    }))
+            })?
+            .map(|r| r?.ok_or(StorageError::Corrupt))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut a_stmt = self.conn.prepare(
+            "SELECT id, title, assignee, due_date, segment_ids_json, status FROM summary_action_items WHERE version_id = ?1 ORDER BY rowid",
+        )?;
+        let action_items = a_stmt
+            .query_map([&id], |r| {
+                let segs_json: String = r.get(4)?;
+                let status_str: String = r.get(5)?;
+                let segs = serde_json::from_str::<Vec<String>>(&segs_json).ok();
+                let status = ActionItemStatus::parse(&status_str);
+                Ok(segs
+                    .zip(status)
+                    .map(|(segment_ids, status)| SummaryActionItem {
+                        id: r.get(0).unwrap_or_default(),
+                        title: r.get(1).unwrap_or_default(),
+                        assignee: r.get(2).unwrap_or(None),
+                        due_date: r.get(3).unwrap_or(None),
+                        segment_ids,
+                        status,
+                    }))
+            })?
+            .map(|r| r?.ok_or(StorageError::Corrupt))
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Some(SummaryVersion {
+            id,
+            meeting_id: meeting_id.to_owned(),
+            template_id,
+            summary,
+            decisions,
+            action_items,
+            open_questions,
+            topics,
+            created_at: iso8601_utc(created_at_ms),
+        }))
+    }
+
+    pub fn update_action_item(
+        &mut self,
+        id: &str,
+        title: &str,
+        assignee: Option<&str>,
+        due_date: Option<&str>,
+        status: ActionItemStatus,
+    ) -> Result<()> {
+        if let Some(d) = due_date
+            && !is_valid_iso_date(d)
+        {
+            return Err(StorageError::InvalidSegment);
+        }
+        let clean_assignee = assignee.map(str::trim).filter(|s| !s.is_empty());
+        let n = self.conn.execute(
+            "UPDATE summary_action_items SET title = ?2, assignee = ?3, due_date = ?4, status = ?5 WHERE id = ?1",
+            params![id, title.trim(), clean_assignee, due_date, status.as_str()],
+        )?;
+        if n == 0 {
+            Err(StorageError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn update_decision_status(&mut self, id: &str, status: ActionItemStatus) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE summary_decisions SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        if n == 0 {
+            Err(StorageError::NotFound)
+        } else {
+            Ok(())
+        }
     }
 }
