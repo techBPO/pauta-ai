@@ -9,8 +9,10 @@ use sha2::{Digest, Sha256};
 use crate::secrets::CodexCredentials;
 
 pub const SIWC_CLIENT_ID: &str = "dynamic_agent_client";
+pub const SIWC_ISSUER: &str = "https://auth.openai.com";
 pub const SIWC_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 pub const SIWC_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const SIWC_JWKS_URL: &str = "https://auth.openai.com/.well-known/jwks.json";
 pub const SIWC_REDIRECT_URI: &str = "http://127.0.0.1:1455/auth/callback";
 pub const SIWC_MANAGE_USAGE_URL: &str = "https://chatgpt.com/#settings/Account";
 pub const SIWC_SCOPE: &str =
@@ -22,6 +24,8 @@ pub enum OAuthError {
     StateMismatch,
     #[error("claim nonce do id_token inválida no retorno do login")]
     NonceMismatch,
+    #[error("assinatura ou claims do id_token inválidas")]
+    InvalidIdToken,
     #[error("login recusado ou cancelado pelo usuário")]
     AccessDenied,
     #[error("retorno do login inválido")]
@@ -37,6 +41,7 @@ impl OAuthError {
         match self {
             OAuthError::StateMismatch => "oauth_state_mismatch",
             OAuthError::NonceMismatch => "oauth_nonce_mismatch",
+            OAuthError::InvalidIdToken => "oauth_invalid_id_token",
             OAuthError::AccessDenied => "oauth_access_denied",
             OAuthError::InvalidCallback => "oauth_invalid_callback",
             OAuthError::TokenExchangeFailed => "oauth_token_exchange_failed",
@@ -197,8 +202,11 @@ pub fn parse_oauth_callback(
     Ok(code)
 }
 
-/// Decodifica Base64URL sem padding (payload de JWT).
+/// Decodifica Base64URL sem padding (header, payload, assinatura e JWK de JWT).
 pub fn base64url_decode(input: &str) -> Result<Vec<u8>, OAuthError> {
+    if input.is_empty() {
+        return Err(OAuthError::InvalidIdToken);
+    }
     let mut vals = Vec::with_capacity(input.len());
     for b in input.bytes() {
         let v = match b {
@@ -208,14 +216,14 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, OAuthError> {
             b'-' => 62,
             b'_' => 63,
             b'=' => continue,
-            _ => return Err(OAuthError::NonceMismatch),
+            _ => return Err(OAuthError::InvalidIdToken),
         };
         vals.push(v);
     }
     let mut out = Vec::with_capacity(vals.len() * 3 / 4);
     for chunk in vals.chunks(4) {
         if chunk.len() < 2 {
-            return Err(OAuthError::NonceMismatch);
+            return Err(OAuthError::InvalidIdToken);
         }
         out.push((chunk[0] << 2) | (chunk[1] >> 4));
         if chunk.len() > 2 {
@@ -228,36 +236,164 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, OAuthError> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct JwkKey {
+    pub kty: String,
+    #[serde(default)]
+    pub kid: Option<String>,
+    #[serde(rename = "use", default)]
+    pub key_use: Option<String>,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub n: Option<String>,
+    #[serde(default)]
+    pub e: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct JwksDocument {
+    pub keys: Vec<JwkKey>,
+}
+
+#[derive(serde::Deserialize)]
+struct JwtHeader {
+    alg: String,
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum AudClaim {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl AudClaim {
+    fn matches_any(&self, expected: &[&str]) -> bool {
+        match self {
+            AudClaim::One(s) => expected.contains(&s.as_str()),
+            AudClaim::Many(list) => list.iter().any(|s| expected.contains(&s.as_str())),
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct IdTokenClaims {
     #[serde(default)]
     iss: Option<String>,
     #[serde(default)]
+    aud: Option<AudClaim>,
+    #[serde(default)]
     nonce: Option<String>,
+    #[serde(default)]
+    exp: Option<u64>,
+    #[serde(default)]
+    nbf: Option<u64>,
     #[serde(default)]
     email: Option<String>,
 }
 
-/// Valida o `nonce` e o emissor (`iss`) no `id_token` retornado pelo endpoint OAuth (R2.1).
-pub fn validate_id_token_nonce(
+/// Emissor OIDC exato do OpenAI Auth (rejeita spoofing por prefixo).
+pub fn is_valid_siwc_issuer(iss: &str) -> bool {
+    iss == SIWC_ISSUER
+}
+
+fn select_rsa_jwk<'a>(jwks: &'a JwksDocument, kid: Option<&str>) -> Option<&'a JwkKey> {
+    let candidates: Vec<&JwkKey> = jwks
+        .keys
+        .iter()
+        .filter(|k| {
+            k.kty == "RSA"
+                && k.key_use.as_deref().is_none_or(|u| u == "sig")
+                && k.alg.as_deref().is_none_or(|a| a == "RS256")
+                && k.n.is_some()
+                && k.e.is_some()
+        })
+        .collect();
+    if let Some(target_kid) = kid {
+        candidates
+            .into_iter()
+            .find(|k| k.kid.as_deref() == Some(target_kid))
+    } else if candidates.len() == 1 {
+        Some(candidates[0])
+    } else {
+        None
+    }
+}
+
+/// Valida assinatura criptográfica RS256 (JWKS), emissor exato (`iss`), audiência (`aud`),
+/// janela temporal (`exp`/`nbf`) e `nonce` do `id_token` (OIDC Core 1.0 §3.1.3.7, R2.1).
+pub fn validate_id_token(
     id_token: &str,
     expected_nonce: &str,
+    expected_audiences: &[&str],
+    now_secs: u64,
+    jwks: &JwksDocument,
 ) -> Result<Option<String>, OAuthError> {
     let mut parts = id_token.split('.');
-    let _header = parts.next().ok_or(OAuthError::NonceMismatch)?;
-    let payload_b64 = parts.next().ok_or(OAuthError::NonceMismatch)?;
-    let _sig = parts.next().ok_or(OAuthError::NonceMismatch)?;
-    if parts.next().is_some() {
-        return Err(OAuthError::NonceMismatch);
+    let header_b64 = parts.next().ok_or(OAuthError::InvalidIdToken)?;
+    let payload_b64 = parts.next().ok_or(OAuthError::InvalidIdToken)?;
+    let sig_b64 = parts.next().ok_or(OAuthError::InvalidIdToken)?;
+    if parts.next().is_some()
+        || header_b64.is_empty()
+        || payload_b64.is_empty()
+        || sig_b64.is_empty()
+    {
+        return Err(OAuthError::InvalidIdToken);
     }
+
+    let header_bytes = base64url_decode(header_b64)?;
+    let header: JwtHeader =
+        serde_json::from_slice(&header_bytes).map_err(|_| OAuthError::InvalidIdToken)?;
+    if header.alg != "RS256" {
+        return Err(OAuthError::InvalidIdToken);
+    }
+
+    let jwk = select_rsa_jwk(jwks, header.kid.as_deref()).ok_or(OAuthError::InvalidIdToken)?;
+    let n_bytes = base64url_decode(jwk.n.as_deref().ok_or(OAuthError::InvalidIdToken)?)?;
+    let e_bytes = base64url_decode(jwk.e.as_deref().ok_or(OAuthError::InvalidIdToken)?)?;
+    let sig_bytes = base64url_decode(sig_b64)?;
+
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let public_key = ring::signature::RsaPublicKeyComponents {
+        n: &n_bytes,
+        e: &e_bytes,
+    };
+    public_key
+        .verify(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            signing_input.as_bytes(),
+            &sig_bytes,
+        )
+        .map_err(|_| OAuthError::InvalidIdToken)?;
+
     let payload_bytes = base64url_decode(payload_b64)?;
     let claims: IdTokenClaims =
-        serde_json::from_slice(&payload_bytes).map_err(|_| OAuthError::NonceMismatch)?;
-    let valid_iss = claims
-        .iss
-        .as_deref()
-        .is_some_and(|iss| iss.starts_with("https://auth.openai.com"));
-    if !valid_iss || claims.nonce.as_deref() != Some(expected_nonce) {
+        serde_json::from_slice(&payload_bytes).map_err(|_| OAuthError::InvalidIdToken)?;
+
+    if !claims.iss.as_deref().is_some_and(is_valid_siwc_issuer) {
+        return Err(OAuthError::InvalidIdToken);
+    }
+    if !claims
+        .aud
+        .as_ref()
+        .is_some_and(|aud| aud.matches_any(expected_audiences))
+    {
+        return Err(OAuthError::InvalidIdToken);
+    }
+    let exp = claims.exp.ok_or(OAuthError::InvalidIdToken)?;
+    // Tolerância de 60 s para skew de relógio.
+    if exp.saturating_add(60) < now_secs {
+        return Err(OAuthError::InvalidIdToken);
+    }
+    if let Some(nbf) = claims.nbf
+        && nbf > now_secs.saturating_add(60)
+    {
+        return Err(OAuthError::InvalidIdToken);
+    }
+    if claims.nonce.as_deref() != Some(expected_nonce) {
         return Err(OAuthError::NonceMismatch);
     }
     Ok(claims.email)
@@ -293,6 +429,18 @@ struct TokenEndpointResponse {
 }
 
 #[cfg(windows)]
+fn fetch_siwc_jwks() -> Result<JwksDocument, OAuthError> {
+    let resp = ureq::get(SIWC_JWKS_URL)
+        .call()
+        .map_err(|_| OAuthError::InvalidIdToken)?;
+    let raw = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|_| OAuthError::InvalidIdToken)?;
+    serde_json::from_str::<JwksDocument>(&raw).map_err(|_| OAuthError::InvalidIdToken)
+}
+
+#[cfg(windows)]
 pub fn exchange_code_for_tokens(
     code: &str,
     code_verifier: &str,
@@ -317,8 +465,16 @@ pub fn exchange_code_for_tokens(
     zero_string_volatile(&mut raw);
     let body = parsed.map_err(|_| OAuthError::TokenExchangeFailed)?;
 
-    let id_token = body.id_token.as_deref().ok_or(OAuthError::NonceMismatch)?;
-    let email_label = validate_id_token_nonce(id_token, expected_nonce)?;
+    let id_token = body.id_token.as_deref().ok_or(OAuthError::InvalidIdToken)?;
+    let jwks = fetch_siwc_jwks()?;
+    let now_secs = crate::storage::now_ms() / 1000;
+    let mut expected_auds = vec![SIWC_CLIENT_ID];
+    if let Some(ref cid) = body.client_id
+        && cid != SIWC_CLIENT_ID
+    {
+        expected_auds.push(cid.as_str());
+    }
+    let email_label = validate_id_token(id_token, expected_nonce, &expected_auds, now_secs, &jwks)?;
 
     let expires_in_ms = body.expires_in.unwrap_or(3600).saturating_mul(1000);
     Ok(CodexCredentials {

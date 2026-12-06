@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use pauta_desktop::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary};
 use pauta_desktop::ai::oauth::{
-    OAuthError, SIWC_CLIENT_ID, base64url_encode, build_siwc_authorize_url, compute_s256_challenge,
-    generate_pkce_verifier, is_token_expired, parse_oauth_callback, validate_id_token_nonce,
+    JwksDocument, OAuthError, SIWC_CLIENT_ID, SIWC_ISSUER, base64url_encode,
+    build_siwc_authorize_url, compute_s256_challenge, generate_pkce_verifier, is_token_expired,
+    is_valid_siwc_issuer, parse_oauth_callback, validate_id_token,
 };
 use pauta_desktop::ai::{
     SummaryTemplate, SummaryTemplateKind, build_summary_prompt, is_valid_iso_date,
@@ -145,24 +146,125 @@ fn oauth_pkce_url_e_callback_validam_state() {
     assert!(!is_token_expired(&creds, 1_000));
     assert!(is_token_expired(&creds, creds.expires_at_ms - 30_000));
 
-    // Regressão: validação de nonce e emissor no id_token (R2.1)
-    let hdr = base64url_encode(br#"{"alg":"RS256"}"#);
-    let ok_payload = base64url_encode(
-        br#"{"iss":"https://auth.openai.com","nonce":"nonce-456","email":"dev@example.com"}"#,
+    // Regressão: validação criptográfica RS256 + emissor exato + aud + exp + nonce (R2.1)
+    let fixture_json = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            r#"
+const crypto = require("node:crypto");
+const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const pubJwk = publicKey.export({ format: "jwk" });
+const jwks = { keys: [{ kty: "RSA", kid: "test-key-1", use: "sig", alg: "RS256", n: pubJwk.n, e: pubJwk.e }] };
+const b64u = (v) => Buffer.from(typeof v === "string" ? v : JSON.stringify(v)).toString("base64url");
+const sign = (header, payload) => {
+  const input = `${b64u(header)}.${b64u(payload)}`;
+  const sig = crypto.sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url");
+  return `${input}.${sig}`;
+};
+const now = 1_800_000_000;
+const hdr = { alg: "RS256", kid: "test-key-1" };
+const out = {
+  jwks,
+  now,
+  valid: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600, email: "dev@example.com" }),
+  spoofedIss: sign(hdr, { iss: "https://auth.openai.com.evil.example", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 }),
+  wrongAud: sign(hdr, { iss: "https://auth.openai.com", aud: "other_client", nonce: "nonce-456", exp: now + 3600 }),
+  expired: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now - 300 }),
+  algNone: `${b64u({ alg: "none", kid: "test-key-1" })}.${b64u({ iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 })}.sig`,
+};
+process.stdout.write(JSON.stringify(out));
+"#,
+        )
+        .output()
+        .expect("node deve gerar fixture RS256");
+    assert!(
+        fixture_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fixture_json.stderr)
     );
-    let ok_jwt = format!("{hdr}.{ok_payload}.sig");
+    let fx: serde_json::Value = serde_json::from_slice(&fixture_json.stdout).unwrap();
+    let jwks: JwksDocument = serde_json::from_value(fx["jwks"].clone()).unwrap();
+    let now_secs = fx["now"].as_u64().unwrap();
+    let valid_jwt = fx["valid"].as_str().unwrap();
+    let auds = [SIWC_CLIENT_ID];
+
     assert_eq!(
-        validate_id_token_nonce(&ok_jwt, "nonce-456"),
+        validate_id_token(valid_jwt, "nonce-456", &auds, now_secs, &jwks),
         Ok(Some("dev@example.com".into()))
     );
     assert_eq!(
-        validate_id_token_nonce(&ok_jwt, "wrong-nonce"),
+        validate_id_token(valid_jwt, "wrong-nonce", &auds, now_secs, &jwks),
         Err(OAuthError::NonceMismatch)
     );
-    let bad_iss = base64url_encode(br#"{"iss":"https://evil.example","nonce":"nonce-456"}"#);
+    // Assinatura adulterada ou fictícia deve falhar
+    let mut tampered_parts: Vec<&str> = valid_jwt.split('.').collect();
+    tampered_parts[2] = "AAAA";
     assert_eq!(
-        validate_id_token_nonce(&format!("{hdr}.{bad_iss}.sig"), "nonce-456"),
-        Err(OAuthError::NonceMismatch)
+        validate_id_token(
+            &tampered_parts.join("."),
+            "nonce-456",
+            &auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    // Payload adulterado mantendo assinatura original deve falhar
+    let tampered_payload = base64url_encode(
+        br#"{"iss":"https://auth.openai.com","aud":"dynamic_agent_client","nonce":"nonce-456","exp":1800003600,"email":"evil@example.com"}"#,
+    );
+    let orig_parts: Vec<&str> = valid_jwt.split('.').collect();
+    assert_eq!(
+        validate_id_token(
+            &format!("{}.{}.{}", orig_parts[0], tampered_payload, orig_parts[2]),
+            "nonce-456",
+            &auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    // Emissor spoofing por prefixo (mesmo assinado!) deve falhar
+    assert_eq!(
+        validate_id_token(
+            fx["spoofedIss"].as_str().unwrap(),
+            "nonce-456",
+            &auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    // Audiência errada, token expirado e alg=none devem falhar
+    assert_eq!(
+        validate_id_token(
+            fx["wrongAud"].as_str().unwrap(),
+            "nonce-456",
+            &auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    assert_eq!(
+        validate_id_token(
+            fx["expired"].as_str().unwrap(),
+            "nonce-456",
+            &auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    assert_eq!(
+        validate_id_token(
+            fx["algNone"].as_str().unwrap(),
+            "nonce-456",
+            &auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
     );
 }
 
@@ -321,5 +423,12 @@ proptest! {
     fn inv05_rejeita_datas_invalidas(month in 13u32..99, day in 1u32..31) {
         let s = format!("2026-{month:02}-{day:02}");
         prop_assert!(!is_valid_iso_date(&s));
+    }
+
+    /// Regressão OIDC: qualquer sufixo anexado ao emissor oficial é sempre rejeitado.
+    #[test]
+    fn oauth_rejeita_spoofing_por_prefixo_de_emissor(suffix in "[a-zA-Z0-9./:_-]{1,32}") {
+        let spoofed = format!("{SIWC_ISSUER}{suffix}");
+        prop_assert!(!is_valid_siwc_issuer(&spoofed));
     }
 }
