@@ -14,6 +14,8 @@ interface TranscriptFeedProps {
   emptyMessage: string;
   showTopFade?: boolean;
   autoScroll?: boolean;
+  highlightedSegmentIds?: readonly string[];
+  scrollToSegmentId?: string | null;
 }
 
 export function TranscriptFeed({
@@ -23,9 +25,12 @@ export function TranscriptFeed({
   emptyMessage,
   showTopFade = false,
   autoScroll = false,
+  highlightedSegmentIds = [],
+  scrollToSegmentId = null,
 }: TranscriptFeedProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
+  const highlightedSet = useMemo(() => new Set(highlightedSegmentIds), [highlightedSegmentIds]);
 
   const items = useMemo<TimelineItem[]>(() => {
     const merged: TimelineItem[] = [
@@ -52,6 +57,20 @@ export function TranscriptFeed({
       el.scrollTop = el.scrollHeight;
     }
   }, [autoScroll, items.length]);
+
+  useEffect(() => {
+    if (!scrollToSegmentId || !containerRef.current) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(scrollToSegmentId)
+        : scrollToSegmentId.replace(/["\\]/g, "\\$&");
+    const target = containerRef.current.querySelector<HTMLElement>(
+      `[data-segment-id="${escaped}"]`,
+    );
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [scrollToSegmentId]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -97,8 +116,18 @@ export function TranscriptFeed({
 
                 const { segment } = item;
                 const isYou = segment.source === "microphone";
+                const isHighlighted = highlightedSet.has(segment.id);
                 return (
-                  <div key={segment.id} className="grid grid-cols-[52px_1fr] gap-3">
+                  <div
+                    key={segment.id}
+                    data-segment-id={segment.id}
+                    data-highlighted={isHighlighted ? "true" : "false"}
+                    className={`grid grid-cols-[52px_1fr] gap-3 rounded-[8px] px-2 py-1.5 transition-colors ${
+                      isHighlighted
+                        ? "bg-[var(--warning-tint)] ring-1 ring-[var(--action-primary)]"
+                        : ""
+                    }`}
+                  >
                     <span className="font-mono-tabular pt-0.5 text-xs text-[var(--text-muted)]">
                       {formatDurationMs(segment.startMs)}
                     </span>

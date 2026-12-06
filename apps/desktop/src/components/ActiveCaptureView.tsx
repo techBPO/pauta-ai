@@ -43,6 +43,9 @@ interface ActiveCaptureViewProps {
   onStop: () => void;
   onRetry: () => void;
   onOpenSaved: () => void;
+  notes: string;
+  onNotesChange: (value: string) => void;
+  onSaveNotes: (value: string) => Promise<void>;
 }
 
 export function ActiveCaptureView({
@@ -71,6 +74,9 @@ export function ActiveCaptureView({
   onStop,
   onRetry,
   onOpenSaved,
+  notes,
+  onNotesChange,
+  onSaveNotes,
 }: ActiveCaptureViewProps) {
   const status = meeting?.status ?? "draft";
   const activeProvider: SttProvider = meeting?.sttProvider ?? sttProvider;
@@ -350,6 +356,30 @@ export function ActiveCaptureView({
                 Tentar novamente
               </Button>
             )}
+          </div>
+        </div>
+      )}
+
+      {(status === "recording" || status === "paused" || status === "finalizing") && (
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3">
+          <div className="mx-auto max-w-[680px]">
+            <label
+              htmlFor="active-meeting-notes"
+              className="block text-[11px] font-medium text-[var(--text-secondary)]"
+            >
+              Anotações manuais (salvas localmente)
+            </label>
+            <textarea
+              id="active-meeting-notes"
+              rows={2}
+              value={notes}
+              onChange={(e) => onNotesChange(e.target.value)}
+              onBlur={(e) => {
+                void onSaveNotes(e.target.value);
+              }}
+              placeholder="Anote pontos importantes, decisões ou lembretes durante a reunião…"
+              className="mt-1 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            />
           </div>
         </div>
       )}

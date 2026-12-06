@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
 import type {
+  ActionItemStatus,
   AppStatus,
   CommandError,
   DesktopBackend,
@@ -17,6 +18,8 @@ import type {
   PartialEventPayload,
   ReconnectingEventPayload,
   SegmentsEventPayload,
+  SummaryTemplate,
+  SummaryVersion,
 } from "./lib/backend.ts";
 
 interface MockControllers {
@@ -48,6 +51,26 @@ function createMockBackend(
   const state = {
     status: structuredClone(initialStatus),
     meetings: new Map(initialMeetings.map((d) => [d.meeting.id, structuredClone(d)])),
+    templates: [
+      {
+        id: "tpl-technical",
+        kind: "technical",
+        name: "Técnica",
+        instructions: "Foque em decisões técnicas, riscos e próximos passos.",
+      },
+      {
+        id: "tpl-commercial",
+        kind: "commercial",
+        name: "Comercial",
+        instructions: "Foque em necessidades do cliente, objeções e encaminhamentos.",
+      },
+      {
+        id: "tpl-management",
+        kind: "management",
+        name: "Gestão",
+        instructions: "Foque em alinhamento, prazos e bloqueios.",
+      },
+    ] as SummaryTemplate[],
   };
 
   const backend: DesktopBackend = {
@@ -81,6 +104,103 @@ function createMockBackend(
     deleteDeepgramApiKey: vi.fn(async () => {
       state.status.hasDeepgramApiKey = false;
     }),
+    getCodexStatus: vi.fn(async () => ({
+      connected: state.status.codexConnected,
+      accountLabel: state.status.codexAccountLabel,
+      codexAvailable: true,
+    })),
+    startCodexLogin: vi.fn(async () => {
+      state.status.codexConnected = true;
+      state.status.codexAccountLabel = "dev@example.com";
+      return {
+        connected: true,
+        accountLabel: "dev@example.com",
+        codexAvailable: true,
+      };
+    }),
+    disconnectCodex: vi.fn(async () => {
+      state.status.codexConnected = false;
+      state.status.codexAccountLabel = null;
+    }),
+    saveMeetingNotes: vi.fn(async (meetingId: string, content: string) => {
+      const detail = state.meetings.get(meetingId);
+      if (detail) {
+        detail.notes = content;
+      }
+    }),
+    listSummaryTemplates: vi.fn(async () => structuredClone(state.templates)),
+    saveCustomTemplate: vi.fn(async (id: string | null, name: string, instructions: string) => {
+      const tpl: SummaryTemplate = {
+        id: id ?? "tpl-custom-1",
+        kind: "custom",
+        name,
+        instructions,
+      };
+      const idx = state.templates.findIndex((t) => t.id === tpl.id);
+      if (idx >= 0) state.templates[idx] = tpl;
+      else state.templates.push(tpl);
+      return structuredClone(tpl);
+    }),
+    generateMeetingSummary: vi.fn(async (meetingId: string, templateId: string) => {
+      const detail = state.meetings.get(meetingId);
+      if (!detail) throw { code: "not_found", message: "reunião não encontrada" };
+      const segId = detail.segments[0]?.id ?? "seg-1";
+      const version: SummaryVersion = {
+        id: "sum-1",
+        meetingId,
+        templateId,
+        summary: "Resumo estruturado gerado via Codex.",
+        decisions: [
+          {
+            id: "dec-1",
+            text: "Manter SQLite local como fonte de verdade.",
+            segmentIds: [segId],
+            status: "pending_review",
+          },
+        ],
+        actionItems: [
+          {
+            id: "act-1",
+            title: "Publicar checklist de release",
+            assignee: null,
+            dueDate: null,
+            segmentIds: [segId],
+            status: "pending_review",
+          },
+        ],
+        openQuestions: ["Definir janela de rollout?"],
+        topics: ["Arquitetura", "Release"],
+        createdAt: "2026-12-06T15:00:00Z",
+      };
+      detail.latestSummary = version;
+      detail.meeting.status = "ready";
+      detail.meeting.failedStage = null;
+      return structuredClone(version);
+    }),
+    updateActionItem: vi.fn(
+      async (
+        id: string,
+        title: string,
+        assignee: string | null,
+        dueDate: string | null,
+        status: ActionItemStatus,
+      ) => {
+        for (const detail of state.meetings.values()) {
+          if (!detail.latestSummary) continue;
+          detail.latestSummary.actionItems = detail.latestSummary.actionItems.map((item) =>
+            item.id === id ? { ...item, title, assignee, dueDate, status } : item,
+          );
+        }
+      },
+    ),
+    updateDecisionStatus: vi.fn(async (id: string, status: ActionItemStatus) => {
+      for (const detail of state.meetings.values()) {
+        if (!detail.latestSummary) continue;
+        detail.latestSummary.decisions = detail.latestSummary.decisions.map((dec) =>
+          dec.id === id ? { ...dec, status } : dec,
+        );
+      }
+    }),
     getModelStatus: vi.fn(async () => structuredClone(state.status.model)),
     verifyModel: vi.fn(async () => structuredClone(state.status.model)),
     startModelDownload: vi.fn(async () => {
@@ -106,7 +226,13 @@ function createMockBackend(
         gapCount: 0,
         segmentCount: 0,
       };
-      state.meetings.set(m.id, { meeting: m, segments: [], gaps: [] });
+      state.meetings.set(m.id, {
+        meeting: m,
+        segments: [],
+        gaps: [],
+        notes: "",
+        latestSummary: null,
+      });
       state.status.activeMeetingId = m.id;
       return m;
     }),
@@ -236,6 +362,8 @@ const READY_STATUS: AppStatus = {
   deepgramRegion: "us",
   deepgramDiarize: false,
   hasDeepgramApiKey: false,
+  codexConnected: false,
+  codexAccountLabel: null,
   model: {
     name: "small",
     status: "ready",
@@ -382,6 +510,8 @@ describe("Pauta Desktop UI (Spec 002)", () => {
           reason: "descontinuidade",
         },
       ],
+      notes: "",
+      latestSummary: null,
     };
 
     const { backend } = createMockBackend(READY_STATUS, [savedMeeting]);
@@ -463,6 +593,8 @@ describe("Pauta Desktop UI (Spec 002)", () => {
           reason: "fone reconectado",
         },
       ],
+      notes: "",
+      latestSummary: null,
     };
 
     const { backend } = createMockBackend({ ...READY_STATUS, activeMeetingId: "m-active-paused" }, [
@@ -510,6 +642,8 @@ describe("Pauta Desktop UI (Spec 002)", () => {
         },
       ],
       gaps: [],
+      notes: "",
+      latestSummary: null,
     };
 
     const { backend } = createMockBackend(READY_STATUS, [savedMeeting]);
@@ -620,7 +754,13 @@ describe("Pauta Desktop UI (Spec 002)", () => {
       gapCount: 0,
       segmentCount: 0,
     };
-    backend.getMeeting = vi.fn(async () => ({ meeting: newMeeting, segments: [], gaps: [] }));
+    backend.getMeeting = vi.fn(async () => ({
+      meeting: newMeeting,
+      segments: [],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    }));
 
     act(() => {
       resolveStart?.(newMeeting);
@@ -798,6 +938,8 @@ describe("Pauta Desktop UI (Spec 002)", () => {
       meeting: transcribedMeeting,
       segments: [finalSeg],
       gaps: [netGap],
+      notes: "",
+      latestSummary: null,
     }));
 
     act(() => {
@@ -886,5 +1028,220 @@ describe("Pauta Desktop UI (Spec 002)", () => {
     await user.click(screen.getByRole("button", { name: /Salvar chave/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/cofre indisponível/i);
     expect(input).toHaveValue("dg_retry_key");
+  });
+});
+
+describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
+  it("atende diretrizes SIWC OSS nos Ajustes: Continue with ChatGPT, aviso, badge e Manage usage", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(READY_STATUS);
+
+    render(<App backend={backend} />);
+    await screen.findByText(/Nenhuma reunião gravada ainda/i);
+
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    expect(screen.getByText(/You're using your ChatGPT plan/i)).toBeInTheDocument();
+    expect(screen.getByText(/nunca áudio/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Continue with ChatGPT/i }));
+    expect(backend.startCodexLogin).toHaveBeenCalledTimes(1);
+
+    expect(await screen.findByText(/Using ChatGPT plan/i)).toBeInTheDocument();
+    const manageLink = screen.getByRole("link", { name: /Manage usage/i });
+    expect(manageLink).toHaveAttribute("href", "https://chatgpt.com/#settings/Account");
+
+    await user.click(screen.getByRole("button", { name: /Desconectar/i }));
+    expect(backend.disconnectCodex).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByRole("button", { name: /Continue with ChatGPT/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("INV-04: bloqueia geração sem conexão Codex e nunca envia transcrição automaticamente", async () => {
+    const user = userEvent.setup();
+    const savedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-inv04",
+        title: "Daily sem Codex",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T12:00:00Z",
+        endedAt: "2026-12-06T12:15:00Z",
+        durationMs: 900_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "seg-local-1",
+          source: "microphone",
+          startMs: 1_000,
+          endMs: 4_000,
+          text: "Texto confidencial que fica só no dispositivo.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    };
+
+    const { backend } = createMockBackend(READY_STATUS, [savedMeeting]);
+    render(<App backend={backend} />);
+
+    await user.click(await screen.findByText("Daily sem Codex"));
+    expect(await screen.findByText(/Nenhuma transcrição sai do dispositivo/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Gerar resumo$/i })).not.toBeInTheDocument();
+    expect(backend.generateMeetingSummary).not.toHaveBeenCalled();
+
+    // Atalho leva direto aos Ajustes
+    await user.click(screen.getByRole("button", { name: /Conectar ChatGPT nos Ajustes/i }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("salva anotações manuais, gera resumo com revisão de decisões/tarefas e destaca evidência clicada (INV-05)", async () => {
+    const user = userEvent.setup();
+    const savedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-codex-1",
+        title: "Planejamento Q1",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T14:00:00Z",
+        endedAt: "2026-12-06T14:30:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "seg-ev-1",
+          source: "microphone",
+          startMs: 5_000,
+          endMs: 12_000,
+          text: "Vamos manter o SQLite local e publicar o checklist de release.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    };
+
+    const { backend } = createMockBackend(
+      { ...READY_STATUS, codexConnected: true, codexAccountLabel: "dev@example.com" },
+      [savedMeeting],
+    );
+    render(<App backend={backend} />);
+
+    await user.click(await screen.findByText("Planejamento Q1"));
+
+    // Notas manuais salvas ao sair do campo
+    const notesField = await screen.findByLabelText(/Anotações manuais/i);
+    await user.type(notesField, "Prioridade alta no Q1");
+    await user.tab();
+    await waitFor(() =>
+      expect(backend.saveMeetingNotes).toHaveBeenCalledWith("m-codex-1", "Prioridade alta no Q1"),
+    );
+
+    // Seleciona template Comercial e gera resumo explicitamente
+    await user.selectOptions(screen.getByLabelText(/Template de resumo/i), "tpl-commercial");
+    await user.click(screen.getByRole("button", { name: /^Gerar resumo$/i }));
+
+    expect(backend.generateMeetingSummary).toHaveBeenCalledWith("m-codex-1", "tpl-commercial");
+    expect(await screen.findByText("Resumo estruturado gerado via Codex.")).toBeInTheDocument();
+    // INV-05: campos ausentes ficam explícitos como não definidos (nunca inventados)
+    expect(
+      screen.getByText(/Responsável: Não definido · Prazo: Não definido/i),
+    ).toBeInTheDocument();
+
+    // Clique em evidência destaca o segmento correspondente na transcrição
+    const evidenceButtons = screen.getAllByRole("button", { name: /Evidência seg-ev-1/i });
+    const firstEvidence = evidenceButtons[0];
+    if (!firstEvidence) throw new Error("botão de evidência não encontrado");
+    await user.click(firstEvidence);
+    const segNode = document.querySelector('[data-segment-id="seg-ev-1"]');
+    expect(segNode).toHaveAttribute("data-highlighted", "true");
+
+    // Confirmar tarefa e descartar decisão
+    const confirmButtons = screen.getAllByRole("button", { name: /^Confirmar$/i });
+    const taskConfirm = confirmButtons[1];
+    if (!taskConfirm) throw new Error("botão confirmar tarefa não encontrado");
+    await user.click(taskConfirm);
+    expect(backend.updateActionItem).toHaveBeenCalledWith(
+      "act-1",
+      "Publicar checklist de release",
+      null,
+      null,
+      "confirmed",
+    );
+
+    const dismissButtons = screen.getAllByRole("button", { name: /^Descartar$/i });
+    const decisionDismiss = dismissButtons[0];
+    if (!decisionDismiss) throw new Error("botão descartar decisão não encontrado");
+    await user.click(decisionDismiss);
+    expect(backend.updateDecisionStatus).toHaveBeenCalledWith("dec-1", "dismissed");
+  });
+
+  it("preserva 100% da transcrição e exibe banner claro em erro 429 de cota do ChatGPT", async () => {
+    const user = userEvent.setup();
+    const savedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-429",
+        title: "Retrospectiva",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T15:00:00Z",
+        endedAt: "2026-12-06T15:20:00Z",
+        durationMs: 1_200_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "seg-keep-1",
+          source: "system",
+          startMs: 2_000,
+          endMs: 8_000,
+          text: "Transcrição intacta mesmo com erro 429.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "Nota preservada",
+      latestSummary: null,
+    };
+
+    const { backend } = createMockBackend(
+      { ...READY_STATUS, codexConnected: true, codexAccountLabel: "dev@example.com" },
+      [savedMeeting],
+    );
+    backend.generateMeetingSummary = vi.fn(async () => {
+      throw {
+        code: "subscription_sharing_usage_limit_exceeded",
+        message: "limite de uso da assinatura ChatGPT atingido (429)",
+      };
+    });
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByText("Retrospectiva"));
+    await user.click(await screen.findByRole("button", { name: /^Gerar resumo$/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Limite de uso do ChatGPT atingido \(429\)/i,
+    );
+    expect(screen.getByText("Transcrição intacta mesmo com erro 429.")).toBeInTheDocument();
   });
 });
