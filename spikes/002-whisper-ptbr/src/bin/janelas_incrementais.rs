@@ -2,7 +2,7 @@
 //!
 //! Uso:
 //!   cargo run --release --bin janelas_incrementais -- --modelo small --backend cpu --amostra fleurs \
-//!       --janela 20000 --sobreposicao 4000 --guarda 0 --granularidade segmento --threads 6
+//!       --janela 20000 --sobreposicao 4000 --guarda 0 --tolerancia 300 --granularidade segmento --threads 6
 //!
 //! Corta o áudio em janelas (WAV em `out/incremental/<nome>/`), transcreve cada uma com o
 //! whisper-cli, converte os tempos para absolutos e passa pelo `Deduplicador`. Reporta:
@@ -19,7 +19,7 @@ use std::fs;
 
 use anyhow::{Result, ensure};
 use whisper_ptbr::Segmento;
-use whisper_ptbr::dedup::Deduplicador;
+use whisper_ptbr::dedup::{Deduplicador, TOLERANCIA_PADRAO_MS};
 use whisper_ptbr::janelas::planejar;
 use whisper_ptbr::wer;
 use whisper_ptbr::whisper::{self, Config};
@@ -32,6 +32,7 @@ fn main() -> Result<()> {
     let janela_ms: i64 = args.numero("janela", 20_000)?;
     let sobreposicao_ms: i64 = args.numero("sobreposicao", 4_000)?;
     let guarda_ms: i64 = args.numero("guarda", 0)?;
+    let tolerancia_ms: i64 = args.numero("tolerancia", TOLERANCIA_PADRAO_MS)?;
     let threads: usize = args.numero("threads", 6)?;
     let granularidade = args.texto("granularidade", "segmento");
 
@@ -64,7 +65,7 @@ fn main() -> Result<()> {
 
     let plano = planejar(total_ms, janela_ms, sobreposicao_ms);
     let passo_ms = (janela_ms - sobreposicao_ms) as f64;
-    let mut dedup = Deduplicador::new(sobreposicao_ms, guarda_ms);
+    let mut dedup = Deduplicador::new(sobreposicao_ms, guarda_ms).com_tolerancia(tolerancia_ms);
     let mut ingenuo: Vec<Segmento> = Vec::new();
     let mut por_janela = Vec::new();
     for (i, jn) in plano.iter().enumerate() {
@@ -119,7 +120,7 @@ fn main() -> Result<()> {
     // A última janela costuma ser menor; o pior caso considera só as janelas cheias.
     let resumo = serde_json::json!({
         "nome": nome, "amostra": amostra, "modelo": modelo, "backend": backend,
-        "janela_ms": janela_ms, "sobreposicao_ms": sobreposicao_ms, "guarda_ms": guarda_ms,
+        "janela_ms": janela_ms, "sobreposicao_ms": sobreposicao_ms, "guarda_ms": guarda_ms, "tolerancia_ms": tolerancia_ms,
         "granularidade": granularidade, "threads": threads, "janelas": plano.len(),
         "processamento_medio_ms": media(&procs), "processamento_max_ms": maximo(&procs),
         "parede_media_ms": media(&paredes), "parede_max_ms": maximo(&paredes),

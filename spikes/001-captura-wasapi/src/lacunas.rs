@@ -35,6 +35,19 @@ pub enum Causa {
     Sobreposicao,
 }
 
+/// De onde veio a duração da lacuna.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FonteDuracao {
+    /// Diferença entre o QPC do pacote e o esperado.
+    Qpc,
+    /// TIMESTAMP_ERROR: QPC descartado; duração pela posição do dispositivo.
+    PosicaoDispositivo,
+    /// TIMESTAMP_ERROR logo após reabrir (a posição recomeça): duração desconhecida,
+    /// nenhum zero inserido. A lacuna é registrada mesmo assim (INV-03).
+    Desconhecida,
+}
+
 /// Uma lacuna registrada.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Lacuna {
@@ -47,6 +60,7 @@ pub struct Lacuna {
     /// Quadros de silêncio inseridos na saída para manter o alinhamento com o QPC.
     pub quadros_zerados: u64,
     pub causa: Causa,
+    pub fonte_duracao: FonteDuracao,
 }
 
 /// O que fazer com um pacote.
@@ -59,14 +73,24 @@ pub struct Decisao {
     pub inicio_saida_quadros: u64,
     /// `qpc_real - qpc_esperado` deste pacote (jitter); `None` no primeiro.
     pub desvio_100ns: Option<i64>,
+    /// QPC do primeiro quadro usado como referência: o do pacote, ou o estimado pela
+    /// posição do dispositivo quando veio TIMESTAMP_ERROR; `None` se não há nenhum confiável.
+    pub qpc_referencia_100ns: Option<u64>,
 }
 
 /// Compara o QPC de cada pacote com o esperado pela contagem de quadros do anterior.
+///
+/// Com TIMESTAMP_ERROR o QPC do pacote é descartado: a lacuna sai da posição do
+/// dispositivo, e o QPC do pacote é estimado (esperado + lacuna) para servir de
+/// referência ao próximo. As flags DATA_DISCONTINUITY e a reabertura sempre geram
+/// registro, haja ou não timestamp confiável (INV-03).
 #[derive(Clone, Debug)]
 pub struct DetectorDeLacunas {
     taxa_hz: u32,
     tolerancia_100ns: u64,
-    anterior: Option<(u64, u32)>,
+    /// (QPC do pacote anterior, estimado se o dele era inválido, `None` se não há
+    /// referência confiável; quadros; posição do dispositivo).
+    anterior: Option<(Option<u64>, u32, u64)>,
     saida_quadros: u64,
 }
 
@@ -81,24 +105,55 @@ impl DetectorDeLacunas {
     }
 
     /// Duração de `quadros` em unidades de 100 ns, arredondada.
-    fn duracao_100ns(&self, quadros: u32) -> u64 {
-        let taxa = self.taxa_hz as u64;
-        (quadros as u64 * crate::HNS_POR_SEGUNDO + taxa / 2) / taxa
+    fn duracao_100ns(&self, quadros: i128) -> i128 {
+        let taxa = self.taxa_hz as i128;
+        let hns = crate::HNS_POR_SEGUNDO as i128;
+        let num = quadros * hns;
+        if num >= 0 {
+            (num + taxa / 2) / taxa
+        } else {
+            (num - taxa / 2) / taxa
+        }
     }
 
     pub fn processar(&mut self, p: &Pacote) -> Decisao {
         let mut lacuna = None;
         let mut zeros = 0u64;
         let mut desvio = None;
-        if let Some((qpc_ant, quadros_ant)) = self.anterior {
-            let esperado = qpc_ant + self.duracao_100ns(quadros_ant);
-            let delta = p.qpc_100ns as i64 - esperado as i64;
-            desvio = Some(delta);
-            let tol = self.tolerancia_100ns as i64;
-            // Com TIMESTAMP_ERROR o QPC não é confiável: só a contagem vale.
-            let causa = if p.erro_timestamp {
-                None
+        let mut qpc_referencia = (!p.erro_timestamp).then_some(p.qpc_100ns);
+        if let Some((qpc_ant, quadros_ant, pos_ant)) = self.anterior {
+            let esperado = qpc_ant.map(|q| q as i128 + self.duracao_100ns(quadros_ant as i128));
+            let qpc_confiavel = !p.erro_timestamp && esperado.is_some();
+            let esperado_ou_real = esperado.unwrap_or(p.qpc_100ns as i128);
+            // (delta em 100 ns, quadros faltando se conhecidos, fonte)
+            let (delta, quadros_faltando, fonte) = if qpc_confiavel {
+                let esperado = esperado_ou_real;
+                let delta = p.qpc_100ns as i128 - esperado;
+                desvio = Some(delta as i64);
+                let taxa = self.taxa_hz as i128;
+                let hns = crate::HNS_POR_SEGUNDO as i128;
+                let q = if delta > 0 {
+                    (delta * taxa + hns / 2) / hns
+                } else {
+                    0
+                };
+                (delta, q, FonteDuracao::Qpc)
             } else if p.primeiro_apos_reabertura {
+                // Stream novo: a posição recomeça e o QPC é lixo. Nada a medir.
+                (0, 0, FonteDuracao::Desconhecida)
+            } else {
+                let dq = p.posicao_dispositivo as i128 - (pos_ant as i128 + quadros_ant as i128);
+                (
+                    self.duracao_100ns(dq),
+                    dq.max(0),
+                    FonteDuracao::PosicaoDispositivo,
+                )
+            };
+            if p.erro_timestamp && fonte == FonteDuracao::PosicaoDispositivo {
+                qpc_referencia = esperado.map(|e| (e + delta).clamp(0, u64::MAX as i128) as u64);
+            }
+            let tol = self.tolerancia_100ns as i128;
+            let causa = if p.primeiro_apos_reabertura {
                 Some(Causa::TrocaDeDispositivo)
             } else if delta > tol {
                 Some(if p.descontinuidade {
@@ -115,30 +170,28 @@ impl DetectorDeLacunas {
                 None
             };
             if let Some(causa) = causa {
-                if delta > 0 {
-                    let taxa = self.taxa_hz as i128;
-                    let hns = crate::HNS_POR_SEGUNDO as i128;
-                    zeros = ((delta as i128 * taxa + hns / 2) / hns) as u64;
-                }
+                zeros = quadros_faltando as u64;
                 lacuna = Some(Lacuna {
                     inicio_saida_quadros: self.saida_quadros,
-                    qpc_esperado_100ns: esperado,
-                    qpc_real_100ns: p.qpc_100ns,
-                    duracao_100ns: delta,
+                    qpc_esperado_100ns: esperado_ou_real.clamp(0, u64::MAX as i128) as u64,
+                    qpc_real_100ns: qpc_referencia.unwrap_or(p.qpc_100ns),
+                    duracao_100ns: delta as i64,
                     quadros_zerados: zeros,
                     causa,
+                    fonte_duracao: fonte,
                 });
             }
         }
         self.saida_quadros += zeros;
         let inicio = self.saida_quadros;
         self.saida_quadros += p.quadros as u64;
-        self.anterior = Some((p.qpc_100ns, p.quadros));
+        self.anterior = Some((qpc_referencia, p.quadros, p.posicao_dispositivo));
         Decisao {
             lacuna,
             zeros_antes: zeros,
             inicio_saida_quadros: inicio,
             desvio_100ns: desvio,
+            qpc_referencia_100ns: qpc_referencia,
         }
     }
 
@@ -257,6 +310,73 @@ mod testes {
         let l = d.processar(&p).lacuna.expect("deveria registrar a troca");
         assert_eq!(l.causa, Causa::TrocaDeDispositivo);
         assert_eq!(l.quadros_zerados, 9600);
+    }
+
+    fn com_erro_ts(qpc_lixo: u64, posicao: u64, quadros: u32) -> Pacote {
+        Pacote {
+            qpc_100ns: qpc_lixo,
+            posicao_dispositivo: posicao,
+            quadros,
+            erro_timestamp: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn erro_de_timestamp_com_descontinuidade_usa_a_posicao_do_dispositivo() {
+        let mut d = DetectorDeLacunas::new(48_000, TOL_2MS);
+        d.processar(&Pacote {
+            qpc_100ns: 0,
+            posicao_dispositivo: 0,
+            quadros: 480,
+            ..Default::default()
+        });
+        // Posição esperada 480; veio 7680: 7200 quadros perdidos (150 ms). QPC é lixo.
+        let mut p = com_erro_ts(u64::MAX - 5, 7_680, 480);
+        p.descontinuidade = true;
+        let dec = d.processar(&p);
+        let l = dec.lacuna.expect("a flag precisa virar lacuna (INV-03)");
+        assert_eq!(l.causa, Causa::Descontinuidade);
+        assert_eq!(l.fonte_duracao, FonteDuracao::PosicaoDispositivo);
+        assert_eq!(l.quadros_zerados, 7_200);
+        assert_eq!(l.duracao_100ns, 1_500_000);
+        assert_eq!(dec.inicio_saida_quadros, 7_680);
+    }
+
+    #[test]
+    fn erro_de_timestamp_na_reabertura_registra_duracao_desconhecida() {
+        let mut d = DetectorDeLacunas::new(48_000, TOL_2MS);
+        d.processar(&pacote(0, 480));
+        let mut p = com_erro_ts(42, 0, 480); // posição recomeça no stream novo
+        p.primeiro_apos_reabertura = true;
+        let l = d
+            .processar(&p)
+            .lacuna
+            .expect("a reabertura precisa virar lacuna");
+        assert_eq!(l.causa, Causa::TrocaDeDispositivo);
+        assert_eq!(l.fonte_duracao, FonteDuracao::Desconhecida);
+        assert_eq!(l.quadros_zerados, 0);
+    }
+
+    #[test]
+    fn pacote_valido_depois_de_erro_de_timestamp_nao_vira_lacuna_falsa() {
+        let mut d = DetectorDeLacunas::new(48_000, TOL_2MS);
+        let base = Pacote {
+            qpc_100ns: 5_000_000,
+            posicao_dispositivo: 0,
+            quadros: 480,
+            ..Default::default()
+        };
+        d.processar(&base);
+        assert!(d.processar(&com_erro_ts(1, 480, 480)).lacuna.is_none());
+        let c = d.processar(&Pacote {
+            qpc_100ns: 5_200_000,
+            posicao_dispositivo: 960,
+            ..base
+        });
+        assert!(c.lacuna.is_none());
+        assert_eq!(c.desvio_100ns, Some(0));
+        assert_eq!(c.inicio_saida_quadros, 960);
     }
 
     #[test]

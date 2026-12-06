@@ -139,3 +139,39 @@ async fn chave_recusada_nao_repete_e_nao_vaza_a_chave() {
     assert!(!erro.contains(segredo), "a chave vazou na mensagem de erro");
     assert_eq!(extras, 0, "401 não deve ser repetido");
 }
+
+/// INV-12: o log de eventos guarda só métricas; nenhuma palavra transcrita entra nele.
+#[tokio::test]
+async fn log_de_eventos_nao_guarda_texto() {
+    let dir = std::env::temp_dir().join(format!("s3-eventos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let eventos = dir.join("eventos.jsonl");
+    let (audio, _) = sintetico(5, 15_000, 1, 16_000);
+    let servidor = ServidorSimulado::iniciar(ConfigServidor::default()).await.unwrap();
+    let params = Parametros::default();
+    let mut cfg = ConfigCliente::new(params.url(&servidor.url_base()), 1);
+    cfg.quadro_ms = 20;
+    cfg.velocidade = 20.0;
+    cfg.saida_eventos = Some(eventos.clone());
+    // a transcrição, quando pedida, vai para um arquivo separado
+    let transcricao = dir.join("transcricao.jsonl");
+    cfg.saida_transcricao = Some(transcricao.clone());
+    let rel = executar(cfg, audio).await.unwrap();
+    assert!(!rel.finais.is_empty());
+    let log = std::fs::read_to_string(&eventos).unwrap();
+    assert!(log.lines().count() > 0);
+    // o simulado nomeia cada palavra "nivelN": nada disso pode aparecer no log
+    assert!(!log.contains("nivel"), "texto transcrito no log de eventos");
+    assert!(!log.contains("\"texto\""), "campo de texto no log de eventos");
+    for linha in log.lines() {
+        let v: serde_json::Value = serde_json::from_str(linha).unwrap();
+        assert!(
+            v.get("palavras").and_then(|p| p.as_u64()).is_some(),
+            "palavras deve ser uma contagem: {linha}"
+        );
+    }
+    let texto = std::fs::read_to_string(&transcricao).unwrap();
+    assert_eq!(texto.lines().count(), rel.finais.len());
+    assert!(texto.contains("nivel"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -6,10 +6,10 @@ A decisão GO/NO-GO é do mantenedor e fica registrada no PR. Abaixo, a recomend
 
 | Spike | Recomendação | Em uma frase |
 |---|---|---|
-| S1 captura WASAPI | **GO** | 10 min sem lacuna acima de 0,07 ms; troca de saída tratada; Bluetooth e suspensão pendentes de teste manual. |
-| S2 Whisper.cpp pt-BR | **GO para tempo real com `small`** | RTF 0,21 na CPU (0,09 na GPU) com WER de 5,3% no FLEURS pt-BR. |
+| S1 captura WASAPI | **GO parcial** | 10 min sem lacuna acima de 0,07 ms; troca de saída tratada. Bluetooth e suspensão (critério da spec) dependem de teste manual. |
+| S2 Whisper.cpp pt-BR | **GO provisório para tempo real com `small`** | RTF 0,21 na CPU (0,09 na GPU) com WER de 5,3% no FLEURS pt-BR. O limite de WER aceitável é decisão do mantenedor; cada medição rodou uma vez. |
 | S3 Deepgram | **Aguardando chave** | Código e reconexão provados contra um servidor simulado; nenhuma chamada real sem o ok. |
-| S4 Codex | **GO condicional (decisão do mantenedor)** | Há um caminho oficial em preview para apps open source e locais; SaaS exige aprovação da OpenAI. |
+| S4 Codex | **Inconclusivo (decisão do mantenedor)** | Há um caminho oficial em preview para apps open source e locais, mas "requisição elegível" não está definida; só um login real (R4.2) confirma. Apps pagos ou hospedados vão para um formulário de interesse. |
 
 ## S1: captura WASAPI
 Pasta: [`spikes/001-captura-wasapi/`](../../spikes/001-captura-wasapi/README.md). Rust com a crate `wasapi`.
@@ -26,7 +26,7 @@ Pasta: [`spikes/001-captura-wasapi/`](../../spikes/001-captura-wasapi/README.md)
 - Deriva entre os streams: +61,4 ppm (+36,9 ms em 10 min). A deriva do microfone variou de 15 a 49 ppm ao longo da gravação: alinhar os streams pelo QPC de cada pacote, nunca por um fator fixo.
 - Normalização para 16 kHz mono: feita por stream (600,13 s de saída, ~1 s de processamento).
 - Troca da saída padrão durante a gravação: com reabertura ao ser notificado, a lacuna foi de 58 a 170 ms, registrada; sem reabrir, o stream continua no dispositivo antigo sem erro; no modo autoroteado, falha com `AUDCLNT_E_DEVICE_INVALIDATED`.
-- Testes: 18 unitários e 1 property test (`proptest`) para INV-02 (timestamps monotônicos) e INV-03 (toda lacuna registrada), vistos falhando antes da implementação.
+- Testes: 25 unitários e 2 property tests (`proptest`) para INV-02 (timestamps monotônicos) e INV-03 (toda lacuna registrada, inclusive com `TIMESTAMP_ERROR` e descontinuidade combinados), vistos falhando antes da implementação. O timestamp de cada quadro é derivado do QPC do pacote e exposto na saída (R1.1).
 
 **Riscos**
 - O app que toca o som não segue necessariamente a troca da saída padrão: o player de teste continuou no dispositivo antigo. Seguir a saída padrão não garante capturar o app da reunião. Alternativa a avaliar no marco 002: loopback por processo.
@@ -82,7 +82,7 @@ Pasta: [`spikes/003-deepgram-streaming/`](../../spikes/003-deepgram-streaming/RE
 | 2 canais (mic + sistema) | 0,924 | 0,780 |
 | 2 canais com diarização | 1,164 | 0,984 |
 
-Base: Nova-3 streaming US$ 0,0077/min (Growth 0,0065), diarização +0,0020/min (Growth 0,0017), multicanal cobrado por canal. A cobrança da diarização por canal é suposição a confirmar no R3.3. Rodar os três testes reais deve custar cerca de US$ 0,25 do crédito gratuito.
+Base: Nova-3 streaming US$ 0,0077/min (Growth 0,0065), diarização +0,0020/min (Growth 0,0017), multicanal cobrado por canal. A cobrança da diarização por canal é suposição a confirmar no R3.3. Rodar os testes reais obrigatórios deve custar cerca de US$ 0,18 do crédito gratuito (US$ 0,27 com o opcional de multicanal com diarização); a conta está no README.
 
 **Riscos**
 - Sem `mip_opt_out=true`, o áudio e as transcrições entram no programa de melhoria de modelos da Deepgram. Recomendação: ligado por padrão.
@@ -95,9 +95,9 @@ Pasta: [`spikes/004-codex-elegibilidade/`](../../spikes/004-codex-elegibilidade/
 
 | Caso | Veredito |
 |---|---|
-| Uso não relacionado a código | Permitido, com ressalva (o fluxo fala em "eligible Responses API requests", sem restringir a código) |
-| App open source local, cada usuário com a própria conta ChatGPT | Permitido pelo fluxo oficial "Sign in with ChatGPT" para apps OSS, em preview, com página específica para o Codex App Server |
-| SaaS ou app pago | Exige aprovação da OpenAI (formulário de interesse) |
+| Uso não relacionado a código | Inconclusivo: o fluxo fala em "eligible Responses API requests" sem definir o termo |
+| App open source local, cada usuário com a própria conta ChatGPT | Há caminho oficial: "Sign in with ChatGPT" para apps OSS, em preview, com página específica para o Codex App Server |
+| SaaS ou app pago | Fora do fluxo aberto; a documentação encaminha a um formulário de interesse |
 
 - O Pauta precisa fazer o próprio OAuth (registro dinâmico, `dynamic_agent_client`) e passar o token ao App Server. Reaproveitar o login do Codex CLI não é aceitável.
 - A UI precisa seguir as diretrizes da OpenAI (botão "Continue with ChatGPT", indicador de uso do plano, link "Manage usage").
@@ -105,7 +105,7 @@ Pasta: [`spikes/004-codex-elegibilidade/`](../../spikes/004-codex-elegibilidade/
 
 **Por que parou:** o R4.2 registra um agente "Pauta" na conta ChatGPT de quem testa e exige consentimento no navegador, e o fluxo está em preview. A spec manda levar ao mantenedor quando a resposta não for um sim claro. Pergunta registrada na issue #2.
 
-**Riscos:** preview pode mudar; SaaS bloqueado sem aprovação; erro 429 de limite não pode perder a transcrição.
+**Riscos:** preview pode mudar; SaaS sem caminho documentado; erro 429 de limite não pode perder a transcrição.
 
 ## Invariantes
 `docs/invariantes.md` fica fora da fronteira desta spec. Proposta de atualização para um PR de documentação depois do gate:

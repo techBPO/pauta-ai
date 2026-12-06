@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod deriva;
 pub mod lacunas;
+pub mod quadros;
 
 /// Unidades de 100 ns (a unidade dos timestamps QPC devolvidos pelo WASAPI) por segundo.
 pub const HNS_POR_SEGUNDO: u64 = 10_000_000;

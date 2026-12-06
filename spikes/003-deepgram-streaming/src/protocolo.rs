@@ -47,7 +47,9 @@ impl Default for Parametros {
             endpointing_ms: Some(300),
             utterance_end_ms: Some(1000),
             smart_format: true,
-            mip_opt_out: false,
+            // padrão: fora do programa de melhoria de modelo (sem retenção do áudio e do texto);
+            // participar exige `--participar-mip`
+            mip_opt_out: true,
         }
     }
 }
@@ -225,8 +227,16 @@ mod testes {
         assert_eq!(
             q,
             "model=nova-3&language=pt-BR&encoding=linear16&sample_rate=16000&channels=1&multichannel=false\
-             &interim_results=true&smart_format=true&endpointing=300&utterance_end_ms=1000"
+             &interim_results=true&smart_format=true&endpointing=300&utterance_end_ms=1000&mip_opt_out=true"
         );
+    }
+
+    #[test]
+    fn url_padrao_fica_fora_do_programa_de_melhoria() {
+        assert!(Parametros::default().url(URL_PADRAO).contains("mip_opt_out=true"));
+        // participar exige escolha explícita
+        let p = Parametros { mip_opt_out: false, ..Parametros::default() };
+        assert!(!p.query().contains("mip_opt_out"));
     }
 
     #[test]

@@ -74,3 +74,84 @@ proptest! {
         prop_assert_eq!(d.quadros_na_saida(), soma_quadros + soma_zeros);
     }
 }
+
+/// Lacuna injetada em quadros (para a posição do dispositivo ser exata):
+/// zero ou maior que a tolerância de 2 ms em qualquer taxa (> 192 quadros a 96 kHz).
+fn lacuna_quadros() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        3 => Just(0u64),
+        1 => 200u64..480_000,
+    ]
+}
+
+/// Flags por pacote: (TIMESTAMP_ERROR, DATA_DISCONTINUITY espontânea, QPC lixo).
+fn flags() -> impl Strategy<Value = (bool, bool, u64)> {
+    (
+        prop::bool::weighted(0.3),
+        prop::bool::weighted(0.1),
+        any::<u64>(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// INV-03 com flags combinadas: um pacote com TIMESTAMP_ERROR tem QPC lixo, mas a
+    /// posição do dispositivo continua valendo. Toda lacuna injetada e toda
+    /// DATA_DISCONTINUITY precisam virar registro, mesmo junto com TIMESTAMP_ERROR,
+    /// e nenhum pacote contíguo pode virar lacuna falsa.
+    #[test]
+    fn flags_combinadas_nunca_escondem_lacuna(
+        taxa in taxa(),
+        pacotes in prop::collection::vec(
+            (1u32..4000, lacuna_quadros(), prop::bool::weighted(0.5), flags()),
+            1..200,
+        ),
+        inicio in 0u64..1_000_000_000_000,
+    ) {
+        let mut d = DetectorDeLacunas::new(taxa, TOL_100NS);
+        let mut t_escalado: u128 = inicio as u128 * taxa as u128;
+        let mut posicao = 0u64;
+        let mut ultimo_inicio: Option<u64> = None;
+        let mut esperadas = 0usize;
+        let mut registradas = 0usize;
+
+        for (i, (quadros, gap, gap_com_flag, (erro_ts, disc_extra, lixo))) in pacotes.iter().enumerate() {
+            let gap = if i == 0 { 0 } else { *gap };
+            t_escalado += gap as u128 * 10_000_000u128;
+            posicao += gap;
+            let qpc_real = (t_escalado / taxa as u128) as u64;
+            let descontinuidade = (gap > 0 && *gap_com_flag) || *disc_extra;
+            let p = Pacote {
+                qpc_100ns: if *erro_ts { *lixo } else { qpc_real },
+                posicao_dispositivo: posicao,
+                quadros: *quadros,
+                descontinuidade,
+                erro_timestamp: *erro_ts,
+                ..Default::default()
+            };
+            let decisao = d.processar(&p);
+
+            if let Some(anterior) = ultimo_inicio {
+                prop_assert!(decisao.inicio_saida_quadros > anterior);
+            }
+            ultimo_inicio = Some(decisao.inicio_saida_quadros);
+
+            let deve_registrar = i > 0 && (gap > 0 || descontinuidade);
+            esperadas += deve_registrar as usize;
+            match decisao.lacuna {
+                Some(l) => {
+                    registradas += 1;
+                    prop_assert!(deve_registrar, "lacuna falsa no pacote {}", i);
+                    prop_assert!((l.quadros_zerados as i64 - gap as i64).abs() <= 1,
+                        "pacote {}: zeros {} vs lacuna injetada {}", i, l.quadros_zerados, gap);
+                }
+                None => prop_assert!(!deve_registrar,
+                    "pacote {} escondeu lacuna (gap {}, disc {}, erro_ts {})", i, gap, descontinuidade, erro_ts),
+            }
+            t_escalado += *quadros as u128 * 10_000_000u128;
+            posicao += *quadros as u64;
+        }
+        prop_assert_eq!(registradas, esperadas);
+    }
+}

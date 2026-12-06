@@ -12,7 +12,7 @@ Saber se o Whisper.cpp transcreve pt-BR localmente, no hardware alvo, rápido e 
 
 ## Resultado em uma linha
 
-**GO para tempo real com o `small`**: RTF 0,21 na CPU (0,09 na GPU) e WER de 5,3% no FLEURS. Em janelas incrementais de 30 s com 5 s de sobreposição e deduplicação por palavra, o WER fica em 6,9% (FLEURS) e 0,4% (TTS), processando cada janela em 29% do tempo real. O `turbo` só fica abaixo de 0,5 na GPU.
+**Recomendação provisória: GO para tempo real com o `small`** (o limite de WER aceitável é decisão do mantenedor; medições de uma execução cada): RTF 0,21 na CPU (0,09 na GPU) e WER de 5,3% no FLEURS. Em janelas incrementais de 30 s com 5 s de sobreposição e deduplicação por palavra, o WER fica em 6,9% (FLEURS) e 0,5% (TTS), processando cada janela em 25–30% do tempo real. O `turbo` só fica abaixo de 0,5 na GPU.
 
 ## Hardware e data das medições
 
@@ -50,7 +50,9 @@ Nenhum áudio de reunião com terceiros foi usado. Áudio, modelos e binários f
 
 ## WER
 
-Implementado em [`src/wer.rs`](src/wer.rs) (distância de edição entre palavras, S + D + I sobre N) e [`src/normalizar.rs`](src/normalizar.rs). A normalização vale igual para referência e hipótese: minúsculas; acentos mantidos; pontuação e hífen viram separadores; números em algarismos viram cardinais por extenso (`19` → `dezenove`, `1.500` → `mil e quinhentos`, `80%` → `oitenta por cento`); gênero dos numerais unificado no masculino (`duas` → `dois`, `uma` → `um`, `duzentas` → `duzentos`) e `quatorze` → `catorze`. Efeito colateral conhecido: o artigo "uma" também vira "um". Os testes unitários usam exemplos calculados à mão.
+Implementado em [`src/wer.rs`](src/wer.rs) (distância de edição entre palavras, S + D + I sobre N) e [`src/normalizar.rs`](src/normalizar.rs). A normalização vale igual para referência e hipótese: minúsculas; acentos mantidos; pontuação e hífen viram separadores; números em algarismos viram cardinais por extenso, com `.` de milhar e `,` decimal do pt-BR (`19` → `dezenove`, `1.500` → `mil e quinhentos`, `1.234,56` → `mil duzentos e trinta e quatro vírgula cinquenta e seis`, `80%` → `oitenta por cento`; um `.` que não forma grupos de milhar, como `3.14`, é decimal); gênero dos numerais unificado no masculino (`duas` → `dois`, `duzentas` → `duzentos`) e `quatorze` → `catorze`. `uma` só vira `um` dentro de expressão numérica (`vinte e uma`, `uma mil`, `uma vírgula`); como artigo (`uma reunião`) fica como está, então trocar o artigo conta como erro. Os testes unitários usam exemplos calculados à mão.
+
+Depois da revisão (normalização de `uma` e de `1.234,56`), o WER da transcrição completa foi recalculado a partir das hipóteses já gravadas em `out/bench/*.txt`, sem retranscrever (`./target/release/recalcular_wer`): nenhum valor mudou, porque as amostras não têm `uma` como artigo nos pontos de erro nem números com milhar e decimal juntos.
 
 ## Comandos (PowerShell ou Git Bash, a partir desta pasta)
 
@@ -73,7 +75,10 @@ cargo build --release
 ./target/release/bench --modelos base,small,turbo,turbo-q5_0 --backends cpu,cuda --amostras fleurs,tts --threads 6
 
 # 5. Janelas incrementais (resumo no stdout; por janela em out/incremental/<nome>/resumo.json)
-./target/release/janelas_incrementais --modelo small --backend cpu --amostra fleurs --janela 30000 --sobreposicao 5000 --guarda 0 --granularidade palavra
+./target/release/janelas_incrementais --modelo small --backend cpu --amostra fleurs --janela 30000 --sobreposicao 5000 --guarda 0 --tolerancia 300 --granularidade palavra
+
+# 6. Recalcular o WER da tabela completa a partir das saídas gravadas (sem retranscrever)
+./target/release/recalcular_wer
 ```
 
 Os parâmetros do whisper-cli são os padrões da release (beam search 5, best-of 5, temperatura 0 com fallback), mais `-l pt -t 6 -oj`. Argumentos extras vão depois de `--` (ex.: `-- -bs 1`).
@@ -121,44 +126,47 @@ Harness: [`src/bin/janelas_incrementais.rs`](src/bin/janelas_incrementais.rs). C
 
 | Amostra | Modelo | Backend | Janela / sobreposição (s) | Granularidade | Janelas | Processamento médio / máx (ms) | Parede média (ms) | Fração do tempo real | WER incremental | WER sem deduplicar |
 |---|---|---|---|---|---|---|---|---|---|---|
-| FLEURS | small | CPU | 10 / 2 | palavra | 38 | 3201 / 7225 | 3802 | 0,40 | 15,6% (S27 D54 I7) | 32,4% |
-| FLEURS | small | CPU | 20 / 4 | segmento | 19 | 3845 / 6260 | 4451 | 0,24 | 18,2% (S24 D63 I16) | 30,4% |
-| FLEURS | small | CPU | 20 / 4 | palavra | 19 | 4192 / 7001 | 4788 | 0,26 | 15,0% (S25 D57 I3) | 30,4% |
-| FLEURS | small | CPU | **30 / 5** | **palavra** | 12 | 7331 / 8147 | 7961 | **0,29** | **6,9%** (S25 D4 I10) | 18,9% |
-| FLEURS | turbo q5_0 | CUDA | 20 / 4 | segmento | 19 | 2660 / 2877 | 3698 | 0,17 | 18,8% (S19 D37 I50) | 28,3% |
-| FLEURS | turbo q5_0 | CUDA | 20 / 4 | palavra | 19 | 2634 / 2801 | 3648 | 0,16 | 7,4% (S19 D18 I5) | 28,3% |
-| TTS | small | CPU | 10 / 2 | palavra | 36 | 3146 / 3731 | 3755 | 0,39 | 4,3% (S3 D8 I13) | 28,3% |
-| TTS | small | CPU | 20 / 4 | segmento | 18 | 4435 / 6835 | 5057 | 0,28 | 10,4% (S8 D24 I26) | 25,3% |
-| TTS | small | CPU | 20 / 4 | palavra | 18 | 4465 / 7384 | 5050 | 0,28 | 2,7% (S7 D3 I5) | 25,3% |
-| TTS | small | CPU | **30 / 5** | **palavra** | 12 | 6897 / 7960 | 7473 | **0,28** | **0,4%** (S1 D1 I0) | 19,9% |
-| TTS | turbo q5_0 | CUDA | 20 / 4 | segmento | 18 | 2570 / 2708 | 3596 | 0,16 | 3,8% (S1 D2 I18) | 23,5% |
-| TTS | turbo q5_0 | CUDA | 20 / 4 | palavra | 18 | 2558 / 2673 | 3551 | 0,16 | 4,3% (S1 D13 I10) | 23,5% |
+| FLEURS | small | CPU | 10 / 2 | palavra | 38 | 3306 / 7594 | 3946 | 0,41 | 16,6% (S27 D54 I13) | 32,4% |
+| FLEURS | small | CPU | 20 / 4 | segmento | 19 | 4764 / 7938 | 5619 | 0,30 | 18,6% (S24 D63 I18) | 30,4% |
+| FLEURS | small | CPU | 20 / 4 | palavra | 19 | 4371 / 7122 | 4973 | 0,27 | 15,9% (S27 D56 I7) | 30,4% |
+| FLEURS | small | CPU | **30 / 5** | **palavra** | 12 | 7587 / 8999 | 8226 | **0,30** | **6,9%** (S25 D4 I10) | 18,9% |
+| FLEURS | turbo q5_0 | CUDA | 20 / 4 | segmento | 19 | 2685 / 3018 | 3891 | 0,17 | 23,7% (S19 D37 I78) | 28,3% |
+| FLEURS | turbo q5_0 | CUDA | 20 / 4 | palavra | 19 | 2664 / 2816 | 3692 | 0,17 | 8,1% (S21 D17 I8) | 28,3% |
+| TTS | small | CPU | 10 / 2 | palavra | 36 | 2709 / 3103 | 3295 | 0,34 | 5,9% (S4 D7 I22) | 28,3% |
+| TTS | small | CPU | 20 / 4 | segmento | 18 | 3914 / 7139 | 4499 | 0,24 | 13,6% (S8 D24 I44) | 25,3% |
+| TTS | small | CPU | 20 / 4 | palavra | 18 | 3770 / 5742 | 4323 | 0,24 | 3,4% (S7 D3 I9) | 25,3% |
+| TTS | small | CPU | **30 / 5** | **palavra** | 12 | 6140 / 7864 | 6731 | **0,25** | **0,5%** (S1 D1 I1) | 19,9% |
+| TTS | turbo q5_0 | CUDA | 20 / 4 | segmento | 18 | 2366 / 2446 | 3280 | 0,15 | 19,9% (S1 D2 I108) | 23,5% |
+| TTS | turbo q5_0 | CUDA | 20 / 4 | palavra | 18 | 2407 / 2517 | 3338 | 0,15 | 5,0% (S1 D13 I14) | 23,5% |
+
+Medido de novo depois da revisão (rodada 1), com `--tolerancia 300`. Comparado à versão anterior da deduplicação, que removia texto repetido sem conferir o tempo, as inserções subiram um pouco (texto repetido que agora só sai quando os tempos confirmam a mesma fala); a configuração recomendada (30/5, palavra) ficou igual no FLEURS (6,9%) e passou de 0,4% para 0,5% no TTS. Na granularidade por segmento as inserções sobem bastante (até 108 no TTS com o turbo): sem tempo por palavra, a emenda repetida não tem como ser confirmada, o que reforça a recomendação de usar palavra.
 
 Leitura:
 - **Granularidade por palavra é a que funciona.** Com segmentos, o Whisper estica o último segmento da janela até a borda e corta o texto; os tempos não dizem onde a fala parou, e a deduplicação por tempo perde ou repete trechos. Com uma palavra por segmento os tempos são finos o bastante para o corte no meio da sobreposição.
 - **Janelas de 30 s** (o contexto nativo do Whisper) recuperam quase todo o WER da transcrição completa (6,9% contra 5,3% no FLEURS). Janelas menores começam no meio de frases sem contexto e o modelo omite palavras (as deleções dominam com 10 s e 20 s).
-- **Latência**: com 30/5 no `small` em CPU, cada janela sai ~7–8 s depois de fechada; uma palavra fica pronta entre ~8 s (fim da janela) e ~33 s (começo da janela) depois de falada. Com a GPU, o processamento por janela cai para ~2,6 s. Janelas de 10 s dão ~3 s de processamento, mas pior WER.
+- **Latência**: com 30/5 no `small` em CPU, cada janela sai ~6–9 s depois de fechada; uma palavra fica pronta entre ~8 s (fim da janela) e ~33 s (começo da janela) depois de falada. Com a GPU, o processamento por janela cai para ~2,6 s. Janelas de 10 s dão ~3 s de processamento, mas pior WER.
 - A INV-01 foi conferida também na saída real: o harness aborta se dois finais se sobrepõem (não abortou em nenhuma execução).
 
 ### Deduplicação e INV-01
 
-A regra completa está no cabeçalho de [`src/dedup.rs`](src/dedup.rs). Em resumo: cada segmento é preso à janela; segmentos que começam na borda esquerda de uma janela (exceto a primeira) são fragmentos e saem; segmentos cujo ponto médio cai na metade final da sobreposição são adiados para a próxima janela; segmentos cortados na borda direita são adiados se a próxima janela os vê inteiros, senão viram finais reivindicando o tempo só até o início da próxima janela; o que o último final já cobre sai; texto repetido na emenda sai; e o início de cada final é puxado para depois do fim do anterior, o que garante a ausência de sobreposição para qualquer entrada.
+A regra completa está no cabeçalho de [`src/dedup.rs`](src/dedup.rs). Em resumo: cada segmento é preso à janela; segmentos que começam na borda esquerda de uma janela (exceto a primeira) são fragmentos e saem; segmentos cujo ponto médio cai na metade final da sobreposição são adiados para a próxima janela; segmentos cortados na borda direita são adiados se a próxima janela os vê inteiros, senão viram finais reivindicando o tempo só até o início da próxima janela; o que o último final já cobre sai; texto repetido só sai quando os tempos confirmam que é a mesma fala (mesmo texto com início a até `--tolerancia` ms, padrão 300, ou palavras da emenda que se sobrepõem no tempo ao final anterior), de modo que uma frase legítima repetida em momentos distintos fica; e o início de cada final é puxado para depois do fim do anterior, o que garante a ausência de sobreposição para qualquer entrada.
 
 Testes em [`tests/dedup.rs`](tests/dedup.rs), pela interface pública:
-- unitários com exemplos conhecidos (fala vista nas duas janelas, fragmento na borda, sobreposição de tempo, emenda de texto, palavra repetida legítima, segmento cortado nas duas variantes);
+- unitários com exemplos conhecidos (fala vista nas duas janelas, fragmento na borda, sobreposição de tempo, emenda de texto com sobreposição temporal, palavra repetida legítima, frase idêntica em momentos distintos, prefixo repetido em fala seguinte, mesma fala com início compatível, segmento cortado nas duas variantes);
 - `inv01_finais_nunca_se_sobrepoem` (proptest, entradas arbitrárias e incoerentes): finais em ordem, `início ≤ fim` e sem sobreposição;
-- `inv01_cada_fala_aparece_exatamente_uma_vez` (proptest, modelo do Whisper com tremor nos tempos e fragmentos nas bordas): cada fala sai exatamente uma vez, em ordem, sem fragmentos extras;
+- `inv01_cada_fala_aparece_exatamente_uma_vez` (proptest, modelo do Whisper com tremor nos tempos e fragmentos nas bordas; os rótulos das falas se repetem e uns são prefixo de outros, como "pode repetir" e "pode repetir por favor"): cada fala sai exatamente uma vez, em ordem, sem fragmentos extras, inclusive falas legítimas com o mesmo texto;
 - `inv01_ultimo_segmento_esticado_nao_engole_a_fala_seguinte` (proptest, o mesmo modelo com o defeito real de esticar o último segmento): nenhuma fala se perde nem sai inteira duas vezes.
 
 Ciclo vermelho → verde registrado:
 1. Os testes da deduplicação foram escritos contra um esboço que só concatenava as janelas; os 2 property tests da INV-01 e 4 dos 5 unitários falharam (`início depois do fim` e `sobreposição: f2 e f2`).
 2. A primeira medição real (granularidade por segmento) mostrou um bug: o último segmento esticado até a borda virava final e escondia a fala seguinte (trecho "a migração do servidor e os próximos passos com o cliente" sumiu). O teste `segmento_cortado_no_fim_da_janela_nao_engole_o_seguinte` reproduz o caso real e falhou antes da correção; o property test `inv01_ultimo_segmento_esticado_…` generaliza o defeito e também falhou sem a regra de segmento cortado (`f4` perdido). Os contraexemplos encolhidos do proptest levaram aos ajustes de margem (guarda) da regra.
-3. Limitação conhecida, documentada no próprio property test: com granularidade por segmento, o pedaço de um segmento esticado que a janela seguinte ouve pode sobrar como fragmento parcial (texto repetido, sem sobreposição de tempo). Por isso a recomendação é granularidade por palavra.
+3. Revisão (rodada 1): a deduplicação por texto descartava frase igual dentro da sobreposição e removia prefixos repetidos só pela sequência de palavras. Os testes `frase_identica_em_momentos_distintos_nao_some` e `prefixo_repetido_em_fala_seguinte_nao_e_removido` e os dois property tests com rótulos repetidos falharam antes da correção (saídas `["pode repetir"]` em vez de `["pode repetir", "pode repetir", "pode repetir"]` e `["vamos votar agora", "mesmo"]` em vez de `["vamos votar agora", "vamos votar agora mesmo"]`); depois da correção, tudo verde (também com 20 000 casos por property test). O teste antigo de emenda passou a exigir sobreposição temporal real (o segmento seguinte começa em 8400, antes do fim do anterior em 8900), e o de segmento cortado usa a continuação real do Whisper, sem palavras repetidas.
+4. Limitação conhecida, documentada no próprio property test: com granularidade por segmento, o pedaço de um segmento esticado que a janela seguinte ouve pode sobrar como fragmento parcial (texto repetido, sem sobreposição de tempo). Por isso a recomendação é granularidade por palavra.
 
 ## Critério da spec e recomendação
 
-**GO para tempo real**, com ressalvas:
-- O critério (RTF < 0,5 em pelo menos um modelo com WER aceitável) é atendido pelo **`small`**: RTF 0,21 na CPU e 0,09 na GPU, WER 5,3% no FLEURS (erros quase só em nomes próprios e grafia) e 0,9% no TTS. Julgo esse WER aceitável para notas e extração de decisões/tarefas. O `base` é mais rápido, mas o WER dobra (10,6%). O `turbo` só passa na GPU (f16 0,35; q5_0 0,20) e, nestas amostras, não ficou mais preciso que o `small` por causa de trechos pulados.
+**Recomendação provisória: GO para tempo real**, com ressalvas. O limite de WER aceitável é decisão do mantenedor; as medições são de uma execução cada.
+- O critério (RTF < 0,5 em pelo menos um modelo com WER aceitável) é atendido pelo **`small`**: RTF 0,21 na CPU e 0,09 na GPU, WER 5,3% no FLEURS (erros quase só em nomes próprios e grafia) e 0,9% no TTS. Na minha avaliação, esse WER é aceitável para notas e extração de decisões/tarefas; a decisão é do mantenedor. O `base` é mais rápido, mas o WER dobra (10,6%). O `turbo` só passa na GPU (f16 0,35; q5_0 0,20) e, nestas amostras, não ficou mais preciso que o `small` por causa de trechos pulados.
 - Configuração recomendada para o app: `small`, janelas de 30 s com 5 s de sobreposição, `-ml 1 -sow` (palavra) e o deduplicador deste spike; CUDA quando houver GPU NVIDIA, CPU como fallback.
 - **"Processar depois da reunião"** continua sendo a opção para máquinas mais fracas que esta ou quando a CPU estiver disputada: a transcrição completa do `small` em CPU leva ~1 min para 5 min de áudio (RTF 0,21), e o `turbo` em CPU (RTF ~0,7–0,9) só serve nesse modo.
 

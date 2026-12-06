@@ -19,9 +19,12 @@
 //! 5. segmento cujo ponto médio está antes do fim do último final já foi coberto e é
 //!    descartado (no segmento cortado, vale o início: coberto se começa mais de
 //!    `guarda` antes do fim do último final);
-//! 6. segmento com o mesmo texto do último final e início a menos de `ov` do início
-//!    dele é a mesma fala vista de novo e é descartado; senão, se as primeiras
-//!    palavras (2 ou mais) repetem o fim do último final, elas saem;
+//! 6. texto repetido só é deduplicado quando os tempos confirmam que é a mesma fala:
+//!    segmento com o mesmo texto do último final e início a até `tolerancia` do início
+//!    dele é a mesma fala vista de novo e é descartado; se as primeiras palavras (2 ou
+//!    mais) repetem o fim do último final **e** o segmento começa mais de `tolerancia`
+//!    antes do fim dele (as palavras se sobrepõem no tempo), elas saem. Frase igual em
+//!    momentos distintos é fala legítima e fica;
 //! 7. o início é puxado para `max(início, fim do último final)` e o fim para
 //!    `max(fim, início)`. Esse passo garante, para qualquer entrada, que os finais
 //!    ficam em ordem e sem sobreposição.
@@ -35,10 +38,16 @@ pub struct Deduplicador {
     sobreposicao_ms: i64,
     guarda_borda_ms: i64,
     janelas_vistas: usize,
+    tolerancia_ms: i64,
+    /// Início do último final antes de ser puxado para depois do anterior (regra 7).
+    ultimo_inicio_bruto: i64,
     /// Início de um segmento cortado que foi adiado para a próxima janela (regra 3).
     adiado_desde: Option<i64>,
     finais: Vec<Segmento>,
 }
+
+/// Tolerância padrão de tempo para casar a mesma fala vista em duas janelas.
+pub const TOLERANCIA_PADRAO_MS: i64 = 300;
 
 /// Mínimo de palavras repetidas na emenda para remover (uma só pode ser fala legítima).
 const MIN_PALAVRAS_EMENDA: usize = 2;
@@ -49,7 +58,22 @@ impl Deduplicador {
     /// (exceto a primeira) são tratados como cortados pela borda e descartados; os que
     /// terminam a menos disso do fim de uma janela (exceto a última) são adiados.
     pub fn new(sobreposicao_ms: i64, guarda_borda_ms: i64) -> Self {
-        Self { sobreposicao_ms, guarda_borda_ms, janelas_vistas: 0, adiado_desde: None, finais: Vec::new() }
+        Self {
+            sobreposicao_ms,
+            guarda_borda_ms,
+            janelas_vistas: 0,
+            tolerancia_ms: TOLERANCIA_PADRAO_MS,
+            ultimo_inicio_bruto: i64::MIN,
+            adiado_desde: None,
+            finais: Vec::new(),
+        }
+    }
+
+    /// Tolerância de tempo para considerar que duas ocorrências do mesmo texto são a
+    /// mesma fala (padrão: [`TOLERANCIA_PADRAO_MS`]).
+    pub fn com_tolerancia(mut self, tolerancia_ms: i64) -> Self {
+        self.tolerancia_ms = tolerancia_ms;
+        self
     }
 
     /// Recebe os segmentos de uma janela (tempos absolutos) e devolve quantos viraram finais.
@@ -100,20 +124,26 @@ impl Deduplicador {
             if coberto {
                 continue;
             }
+            // Texto só é deduplicado quando os tempos confirmam que é a mesma fala.
+            let tol = self.tolerancia_ms;
             if let Some(anterior) = self.finais.last()
-                && (a - anterior.inicio_ms).abs() < self.sobreposicao_ms
+                && (a - self.ultimo_inicio_bruto).abs() <= tol
                 && mesmas_palavras(&anterior.texto, texto)
             {
                 continue;
             }
             let texto = match self.finais.last() {
-                Some(anterior) => remover_emenda(&anterior.texto, texto),
-                None => texto.trim().to_string(),
+                // Emenda só se o novo segmento começa antes de o anterior terminar.
+                Some(anterior) if a.saturating_add(tol) < anterior.fim_ms => {
+                    remover_emenda(&anterior.texto, texto)
+                }
+                _ => texto.trim().to_string(),
             };
             if texto.is_empty() {
                 continue;
             }
             let inicio = a.max(ultimo_fim);
+            self.ultimo_inicio_bruto = a;
             self.finais.push(Segmento { inicio_ms: inicio, fim_ms: b.max(inicio), texto });
         }
         self.finais.len() - antes

@@ -50,7 +50,7 @@ O que o cliente usa, com base nessas páginas:
 | `endpointing` | `300` ms | o padrão documentado é 10 ms, curto demais para fala de reunião |
 | `utterance_end_ms` | `1000` | exige `interim_results=true`; o cliente só manda junto com ele |
 | `smart_format` | `true` | pontuação e números formatados |
-| `mip_opt_out` | só com `--mip-opt-out` | ver riscos |
+| `mip_opt_out` | **`true` por padrão**; `--participar-mip` tira (entra no programa de melhoria de modelo) | sem retenção do áudio e do texto; ver riscos |
 | Pacotes de áudio | 50 ms (20–100 ms com `--quadro-ms`), no ritmo do relógio | tempo real |
 | Fim | `{"type":"CloseStream"}`, espera o `Metadata` e o fechamento | `close-stream` |
 | Silêncio na conexão | `{"type":"KeepAlive"}` a cada 5 s sem envio | evita o `NET-0001` (10 s) |
@@ -84,7 +84,23 @@ Fonte: https://deepgram.com/pricing (aba Speech-to-Text e FAQ da mesma página).
 | 2 canais multicanal + diarização | 120 | **US$ 1,164** | US$ 0,984 |
 | Alternativa: 2 conexões, mic sem diarização + sistema com diarização | 60 + 60 | US$ 1,044 | US$ 0,882 |
 
-Leitura: separar mic e sistema dobra o custo; a diarização acrescenta 26%. Como o mic é quase sempre uma pessoa só, diarizar só o canal do sistema (duas conexões mono) economiza ~10% em relação ao multicanal com diarização, ao preço de duas conexões. O crédito de US$ 200 cobre ~430 h em 1 canal ou ~170 h em multicanal com diarização. Os comandos do mantenedor abaixo somam cerca de **25 canal-minutos (~US$ 0,25)**.
+Leitura: separar mic e sistema dobra o custo; a diarização acrescenta 26%. Como o mic é quase sempre uma pessoa só, diarizar só o canal do sistema (duas conexões mono) economiza ~10% em relação ao multicanal com diarização, ao preço de duas conexões. O crédito de US$ 200 cobre ~430 h em 1 canal ou ~170 h em multicanal com diarização.
+
+### Custo dos testes reais (comandos da seção 4)
+
+Todas as execuções usam o diálogo de **270 s = 4,5 min**. Tarifas pay-as-you-go da tabela acima: transcrição US$ 0,0077 por canal-minuto, diarização US$ 0,0020 por minuto. Supõe-se que o áudio reenviado depois de uma queda é cobrado de novo (a cobrança é por áudio processado); estimei até 0,2 min (12 s) de reenvio para as duas quedas do R3.2, folgado em relação aos 3,8–4,1 s por queda do diálogo no simulado.
+
+| Execução | Canais | Minutos de transcrição | Minutos de diarização | Conta | USD |
+|---|---|---|---|---|---|
+| R3.1 streaming mono | 1 | 4,5 | – | 4,5 × 0,0077 | 0,0347 |
+| R3.2 queda e reconexão (mono, 2 quedas) | 1 | 4,5 + 0,2 de reenvio = 4,7 | – | 4,7 × 0,0077 | 0,0362 |
+| R3.3a multicanal | 2 | 2 × 4,5 = 9,0 | – | 9,0 × 0,0077 | 0,0693 |
+| R3.3b diarização (mono) | 1 | 4,5 | 4,5 | 4,5 × 0,0077 + 4,5 × 0,0020 | 0,0437 |
+| **Subtotal obrigatório** | | **22,7** | **4,5** | 22,7 × 0,0077 + 4,5 × 0,0020 = 0,1748 + 0,0090 | **0,1838** |
+| R3.3c multicanal + diarização (opcional) | 2 | 9,0 | 9,0 (por canal, suposição a confirmar) | 9,0 × 0,0077 + 9,0 × 0,0020 | 0,0873 |
+| **Total com o opcional** | | **31,7** | **13,5** | 31,7 × 0,0077 + 13,5 × 0,0020 = 0,2441 + 0,0270 | **0,2711** |
+
+Ou seja, **cerca de US$ 0,18 obrigatórios e US$ 0,27 com o opcional**, descontados do crédito gratuito (que, pela spec, também conta como gasto e exige o ok). Sem o reenvio, o obrigatório fica em 22,5 min = US$ 0,1823. Cada execução repetida soma de novo a sua linha.
 
 ## Pré-requisitos
 
@@ -109,7 +125,7 @@ fonte (WAV no ritmo do relógio) ─► Transmissor (fila até o final confirmad
                                          ▲                                                  │ Results
                                          └──── confirmar(fronteira) ◄── Montador (offset + dedup) ◄──┘
                                                                               │
-                                                       resultados.jsonl ◄─────┘ (parciais, finais, duplicados)
+                         eventos.jsonl (só métricas) ◄─────┘──► transcricao.jsonl (texto; só com --salvar-transcricao)
 ```
 
 - [`src/reconexao.rs`](src/reconexao.rs): a lógica pura, **sem rede**:
@@ -122,16 +138,22 @@ fonte (WAV no ritmo do relógio) ─► Transmissor (fila até o final confirmad
 
 ### Privacidade nos logs
 
-A chave só vem de `DEEPGRAM_API_KEY` (nunca de arquivo), vai num cabeçalho marcado como sensível, e o tipo `Chave` mostra `Chave(***)` no `Debug`; nenhuma mensagem de erro inclui a requisição (há teste para isso). O terminal mostra só métricas e contagens. O texto transcrito vai só para `out/<saída>/resultados.jsonl` (fora do Git); `--mostrar-inicio N` mostra os N primeiros caracteres de cada final, sob pedido explícito.
+A chave só vem de `DEEPGRAM_API_KEY` (nunca de arquivo), vai num cabeçalho marcado como sensível, e o tipo `Chave` mostra `Chave(***)` no `Debug`; nenhuma mensagem de erro inclui a requisição (há teste para isso). O terminal e o log de eventos (`eventos.jsonl`) guardam só métricas: tempos, canal, `final`, conexão e **contagem** de palavras, nunca o texto (INV-12; há teste que confere que nenhuma palavra transcrita aparece no log). O texto só é gravado com `--salvar-transcricao`, em `out/<saída>/transcricao.jsonl`: é um **artefato de avaliação**, fora do Git, para apagar depois de conferir a qualidade. `--mostrar-inicio N` mostra os N primeiros caracteres de cada final no terminal, também sob pedido explícito. O modo simulado confere a reconstrução em memória contra a referência, sem gravar texto.
 
 ### Saídas
 
-`out/<saída>/resultados.jsonl`, uma linha por evento, tempos em ms absolutos do áudio:
+`out/<saída>/eventos.jsonl` (sempre), uma linha por evento, tempos em ms absolutos do áudio, **sem texto**:
 
 ```json
-{"tipo":"final","canal":0,"startMs":2080,"endMs":4370,"final":true,"speechFinal":true,"conexao":1,"texto":"…","palavras":[{"texto":"…","startMs":2110,"endMs":2400,"falante":0}]}
-{"tipo":"parcial", …mesmos campos com "final":false…}
-{"tipo":"duplicado","canal":0,"startMs":29000,"endMs":29590,"palavras":1,"conexao":2}
+{"tipo":"parcial","canal":0,"startMs":0,"endMs":1300,"final":false,"speechFinal":false,"conexao":1,"palavras":2}
+{"tipo":"final","canal":0,"startMs":0,"endMs":2080,"final":true,"speechFinal":true,"conexao":1,"palavras":3}
+{"tipo":"duplicado","canal":0,"startMs":29000,"endMs":29590,"final":true,"speechFinal":false,"conexao":2,"palavras":1}
+```
+
+`out/<saída>/transcricao.jsonl` (só com `--salvar-transcricao`; apagar depois), um final por linha, com o texto:
+
+```json
+{"canal":0,"startMs":2080,"endMs":4370,"final":true,"speechFinal":true,"conexao":1,"texto":"…","palavras":[{"texto":"…","startMs":2110,"endMs":2400,"falante":0}]}
 ```
 
 `out/<saída>/relatorio.json`: conexões, quedas (motivo, posição do áudio, até onde estava finalizado, tentativas, tempo sem conexão, áudio reenviado, áudio acumulado, tempo até zerar o atraso), contagens (finais, parciais, duplicados descartados, palavras descartadas), lacunas, violações da INV-02, latência do final (relógio do áudio na chegada − `endMs`; média, p50, p95, máx.), maior fila de reenvio, palavras por falante, `request_id`s, erros e, com `--referencia`, a conferência.
@@ -205,7 +227,7 @@ Sem a variável, `--deepgram` para com "S3 aguardando chave" e código 2. `--vel
 ./target/release/deepgram_streaming --deepgram --multicanal --diarizar --entrada data/dialogo/estereo.wav --referencia data/dialogo/referencia.json --saida out/r33-multicanal-diarizacao
 ```
 
-Para conferir a cobrança (R3.3), anote os `requestIds` do `relatorio.json` e veja o uso no console da Deepgram (ou `GET /v1/projects/{project_id}/billing/breakdown` agrupado por `line_item`): minutos cobrados em mono vs. multicanal, e o item da diarização. Variações úteis: `--regiao ue`, `--mip-opt-out`, `--quadro-ms 20` ou `100`, `--mostrar-inicio 40`.
+Para conferir a cobrança (R3.3), anote os `requestIds` do `relatorio.json` e veja o uso no console da Deepgram (ou `GET /v1/projects/{project_id}/billing/breakdown` agrupado por `line_item`): minutos cobrados em mono vs. multicanal, e o item da diarização. Todos os comandos acima já mandam `mip_opt_out=true` (padrão). Para avaliar a qualidade em pt-BR, acrescente `--salvar-transcricao` (grava `transcricao.jsonl`; apague depois). Variações úteis: `--regiao ue`, `--quadro-ms 20` ou `100`, `--mostrar-inicio 40`; `--participar-mip` só com decisão explícita do mantenedor.
 
 ## Testes e o que cada um prova
 
@@ -213,8 +235,8 @@ Para conferir a cobrança (R3.3), anote os `requestIds` do `relatorio.json` e ve
 |---|---|---|
 | [`tests/reconexao.rs`](tests/reconexao.rs) | 13 unitários, valores calculados à mão | backoff (dobra, teto, jitter entre metade e limite, sorteio fora do intervalo); transmissor (descarta só o confirmado e já enviado, retoma no primeiro quadro aberto, conta reenviado e acumulado, estéreo); montador (offset somado, palavra repetida na borda descartada, final inteiro duplicado, conexão antiga ignorada, final vazio avança a fronteira, multicanal confirma pelo canal mais atrasado, parcial com offset, lacuna registrada, canal inexistente) |
 | [`tests/propriedades.rs`](tests/propriedades.rs) | 2 proptest (512 casos o principal) | **depois de 0–5 quedas em pontos arbitrários, com 1 ou 2 canais, os finais de cada canal são monotônicos (INV-02: `startMs ≤ endMs`, em ordem), sem sobreposição, cada palavra aparece exatamente uma vez e na ordem, os finais emitidos antes de cada queda continuam no começo da saída, e não há lacuna**; o servidor-modelo recomeça os tempos do zero, perde finais não entregues na queda, tem tremor de ±15 ms nos tempos e latência de até 1,5 s. E o backoff fica em `[limite/2, limite] ⊆ [0, teto]`, não decrescente |
-| [`tests/simulado.rs`](tests/simulado.rs) | 4 ponta a ponta | sem queda (1 conexão, `CloseStream`, `Metadata`, sem cabeçalho `Authorization` no modo simulado); 3 quedas (2 do servidor, 1 do cliente) sem perder nem duplicar palavra; multicanal + diarização com 2 quedas; handshake 401 com `dg-error`/`dg-request-id`: não repete, a mensagem traz o erro e o request id, **a chave não aparece** em erro nem `Debug`, e o pedido levou `Authorization: Token …` |
-| `src/protocolo.rs`, `src/lib.rs` | 5 unitários | query com os parâmetros documentados; `utterance_end_ms` só com interinos; decodificação de `Results` (forma dos exemplos de multicanal e diarização), `Metadata`, `UtteranceEnd` e tipo desconhecido; durações (`60s`, `1m30s`, `1500ms`) |
+| [`tests/simulado.rs`](tests/simulado.rs) | 5 ponta a ponta | sem queda (1 conexão, `CloseStream`, `Metadata`, sem cabeçalho `Authorization` no modo simulado); 3 quedas (2 do servidor, 1 do cliente) sem perder nem duplicar palavra; multicanal + diarização com 2 quedas; handshake 401 com `dg-error`/`dg-request-id`: não repete, a mensagem traz o erro e o request id, **a chave não aparece** em erro nem `Debug`, e o pedido levou `Authorization: Token …`; o log de eventos não contém nenhuma palavra transcrita nem campo de texto (INV-12), e a transcrição só sai no arquivo separado quando pedida |
+| `src/protocolo.rs`, `src/lib.rs` | 6 unitários | query com os parâmetros documentados (com `mip_opt_out=true` por padrão; sem ele só quando se pede para participar); `utterance_end_ms` só com interinos; decodificação de `Results` (forma dos exemplos de multicanal e diarização), `Metadata`, `UtteranceEnd` e tipo desconhecido; durações (`60s`, `1m30s`, `1500ms`) |
 
 ### Vistos falhando antes da implementação
 
@@ -223,13 +245,15 @@ Para conferir a cobrança (R3.3), anote os `requestIds` do `relatorio.json` e ve
 3. Mutação no reenvio (retomar do último quadro **enviado** em vez do último **confirmado**): o property test falhou (lacuna registrada: áudio nunca transcrito).
 4. Mutação no cliente (não somar o offset da conexão): os 2 testes ponta a ponta com queda falharam (ex.: 52 de 81 palavras perdidas e 24 fora de lugar no multicanal).
 
+5. Revisão (rodada 1): antes da correção, `url_padrao_fica_fora_do_programa_de_melhoria` e `query_padrao_tem_os_parametros_documentados` falharam (a query não tinha `mip_opt_out=true`) e `log_de_eventos_nao_guarda_texto` falhou com "texto transcrito no log de eventos". Depois da correção, passam.
+
 Resultado atual de `cargo test` (2026-12-05):
 
 ```
-test result: ok. 5 passed; 0 failed   (unitários da lib)
+test result: ok. 6 passed; 0 failed   (unitários da lib)
 test result: ok. 2 passed; 0 failed   (tests/propriedades.rs, 512 casos)
 test result: ok. 13 passed; 0 failed  (tests/reconexao.rs)
-test result: ok. 4 passed; 0 failed   (tests/simulado.rs)
+test result: ok. 5 passed; 0 failed   (tests/simulado.rs)
 ```
 
 ## O servidor simulado
@@ -271,7 +295,7 @@ Leitura:
 
 ## Riscos
 
-- **Retenção de dados e treino.** Por padrão, o áudio e as transcrições entram no programa de melhoria de modelo da Deepgram. Com `mip_opt_out=true` (flag `--mip-opt-out`), o dado da requisição fica retido só pelo tempo de processar (ainda ficam metadados e logs de uso). A página de dados não fala de diferença de preço; a do programa lista benefícios de participar. Para o produto (INV-04: nada vai para a nuvem sem escolha explícita), o padrão deveria ser `mip_opt_out=true`; confirmar com o mantenedor e nos termos vigentes antes do marco do produto.
+- **Retenção de dados e treino.** Na API, o padrão da Deepgram é incluir o áudio e as transcrições no programa de melhoria de modelo. **Este cliente manda `mip_opt_out=true` por padrão**: o dado da requisição fica retido só pelo tempo de processar (ainda ficam metadados e logs de uso). Participar exige `--participar-mip`. A página de dados não fala de diferença de preço; a do programa lista benefícios de participar. Confirmar no console (Usage > Logs mostra `mip_opt_out: true`) durante os testes reais.
 - **Região.** O padrão é `api.deepgram.com` (EUA). Existe endpoint da UE (`api.eu.deepgram.com`, mesmas chaves). Não há endpoint no Brasil; transcrição de reunião sai do país (LGPD: transferência internacional precisa estar na política de privacidade).
 - **Custo dobra com multicanal** e a diarização soma 26%; a combinação multicanal + diarização precisa ser confirmada no painel (R3.3c). O crédito gratuito conta como gasto (spec).
 - **Ritmo de reenvio limitado a 1,25×**: uma queda longa acumula atraso que demora a zerar (1 s de atraso ≈ 5 s de áudio a 1,2×). Quedas de minutos deixariam a transcrição ao vivo muito atrás; o produto precisa de um teto de fila e de um modo "terminar depois da reunião".
@@ -304,6 +328,6 @@ Data: ____ · Hardware/rede: ____ · Região: ____ · `mip_opt_out`: ____
 
 - Tudo o que depende da chave: R3.1, R3.2 e R3.3 contra o Deepgram real, a tabela acima e a confirmação da cobrança no painel (multicanal por canal e diarização combinada).
 - Qualidade em pt-BR (WER) não foi medida: a referência do diálogo é por fala, não por palavra. Se o mantenedor quiser comparar com o S2, dá para gravar a transcrição do Deepgram contra o texto de `texto/dialogo.txt` com o WER do S2.
-- Decidir `mip_opt_out` e região padrão para o produto.
+- Decidir a região padrão para o produto e confirmar `mip_opt_out=true` como padrão também lá.
 - Observar no R3.3 o que o Deepgram manda num canal em silêncio no multicanal (afeta o tamanho do reenvio).
 - Registrar a INV-02 aplicada aos finais do Deepgram em [`docs/invariantes.md`](../../docs/invariantes.md) apontando para `tests/propriedades.rs` (fora da fronteira desta fatia; fica para a consolidação).

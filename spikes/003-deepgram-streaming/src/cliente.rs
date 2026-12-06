@@ -3,8 +3,11 @@
 //!
 //! A chave nunca é registrada: o tipo [`Chave`] esconde o valor no `Debug`, o cabeçalho é
 //! marcado como sensível e nenhuma mensagem de erro inclui a requisição. O texto transcrito
-//! vai só para o JSONL de saída (em `out/`, fora do Git); no terminal saem só métricas, a não
-//! ser com `mostrar_inicio`, que mostra os primeiros caracteres de cada final.
+//! nunca entra no log de eventos (INV-12): `saida_eventos` guarda só métricas (tempos, canal,
+//! final, contagem de palavras). O texto só é gravado em `saida_transcricao`, um artefato de
+//! avaliação pedido explicitamente (`--salvar-transcricao`) e para apagar depois. No terminal
+//! saem só métricas, a não ser com `mostrar_inicio`, que mostra os primeiros caracteres de cada
+//! final.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -62,7 +65,10 @@ pub struct ConfigCliente {
     pub keepalive_ms: u64,
     pub espera_fechamento_ms: u64,
     pub mostrar_inicio: Option<usize>,
-    pub saida_jsonl: Option<PathBuf>,
+    /// Log de eventos: só métricas, nunca texto.
+    pub saida_eventos: Option<PathBuf>,
+    /// Transcrição (texto dos finais), só quando pedida; artefato de avaliação.
+    pub saida_transcricao: Option<PathBuf>,
     /// Semente do jitter (para reprodutibilidade nos testes).
     pub semente_jitter: u64,
 }
@@ -82,7 +88,8 @@ impl ConfigCliente {
             keepalive_ms: 5_000,
             espera_fechamento_ms: 15_000,
             mostrar_inicio: None,
-            saida_jsonl: None,
+            saida_eventos: None,
+            saida_transcricao: None,
             semente_jitter: 0x5eed,
         }
     }
@@ -220,22 +227,55 @@ fn bytes_le(amostras: &[i16]) -> Vec<u8> {
     amostras.iter().flat_map(|s| s.to_le_bytes()).collect()
 }
 
+/// Linha do log de eventos: só métricas. Não tem campo de texto por construção.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LinhaDuplicado {
+struct LinhaEvento {
     tipo: &'static str,
     canal: usize,
     start_ms: i64,
     end_ms: i64,
-    palavras: usize,
+    #[serde(rename = "final")]
+    final_: bool,
+    speech_final: bool,
     conexao: u32,
+    /// Contagem de palavras, não as palavras.
+    palavras: usize,
 }
 
-#[derive(Serialize)]
-struct LinhaSegmento<'a> {
-    tipo: &'static str,
-    #[serde(flatten)]
-    segmento: &'a Segmento,
+impl LinhaEvento {
+    fn de(tipo: &'static str, s: &Segmento) -> Self {
+        Self {
+            tipo,
+            canal: s.canal,
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            final_: s.final_,
+            speech_final: s.speech_final,
+            conexao: s.conexao,
+            palavras: s.palavras.len(),
+        }
+    }
+}
+
+fn criar_saida(caminho: &Option<PathBuf>) -> anyhow::Result<Option<BufWriter<File>>> {
+    match caminho {
+        Some(p) => {
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            Ok(Some(BufWriter::new(File::create(p).with_context(|| format!("criando {}", p.display()))?)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn gravar_linha<T: Serialize>(w: &mut Option<BufWriter<File>>, linha: &T) -> anyhow::Result<()> {
+    if let Some(w) = w.as_mut() {
+        serde_json::to_writer(&mut *w, linha)?;
+        w.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relatorio> {
@@ -245,15 +285,8 @@ pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relato
         canais_resultado: cfg.canais_resultado,
         ..Default::default()
     };
-    let mut jsonl = match &cfg.saida_jsonl {
-        Some(p) => {
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            Some(BufWriter::new(File::create(p).with_context(|| format!("criando {}", p.display()))?))
-        }
-        None => None,
-    };
+    let mut eventos = criar_saida(&cfg.saida_eventos)?;
+    let mut transcricao = criar_saida(&cfg.saida_transcricao)?;
     let taxa = audio.taxa as f64;
     let mut fonte = audio.quadros(cfg.quadro_ms);
     let mut t = Transmissor::new(audio.taxa, audio.canais);
@@ -410,24 +443,25 @@ pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relato
                                             let inicio_txt: String = s.texto.chars().take(n).collect();
                                             eprintln!("[final c{} {}–{} ms] {inicio_txt}…", s.canal, s.start_ms, s.end_ms);
                                         }
-                                        if let Some(w) = jsonl.as_mut() {
-                                            serde_json::to_writer(&mut *w, &LinhaSegmento { tipo: "final", segmento: s })?;
-                                            w.write_all(b"\n")?;
-                                        }
+                                        gravar_linha(&mut eventos, &LinhaEvento::de("final", s))?;
+                                        gravar_linha(&mut transcricao, s)?;
                                         rel.finais.push(s.clone());
                                     }
                                     Evento::Parcial(s) => {
-                                        if let Some(w) = jsonl.as_mut() {
-                                            serde_json::to_writer(&mut *w, &LinhaSegmento { tipo: "parcial", segmento: s })?;
-                                            w.write_all(b"\n")?;
-                                        }
+                                        gravar_linha(&mut eventos, &LinhaEvento::de("parcial", s))?;
                                     }
                                     Evento::Duplicado { canal, start_ms, end_ms, palavras } => {
-                                        if let Some(w) = jsonl.as_mut() {
-                                            let l = LinhaDuplicado { tipo: "duplicado", canal: *canal, start_ms: *start_ms, end_ms: *end_ms, palavras: *palavras, conexao };
-                                            serde_json::to_writer(&mut *w, &l)?;
-                                            w.write_all(b"\n")?;
-                                        }
+                                        let l = LinhaEvento {
+                                            tipo: "duplicado",
+                                            canal: *canal,
+                                            start_ms: *start_ms,
+                                            end_ms: *end_ms,
+                                            final_: true,
+                                            speech_final: false,
+                                            conexao,
+                                            palavras: *palavras,
+                                        };
+                                        gravar_linha(&mut eventos, &l)?;
                                     }
                                     Evento::Ignorado(_) => {}
                                 }
@@ -528,7 +562,7 @@ pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relato
         }
     }
 
-    if let Some(w) = jsonl.as_mut() {
+    for w in [eventos.as_mut(), transcricao.as_mut()].into_iter().flatten() {
         w.flush()?;
     }
     rel.contagem = m.contagem();

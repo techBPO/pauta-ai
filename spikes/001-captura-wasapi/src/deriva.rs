@@ -50,6 +50,14 @@ impl MedidorDeDeriva {
         self.quadros_ultimo = quadros;
     }
 
+    /// Registra um pacote com TIMESTAMP_ERROR: o QPC dele não serve, então a seção
+    /// atual termina no pacote anterior e a próxima começa no próximo QPC válido.
+    /// Sem isso, o próximo pacote válido misturaria QPC posterior com a contagem
+    /// de quadros anterior.
+    pub fn registrar_sem_timestamp(&mut self) {
+        self.quebrar_secao();
+    }
+
     /// Encerra a seção atual; o próximo pacote começa outra.
     pub fn quebrar_secao(&mut self) {
         if let Some((inicio, ultimo, quadros)) = self.atual.take()
@@ -148,6 +156,28 @@ mod testes {
         assert!(perto(r.duracao_s, 600.0));
         assert!(perto(r.ms, 6.0), "ms = {}", r.ms);
         assert!(perto(r.ppm, 10.0), "ppm = {}", r.ppm);
+    }
+
+    #[test]
+    fn pacote_sem_timestamp_encerra_a_secao() {
+        let mut m = MedidorDeDeriva::new(48_000);
+        // Seção A: 480 quadros em exatos 10 ms.
+        m.registrar(0, 480);
+        m.registrar(100_000, 480);
+        // Pacote com TIMESTAMP_ERROR no meio.
+        m.registrar_sem_timestamp();
+        // Seção B, 1 s depois: 480 quadros em 10,001 ms.
+        m.registrar(10_000_000, 480);
+        m.registrar(10_100_010, 480);
+        // Total: 960 quadros (20 ms) em 20,001 ms -> -0,001 ms e -1e6/20001 ppm.
+        let r = m.medida().unwrap();
+        assert!(perto(r.duracao_s, 0.020001), "duracao = {}", r.duracao_s);
+        assert!(perto(r.ms, -0.001), "ms = {}", r.ms);
+        assert!(
+            (r.ppm - (-49.997_500_124_993_75)).abs() < 1e-6,
+            "ppm = {}",
+            r.ppm
+        );
     }
 
     #[test]

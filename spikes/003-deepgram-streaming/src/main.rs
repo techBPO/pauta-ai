@@ -19,7 +19,9 @@ const AJUDA: &str = "\
 uso: deepgram_streaming (--simulado | --deepgram) --entrada <wav> [opções]
 
   --entrada <wav>             WAV PCM 16 bits, 16 kHz, mono ou estéreo (mic | sistema)
-  --saida <dir>               onde gravar resultados.jsonl e relatorio.json (padrão out/<modo>)
+  --saida <dir>               onde gravar eventos.jsonl (só métricas) e relatorio.json (padrão out/<modo>)
+  --salvar-transcricao        grava também transcricao.jsonl com o TEXTO dos finais (artefato de
+                              avaliação; apague depois de usar; nunca vai para o Git)
   --multicanal                estéreo com multichannel=true (um resultado por canal);
                               sem isso, um estéreo é mixado para mono antes de enviar
   --diarizar                  diarize_model=latest (substitui o diarize=true, obsoleto)
@@ -37,7 +39,8 @@ uso: deepgram_streaming (--simulado | --deepgram) --entrada <wav> [opções]
   --utterance-end-ms <ms>     padrão 1000 (exige interinos)
   --sem-interinos             interim_results=false
   --sem-smart-format          smart_format=false
-  --mip-opt-out               mip_opt_out=true (fora do programa de melhoria de modelo)
+  --participar-mip            não manda mip_opt_out=true: o áudio e o texto entram no programa de
+                              melhoria de modelo da Deepgram (por padrão, fica de fora)
   --regiao <eua|ue>           endpoint (padrão eua = api.deepgram.com; ue = api.eu.deepgram.com)
   --mostrar-inicio <n>        mostra no terminal os n primeiros caracteres de cada final
 ";
@@ -58,6 +61,7 @@ struct Args {
     max_tentativas: u32,
     regiao_ue: bool,
     mostrar_inicio: Option<usize>,
+    salvar_transcricao: bool,
     params: Parametros,
 }
 
@@ -81,6 +85,7 @@ fn ler_args() -> anyhow::Result<Args> {
         max_tentativas: 8,
         regiao_ue: false,
         mostrar_inicio: None,
+        salvar_transcricao: false,
         params: Parametros::default(),
     };
     let mut it = std::env::args().skip(1);
@@ -114,7 +119,8 @@ fn ler_args() -> anyhow::Result<Args> {
             "--utterance-end-ms" => a.params.utterance_end_ms = Some(valor()?.parse()?),
             "--sem-interinos" => a.params.interinos = false,
             "--sem-smart-format" => a.params.smart_format = false,
-            "--mip-opt-out" => a.params.mip_opt_out = true,
+            "--participar-mip" => a.params.mip_opt_out = false,
+            "--salvar-transcricao" => a.salvar_transcricao = true,
             "--regiao" => {
                 a.regiao_ue = match valor()?.as_str() {
                     "eua" => false,
@@ -207,7 +213,15 @@ async fn rodar() -> anyhow::Result<()> {
     cfg.backoff = args.backoff;
     cfg.max_tentativas = args.max_tentativas;
     cfg.mostrar_inicio = args.mostrar_inicio;
-    cfg.saida_jsonl = Some(saida.join("resultados.jsonl"));
+    cfg.saida_eventos = Some(saida.join("eventos.jsonl"));
+    if args.salvar_transcricao {
+        let p = saida.join("transcricao.jsonl");
+        eprintln!(
+            "--salvar-transcricao: o texto dos finais vai para {} (apague depois da avaliação)",
+            p.display()
+        );
+        cfg.saida_transcricao = Some(p);
+    }
 
     eprintln!(
         "modo {modo}: {:.1} s de áudio, {} canal(is) enviado(s), {} de resultado; query: {}",

@@ -66,6 +66,9 @@ powershell -ExecutionPolicy Bypass -File scripts\teste-silencio.ps1 -Saida out\s
 
 # Trocar a saída padrão à mão (nome parcial, sem diferenciar maiúsculas)
 .\target\release\captura-wasapi.exe trocar-saida fifine
+
+# Timestamp (QPC) de um quadro qualquer do WAV de 48 kHz (ex.: o quadro 240000 = 5 s)
+.\target\release\captura-wasapi.exe qpc-do-quadro out\quadro\mic_pacotes.csv 240000
 ```
 
 Troque `fifine`, `MN101` e `USB Camera` por trechos dos nomes dos dispositivos da sua máquina, como aparecem em `dispositivos`. O teste de troca sempre devolve a saída padrão para `-A` no fim.
@@ -89,8 +92,8 @@ Troque `fifine`, `MN101` e `USB Camera` por trechos dos nomes dos dispositivos d
 |---|---|
 | `<stream>_48k.wav` | Áudio capturado, float32 48 kHz. As lacunas são preenchidas com zeros, então a posição no arquivo segue o QPC. |
 | `<stream>_16k.wav` | Normalizado: mono, 16 kHz, PCM 16 bits (FFT do `rubato`) |
-| `<stream>_pacotes.csv` | Um pacote por linha: `qpc_100ns`, `posicao_dispositivo`, `quadros`, `inicio_saida_quadros`, `zeros_antes`, as flags `descontinuidade`, `silencioso`, `erro_timestamp` e `reabertura`, e o `pico` |
-| `<stream>_lacunas.jsonl` | Uma lacuna por linha: causa, duração, quadros zerados, QPC esperado e real |
+| `<stream>_pacotes.csv` | Um pacote por linha: `qpc_100ns` (bruto, do WASAPI), `qpc_ref_100ns` (referência usada; ver "Timestamp por quadro"), `posicao_dispositivo`, `quadros`, `inicio_saida_quadros`, `zeros_antes`, as flags `descontinuidade`, `silencioso`, `erro_timestamp` e `reabertura`, e o `pico` |
+| `<stream>_lacunas.jsonl` | Uma lacuna por linha: causa, duração, quadros zerados, QPC esperado e real, e `fonte_duracao` (`qpc`, `posicao_dispositivo` ou `desconhecida`) |
 | `eventos.jsonl` | Abertura de streams, notificações de troca do padrão, erros e reaberturas, com QPC |
 | `resumo.json` | Totais por stream, lacunas por causa, jitter, deriva e o critério de 100 ms |
 
@@ -100,6 +103,7 @@ Troque `fifine`, `MN101` e `USB Camera` por trechos dos nomes dos dispositivos d
 
 - **Streams separados:** cada stream tem sua thread de captura, em modo compartilhado orientado a evento e com buffer de 200 ms, e sua thread de gravação, ligadas por um canal. O loopback abre o endpoint de saída com `AUDCLNT_STREAMFLAGS_LOOPBACK`. Disco e reamostragem nunca rodam na thread que esvazia o buffer do WASAPI.
 - **Timestamp por pacote:** `IAudioCaptureClient::GetBuffer` devolve a posição do dispositivo e o QPC (em 100 ns) do primeiro quadro, mais as flags. O CSV guarda tudo. A crate `wasapi` 0.28 expõe esses dados em `BufferInfo`.
+- **Timestamp por quadro (R1.1):** o WASAPI não dá um QPC por quadro, só o do primeiro quadro de cada pacote. Os quadros de um pacote são contíguos, então o timestamp do quadro `i` do pacote é `qpc_ref_100ns + round(i × 10⁷ / 48000)`. Para um quadro `n` do WAV de 48 kHz: ache a linha do CSV com `inicio_saida_quadros ≤ n < inicio_saida_quadros + quadros` e use `i = n − inicio_saida_quadros`. Se `n` cair nos zeros de uma lacuna, o tempo é contado para trás a partir do pacote seguinte (`qpc_ref − (inicio_saida_quadros − n) / taxa`) e o quadro é marcado como "preenchido". A conta está em `src/quadros.rs`, com testes de valor literal, e o subcomando `qpc-do-quadro <csv> <n>` faz a consulta. O erro dessa derivação é o jitter do QPC por pacote (p99 de 0,5 a 0,8 ms nas medições abaixo); a deriva entre o relógio do dispositivo e o QPC dentro de um pacote de 10 ms é menor que 1 µs.
 - **Detector de lacunas** (`src/lacunas.rs`, lógica pura): compara o QPC de cada pacote com `QPC do anterior + quadros do anterior / taxa`. Um desvio acima da tolerância vira lacuna, classificada como:
   - `descontinuidade`: a flag `DATA_DISCONTINUITY` veio junto (perda);
   - `sem_pacotes`: sem a flag, que é o caso do loopback com a saída parada;
@@ -107,7 +111,9 @@ Troque `fifine`, `MN101` e `USB Camera` por trechos dos nomes dos dispositivos d
   - `sobreposicao`: o timestamp voltou.
 
   As lacunas positivas são preenchidas com zeros, para os dois arquivos ficarem alinhados ao QPC. Uma `DATA_DISCONTINUITY` sem atraso mensurável também é registrada. Nada passa em silêncio.
-- **Deriva** (`src/deriva.rs`): por seção contínua (toda lacuna abre uma nova seção, porque os zeros vêm do próprio QPC e esconderiam a deriva), compara os quadros recebidos com o tempo QPC entre o primeiro e o último pacote. O resultado sai em ppm e em ms acumulados. A deriva entre streams é a diferença de ppm, projetada em ms sobre a duração comum.
+
+  **`TIMESTAMP_ERROR`:** o QPC desse pacote é descartado, mas o pacote continua sendo avaliado. A lacuna sai da diferença de **posição do dispositivo** (`posição − (posição anterior + quadros anteriores)`), com `fonte_duracao = posicao_dispositivo`. O QPC de referência do pacote passa a ser o estimado (esperado + lacuna) e serve de âncora para o próximo. Se o erro vier logo depois de reabrir o stream (quando a posição recomeça), a lacuna é registrada com `fonte_duracao = desconhecida` e sem zeros. `DATA_DISCONTINUITY` e reabertura **sempre** geram registro, com ou sem timestamp confiável. Se o primeiro pacote do stream vier com erro, não há âncora de QPC: o próximo pacote é avaliado pela posição e o QPC dele vira a âncora. Nenhum pacote com `TIMESTAMP_ERROR` apareceu nas medições (0 em todas as gravações), então essa regra só é exercitada pelos testes.
+- **Deriva** (`src/deriva.rs`): por seção contínua (toda lacuna abre uma nova seção, porque os zeros vêm do próprio QPC e esconderiam a deriva; todo pacote com `TIMESTAMP_ERROR` também, porque sem o QPC dele o próximo pacote válido misturaria um QPC posterior com a contagem de quadros anterior), compara os quadros recebidos com o tempo QPC entre o primeiro e o último pacote. O resultado sai em ppm e em ms acumulados. A deriva entre streams é a diferença de ppm, projetada em ms sobre a duração comum.
 - **Troca de dispositivo:** o binário registra um `IMMNotificationClient`. Quando muda o padrão de saída (papel Console), a thread do loopback confere se o padrão é mesmo outro dispositivo. O Windows manda várias notificações por troca, uma por papel e às vezes repetidas, e sem essa conferência o stream reabria duas vezes. Se mudou, ela fecha o stream e reabre no novo padrão, e o detector registra a lacuna da troca.
 - **Saída mantida ativa:** por padrão, uma thread toca silêncio na saída padrão. Assim o motor sempre tem um stream de render ativo e o loopback recebe pacotes contínuos mesmo sem som. Ela também acompanha a troca de dispositivo.
 - **Troca programática da saída:** o subcomando `trocar-saida` chama `IPolicyConfig::SetDefaultEndpoint` para os três papéis. É uma interface COM não documentada, a mesma de EarTrumpet e SoundSwitch, e serve **só para o teste**: o produto não deve depender dela.
@@ -173,20 +179,25 @@ Nesta máquina o comportamento **não se reproduziu**. Com `--sem-manter-saida` 
 
 ### Testes automatizados
 
-`cargo test` roda 18 testes unitários e 1 property test (`proptest`, 512 casos):
+`cargo test` roda 25 testes unitários e 2 property tests (`proptest`, 512 casos cada):
 
-- **Detector de lacunas:** pacotes contíguos a 48 kHz e a 44,1 kHz; atraso de 150 ms vira lacuna `sem_pacotes` com 7 200 zeros; flag de descontinuidade; jitter dentro da tolerância; timestamp que volta; reabertura; flag no primeiro pacote; desvio exposto.
-- **Deriva:** 10 ppm/6 ms em 600 s a 48 kHz; −33,3 ppm/−10 ms em 300 s a 44,1 kHz; seções combinadas; diferença entre streams.
+- **Detector de lacunas:** pacotes contíguos a 48 kHz e a 44,1 kHz; atraso de 150 ms vira lacuna `sem_pacotes` com 7 200 zeros; flag de descontinuidade; jitter dentro da tolerância; timestamp que volta; reabertura; flag no primeiro pacote; desvio exposto. Com `TIMESTAMP_ERROR`: junto de `DATA_DISCONTINUITY` e com a posição pulando 7 200 quadros, vira lacuna `descontinuidade` de 150 ms pela posição; na reabertura, lacuna `troca_de_dispositivo` com duração desconhecida; um pacote válido depois de um com QPC lixo não vira lacuna falsa.
+- **Deriva:** 10 ppm/6 ms em 600 s a 48 kHz; −33,3 ppm/−10 ms em 300 s a 44,1 kHz; seções combinadas; diferença entre streams; a sequência válido–inválido–válido encerra a seção (960 quadros em 20,001 ms dão −0,001 ms e −10⁶/20001 ppm).
+- **Timestamp por quadro:** quadro dentro do pacote (QPC + índice/taxa), quadro na lacuna (contado para trás) e quadro depois do fim.
 - **Normalização:** média dos canais, saturação em i16, 1 s a 48 kHz e a 44,1 kHz viram 16 000 amostras, e o seno de 1 kHz mantém RMS de 1/√2 e período de 16 amostras.
+- **Property test de flags combinadas** (`tests/propriedades.rs`, INV-03): pacotes com `TIMESTAMP_ERROR` (QPC lixo, 30%), `DATA_DISCONTINUITY` espontânea (10%) e lacunas injetadas em quadros, com ou sem a flag. Toda lacuna injetada e toda flag viram exatamente um registro, os zeros batem com a lacuna (±1 quadro) e nenhum pacote contíguo vira lacuna falsa.
 - **Property test** (`tests/propriedades.rs`), cobrindo INV-02 e INV-03: para qualquer sequência de pacotes (1 a 4 000 quadros, a 16, 44,1, 48 ou 96 kHz) com lacunas injetadas acima da tolerância, a posição de saída é estritamente crescente, toda lacuna injetada é registrada exatamente uma vez, os zeros batem com a lacuna (±1 quadro) e o total na saída é igual a quadros mais zeros. O valor esperado vem do gerador, não do detector.
 
-Todos os testes foram vistos falhando antes da implementação: primeiro com stubs (15 de 17 vermelhos, e o property test com contraexemplo mínimo), depois o teste de `desvio_100ns` falhando ao compilar antes de o campo existir. Últimas linhas de `cargo test`:
+Todos os testes foram vistos falhando antes da implementação: primeiro com stubs (15 de 17 vermelhos, e o property test com contraexemplo mínimo), depois o teste de `desvio_100ns` falhando ao compilar antes de o campo existir. Na revisão, o property test de flags combinadas falhou no código antigo: em debug, overflow com QPC lixo; em release, "lacuna falsa no pacote 1". Os três testes unitários de `TIMESTAMP_ERROR`, o de deriva válido–inválido–válido (`duracao = 1.010001` em vez de 0,020001) e os de timestamp por quadro também falharam antes do conserto. Últimas linhas de `cargo test`:
 
 ```
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test flags_combinadas_nunca_escondem_lacuna ... ok
 test toda_lacuna_injetada_e_registrada_e_a_saida_e_monotonica ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
+
+As correções da revisão (`TIMESTAMP_ERROR` no detector e na deriva) não mudam os números medidos: nenhuma gravação teve pacote com essa flag, e para QPC válido a conta é a mesma. Por isso a gravação de 10 minutos não foi refeita. Os CSVs de `out/10min` são anteriores à coluna `qpc_ref_100ns`, então `qpc-do-quadro` não os lê. Nesses arquivos a referência é o próprio `qpc_100ns`, porque não houve erro de timestamp. Uma gravação curta de 10 s (`out/quadro`) confirmou a coluna nova e o subcomando.
 
 Sugestão para `docs/invariantes.md`, a cargo do coordenador porque o arquivo fica fora desta pasta: INV-02 e INV-03 passam a ter cobertura em `spikes/001-captura-wasapi/tests/propriedades.rs`. Essa cobertura vale para a lógica do spike; o módulo de produto vai precisar do próprio teste.
 

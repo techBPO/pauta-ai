@@ -5,15 +5,17 @@
 //! 2. pontuação vira separador; hífen separa palavras ("quinta-feira" -> "quinta feira");
 //! 3. números em algarismos viram cardinais por extenso ("19" -> "dezenove",
 //!    "1.500" -> "mil e quinhentos", "2,5" -> "dois vírgula cinco", "80%" -> "oitenta por cento");
-//! 4. o gênero dos numerais é unificado no masculino ("uma" -> "um", "duas" -> "dois",
-//!    "duzentas" -> "duzentos") e "quatorze" vira "catorze", para que "2 reuniões" e
-//!    "duas reuniões" não contem como erro. Efeito colateral: o artigo "uma" também vira "um".
+//! 4. o gênero dos numerais é unificado no masculino ("duas" -> "dois", "duzentas" ->
+//!    "duzentos") e "quatorze" vira "catorze", para que "2 reuniões" e "duas reuniões"
+//!    não contem como erro. "uma" só vira "um" dentro de expressão numérica ("vinte e
+//!    uma", "uma mil", "uma vírgula"); como artigo ("uma reunião") fica como está.
 
 /// Texto normalizado como sequência de palavras.
 pub fn palavras(texto: &str) -> Vec<String> {
     let minusculo = texto.to_lowercase();
     let chars: Vec<char> = minusculo.chars().collect();
-    let mut saida = Vec::new();
+    let mut saida: Vec<String> = Vec::new();
+    let mut indices_uma = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -42,6 +44,9 @@ pub fn palavras(texto: &str) -> Vec<String> {
             }
             let palavra: String = chars[inicio..i].iter().collect();
             saida.push(unificar(&palavra).to_string());
+            if palavra == "uma" {
+                indices_uma.push(saida.len() - 1);
+            }
         } else {
             if c == '%' {
                 saida.push("por".into());
@@ -50,12 +55,26 @@ pub fn palavras(texto: &str) -> Vec<String> {
             i += 1;
         }
     }
+    for k in indices_uma {
+        let depois_de_numero = k >= 2 && saida[k - 1] == "e" && eh_numeral(&saida[k - 2]);
+        let antes_de_escala = saida.get(k + 1).is_some_and(|p| matches!(p.as_str(), "mil" | "vírgula"));
+        if depois_de_numero || antes_de_escala {
+            saida[k] = "um".into();
+        }
+    }
     saida
+}
+
+/// Palavra que é parte de um cardinal por extenso (já unificado no masculino).
+fn eh_numeral(p: &str) -> bool {
+    UNIDADES.contains(&p)
+        || DEZENAS[2..].contains(&p)
+        || CENTENAS[1..].contains(&p)
+        || matches!(p, "cem" | "mil" | "milhão" | "milhões" | "bilhão" | "bilhões")
 }
 
 fn unificar(palavra: &str) -> &str {
     match palavra {
-        "uma" => "um",
         "duas" => "dois",
         "quatorze" => "catorze",
         "duzentas" => "duzentos",
@@ -72,16 +91,18 @@ fn unificar(palavra: &str) -> &str {
 
 /// Converte um token numérico ("19", "1.500", "2,5", "3.14") em palavras.
 fn numero_em_palavras(token: &str) -> Vec<String> {
-    // Separador de milhar pt-BR: grupos de 3 dígitos depois de '.' (ex.: 1.500, 12.000.000).
+    // pt-BR: '.' separa milhar (grupos de 3 dígitos: 1.500, 12.000.000) e ',' separa o
+    // decimal (1.234,56). Um '.' que não forma grupos de milhar é decimal (3.14).
+    let (antes_virgula, depois_virgula) = match token.split_once(',') {
+        Some((a, b)) => (a, Some(b)),
+        None => (token, None),
+    };
     let milhar = {
-        let partes: Vec<&str> = token.split('.').collect();
-        partes.len() > 1
-            && !token.contains(',')
-            && partes[0].len() <= 3
-            && partes[1..].iter().all(|p| p.len() == 3)
+        let partes: Vec<&str> = antes_virgula.split('.').collect();
+        partes.len() > 1 && partes[0].len() <= 3 && partes[1..].iter().all(|p| p.len() == 3)
     };
     let (inteira, fracao) = if milhar {
-        (token.replace('.', ""), None)
+        (antes_virgula.replace('.', ""), depois_virgula.map(|f| f.replace(['.', ','], "")))
     } else if let Some((a, b)) = token.split_once([',', '.']) {
         (a.to_string(), Some(b.replace(['.', ','], "")))
     } else {
@@ -235,12 +256,21 @@ mod testes {
         assert_eq!(p("2,5"), "dois vírgula cinco");
         assert_eq!(p("80%"), "oitenta por cento");
         assert_eq!(p("80 %"), "oitenta por cento");
+        // Milhar e decimal pt-BR juntos.
+        assert_eq!(p("1.234,56"), "mil duzentos e trinta e quatro vírgula cinquenta e seis");
+        assert_eq!(p("12.500,75"), "doze mil e quinhentos vírgula setenta e cinco");
+        // Ponto decimal (estilo inglês) continua decimal quando não é grupo de milhar.
+        assert_eq!(p("3.14"), "três vírgula catorze");
     }
 
     #[test]
     fn genero_unificado() {
         assert_eq!(p("duas reuniões"), p("2 reuniões"));
-        assert_eq!(p("uma hora"), "um hora");
+        // "uma" só vira "um" dentro de expressão numérica; como artigo fica como está.
+        assert_ne!(p("uma reunião"), p("um reunião"));
+        assert_eq!(p("uma reunião"), "uma reunião");
+        assert_eq!(p("vinte e uma pessoas"), p("21 pessoas"));
+        assert_eq!(p("uma mil"), "um mil");
         assert_eq!(p("quatorze"), "catorze");
         assert_eq!(p("duzentas pessoas"), p("200 pessoas"));
     }

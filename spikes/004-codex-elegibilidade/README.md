@@ -1,6 +1,6 @@
 # S4: elegibilidade e sessão do Codex
 
-**Estado:** R4.1 concluído (leitura de documentação e termos). **R4.2 e R4.3 aguardam a decisão do mantenedor** (issue #2): a resposta é "permitido por um caminho oficial em preview" para o uso local e open source, e "exige aprovação da OpenAI" para SaaS. A spec manda parar e levar ao mantenedor quando a resposta não for um sim claro.
+**Estado: inconclusivo.** R4.1 concluído (leitura de documentação e termos). **R4.2 e R4.3 aguardam a decisão do mantenedor** (issue #2). Existe um caminho oficial em preview para apps open source e locais usarem o plano ChatGPT do usuário, inclusive pelo Codex App Server, mas a documentação fala em requisições "elegíveis" sem dizer se resumir reuniões é uma delas. Só um login real responde isso. A spec manda parar e levar ao mantenedor quando a resposta não for um sim claro.
 
 Data da consulta de todas as fontes: **2026-12-05**. As citações são literais, em inglês. Isto é leitura das fontes, não parecer jurídico.
 
@@ -8,11 +8,11 @@ Data da consulta de todas as fontes: **2026-12-05**. As citações são literais
 
 | Caso (R4.1) | Veredito | Base |
 |---|---|---|
-| Uso não relacionado a código (resumir reuniões) | **Permitido, com ressalva** | O fluxo oficial fala em "eligible Responses API requests", sem restringir a código. O Codex é apresentado como agente de código, mas nada proíbe outro uso. |
-| Distribuição open source, cada usuário com a própria conta ChatGPT, app local | **Permitido pelo caminho oficial em preview** | "Sign in with ChatGPT" com registro dinâmico para apps OSS e locais (`client_id=dynamic_agent_client`), com uma página específica para o Codex App Server. |
-| SaaS (servidor nosso) ou app pago | **Não permitido sem aprovação da OpenAI** | A própria documentação manda preencher um formulário de interesse para apps pagos ou hospedados remotamente. |
+| Uso não relacionado a código (resumir reuniões) | **Inconclusivo** | O fluxo oficial fala em "eligible Responses API requests" sem definir "eligible". Não achamos restrição a código, nem confirmação de que este uso é elegível. |
+| Distribuição open source, cada usuário com a própria conta ChatGPT, app local | **Há caminho oficial (preview)** | "Sign in with ChatGPT" com registro dinâmico para apps OSS e locais (`client_id=dynamic_agent_client`), com uma página específica para o Codex App Server. |
+| SaaS (servidor nosso) ou app pago | **Fora do escopo do fluxo aberto** | A documentação cobre apps open source e locais e encaminha apps pagos ou hospedados remotamente a um formulário de interesse. Não é uma proibição escrita, mas não há caminho documentado sem contato com a OpenAI. |
 
-Conclusão: **GO condicional para o uso local**, desde que o Pauta use o fluxo oficial de "Sign in with ChatGPT" para apps open source (o app faz o próprio OAuth e passa o token ao App Server). Reaproveitar o login do Codex CLI (`~/.codex/auth.json`) seria usar a credencial de outro aplicativo, o que o `AGENTS.md` proíbe. A nuvem gerenciada do roadmap fica fora até uma aprovação da OpenAI.
+Leitura recomendada (a confirmar no R4.2): **viável para o uso local**, desde que o Pauta use o fluxo oficial de "Sign in with ChatGPT" para apps open source (o app faz o próprio OAuth e passa o token ao App Server). Reaproveitar o login do Codex CLI (`~/.codex/auth.json`) seria usar a credencial de outro aplicativo, o que o `AGENTS.md` proíbe. A nuvem gerenciada do roadmap fica fora até uma aprovação da OpenAI.
 
 ## Fontes e citações
 
@@ -44,7 +44,7 @@ Conclusão: **GO condicional para o uso local**, desde que o Pauta use o fluxo o
 - https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan: "Codex is included across ChatGPT plans, including Free and Go." O artigo descreve o Codex como "OpenAI's coding agent".
 - https://openai.com/policies/terms-of-use/: proíbe "Automatically or programmatically extract data or Output." Não achamos interpretação oficial desse trecho para o fluxo OSS, que existe justamente para uso programático pelo app; o fluxo específico prevalece na nossa leitura.
 - https://openai.com/policies/usage-policies/: plataformas que dão acesso direto a modelos a terceiros precisam de aprovação; "This requirement does not apply solely because an application integrates OpenAI models to power its features." O Pauta integra o modelo como função, sem expor acesso genérico.
-- https://openai.com/policies/services-agreement/ (3.1): proíbe compartilhar credenciais entre usuários e revender acesso. Reforça: uma conta por usuário, nunca uma conta do servidor.
+- https://openai.com/policies/terms-of-use/ (Registration): "You may not share your account credentials or make your account available to anyone else". Reforça: uma conta por usuário, nunca uma conta do servidor. (O Services Agreement tem regra parecida, mas se aplica a clientes empresariais, não a contas individuais.)
 - https://github.com/openai/codex (LICENSE): Apache-2.0, compatível com distribuir o binário junto com um app AGPL-3.0.
 
 ## Fatos técnicos para o R4.2 (quando liberado)

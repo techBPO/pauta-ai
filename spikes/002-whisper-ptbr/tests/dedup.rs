@@ -66,12 +66,13 @@ fn sobreposicao_de_tempo_e_cortada_no_fim_do_anterior() {
 
 #[test]
 fn palavras_repetidas_na_emenda_sao_removidas() {
-    // O fim do segmento anterior se repete no começo do próximo (texto, não só tempo).
-    let mut d = Deduplicador::new(2_000, 0);
+    // O fim do segmento anterior se repete no começo do próximo, e o próximo começa antes
+    // de o anterior terminar (8400 < 8900 − tolerância): é a mesma fala ouvida duas vezes.
+    let mut d = Deduplicador::new(2_000, 0).com_tolerancia(300);
     d.adicionar_janela(janela(0, 10_000), &[seg(0, 8_900, "vamos abrir a vaga ainda este mês.")], false);
     d.adicionar_janela(
         janela(8_000, 18_000),
-        &[seg(9_000, 12_000, "ainda este mês, com início previsto")],
+        &[seg(8_400, 12_000, "ainda este mês, com início previsto")],
         true,
     );
     assert_eq!(textos(&d), vec!["vamos abrir a vaga ainda este mês.", "com início previsto"]);
@@ -84,6 +85,42 @@ fn uma_palavra_repetida_nao_e_removida() {
     d.adicionar_janela(janela(0, 10_000), &[seg(0, 3_000, "sim")], false);
     d.adicionar_janela(janela(8_000, 18_000), &[seg(9_000, 10_000, "sim")], true);
     assert_eq!(textos(&d), vec!["sim", "sim"]);
+}
+
+#[test]
+fn frase_identica_em_momentos_distintos_nao_some() {
+    // Duas falas legítimas com o mesmo texto, 1,6 s uma da outra (menos que a
+    // sobreposição): os tempos não batem, então não é a mesma fala.
+    let mut d = Deduplicador::new(2_000, 0).com_tolerancia(300);
+    d.adicionar_janela(
+        janela(0, 10_000),
+        &[seg(1_000, 2_000, "pode repetir"), seg(2_600, 3_600, "pode repetir")],
+        false,
+    );
+    d.adicionar_janela(janela(8_000, 18_000), &[seg(9_000, 10_000, "pode repetir")], true);
+    assert_eq!(textos(&d), vec!["pode repetir", "pode repetir", "pode repetir"]);
+}
+
+#[test]
+fn prefixo_repetido_em_fala_seguinte_nao_e_removido() {
+    // A fala seguinte começa com as mesmas palavras, mas depois de a anterior terminar.
+    let mut d = Deduplicador::new(2_000, 0).com_tolerancia(300);
+    d.adicionar_janela(
+        janela(0, 10_000),
+        &[seg(0, 2_000, "vamos votar agora"), seg(2_500, 5_000, "vamos votar agora mesmo")],
+        true,
+    );
+    assert_eq!(textos(&d), vec!["vamos votar agora", "vamos votar agora mesmo"]);
+}
+
+#[test]
+fn mesma_fala_com_inicio_compativel_entra_uma_vez() {
+    // Mesmo texto e inícios a 200 ms (dentro da tolerância): é a mesma fala. A janela
+    // seguinte começa em 16000, então ali a fala aparece a partir de 16000.
+    let mut d = Deduplicador::new(4_000, 0).com_tolerancia(300);
+    d.adicionar_janela(janela(0, 20_000), &[seg(15_800, 20_000, "fala cortada no fim")], false);
+    d.adicionar_janela(janela(16_000, 36_000), &[seg(16_000, 18_000, "fala cortada no fim")], true);
+    assert_eq!(textos(&d), vec!["fala cortada no fim"]);
 }
 
 #[test]
@@ -101,20 +138,19 @@ fn segmento_cortado_no_fim_da_janela_nao_engole_o_seguinte() {
     d.adicionar_janela(
         janela(16_000, 36_000),
         &[
-            seg(16_000, 21_260, "a pauta tem quatro itens o orçamento e a migração"),
+            seg(16_000, 21_260, "a migração do servidor e os próximos passos"),
             seg(21_260, 24_220, "começando pelo primeiro item"),
         ],
         true,
     );
     // O segmento cortado começa antes da janela seguinte (16000), então ela não o vê
-    // inteiro: ele vira final, mas só reivindica o tempo até 16000; a continuação entra e
-    // as palavras repetidas na emenda saem.
+    // inteiro: ele vira final, mas só reivindica o tempo até 16000, e a continuação entra.
     assert_eq!(
         textos(&d),
         vec![
             "bom dia a todos",
             "a pauta tem quatro itens o",
-            "orçamento e a migração",
+            "a migração do servidor e os próximos passos",
             "começando pelo primeiro item"
         ]
     );
@@ -182,7 +218,7 @@ proptest! {
         janela_ms in 10_000i64..30_000,
         sobreposicao in 2_000i64..5_000,
         tremor in 0i64..150,
-        falas in prop::collection::vec((0i64..3_000, 0.0f64..1.0), 1..40),
+        falas in prop::collection::vec((0i64..3_000, 0.0f64..1.0, 0usize..4), 1..40),
         sementes in prop::collection::vec(-1.0f64..1.0, 0..4_000),
     ) {
         simular_e_conferir(janela_ms, sobreposicao, tremor, &falas, &sementes, false)?;
@@ -201,12 +237,17 @@ proptest! {
         janela_ms in 10_000i64..30_000,
         sobreposicao in 2_000i64..5_000,
         tremor in 0i64..150,
-        falas in prop::collection::vec((0i64..3_000, 0.0f64..1.0), 1..40),
+        falas in prop::collection::vec((0i64..3_000, 0.0f64..1.0, 0usize..4), 1..40),
         sementes in prop::collection::vec(-1.0f64..1.0, 0..4_000),
     ) {
         simular_e_conferir(janela_ms, sobreposicao, tremor, &falas, &sementes, true)?;
     }
 }
+
+/// Rótulos das falas sintéticas. Repetem-se de propósito, e uns são prefixo de outros,
+/// para exercitar a deduplicação por texto: frase igual em momentos distintos não é
+/// duplicata.
+const FRASES: [&str; 4] = ["sim", "pode repetir", "pode repetir por favor", "vamos votar agora"];
 
 /// Simula as janelas sobre falas sintéticas e confere que cada fala sai exatamente uma vez.
 /// `esticar`: nas janelas não finais, omite o fragmento cortado à direita e estica o último
@@ -215,7 +256,7 @@ fn simular_e_conferir(
     janela_ms: i64,
     sobreposicao: i64,
     tremor: i64,
-    falas: &[(i64, f64)],
+    falas: &[(i64, f64, usize)],
     sementes: &[f64],
     esticar: bool,
 ) -> Result<(), TestCaseError> {
@@ -224,10 +265,10 @@ fn simular_e_conferir(
     let d_max = sobreposicao - 8 * tremor;
     let mut reais = Vec::new();
     let mut t = 0i64;
-    for (i, (pausa, frac)) in falas.iter().enumerate() {
+    for (pausa, frac, rotulo) in falas {
         let dur = d_min + ((d_max - d_min) as f64 * frac) as i64;
         t += pausa;
-        reais.push((t, t + dur, format!("f{i}")));
+        reais.push((t, t + dur, FRASES[*rotulo].to_string()));
         t += dur;
     }
     let total = t + 1;
@@ -240,7 +281,9 @@ fn simular_e_conferir(
     };
 
     let guarda = 2 * tremor;
-    let mut d = Deduplicador::new(sobreposicao, guarda);
+    // O mesmo trecho visto em duas janelas difere em até 2·tremor; duas falas distintas
+    // começam a pelo menos 4·tremor + 1 uma da outra.
+    let mut d = Deduplicador::new(sobreposicao, guarda).com_tolerancia(2 * tremor);
     for (idx, jn) in plano.iter().enumerate() {
         let ultima = idx + 1 == plano.len();
         let mut segs = Vec::new();
@@ -256,15 +299,16 @@ fn simular_e_conferir(
                 if esticar && cortada_a_direita && !ultima {
                     continue;
                 }
-                // Fragmento: a parte visível da fala, com texto marcado.
+                // Fragmento: a parte visível da fala, com texto marcado e diferente das
+                // palavras inteiras.
                 let ia = tremer((*a).max(jn.inicio_ms)).clamp(jn.inicio_ms, jn.fim_ms);
                 let ib = tremer((*b).min(jn.fim_ms)).clamp(ia, jn.fim_ms);
-                segs.push(seg(ia, ib, &format!("{nome}~")));
+                segs.push(seg(ia, ib, &format!("~{}", nome.replace(' ', "_"))));
             }
         }
         if esticar
             && !ultima
-            && let Some(ultimo) = segs.iter_mut().filter(|s| !s.texto.ends_with('~')).last()
+            && let Some(ultimo) = segs.iter_mut().filter(|s| !s.texto.starts_with('~')).last()
         {
             ultimo.fim_ms = jn.fim_ms;
         }
@@ -274,7 +318,7 @@ fn simular_e_conferir(
     assert_sem_sobreposicao(d.finais())?;
     let esperado: Vec<&str> = reais.iter().map(|(_, _, n)| n.as_str()).collect();
     let inteiras: Vec<&str> =
-        d.finais().iter().map(|s| s.texto.as_str()).filter(|t| !t.ends_with('~')).collect();
+        d.finais().iter().map(|s| s.texto.as_str()).filter(|t| !t.starts_with('~')).collect();
     prop_assert_eq!(&inteiras, &esperado);
     if !esticar {
         // Sem o defeito de esticar, nenhum fragmento sobra.

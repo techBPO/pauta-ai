@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use captura_wasapi::audio::{self, TAXA_NORMALIZADA};
 use captura_wasapi::deriva::{Medida, MedidorDeDeriva, deriva_entre};
 use captura_wasapi::lacunas::{Causa, DetectorDeLacunas, Pacote};
+use captura_wasapi::quadros::{PacoteNaSaida, QpcDoQuadro, qpc_do_quadro};
 use serde::Serialize;
 use serde_json::json;
 use wasapi::{
@@ -451,7 +452,7 @@ fn thread_gravacao(
     let mut csv = BufWriter::new(File::create(dir.join(format!("{nome}_pacotes.csv")))?);
     writeln!(
         csv,
-        "seq,qpc_100ns,posicao_dispositivo,quadros,inicio_saida_quadros,zeros_antes,descontinuidade,silencioso,erro_timestamp,reabertura,pico"
+        "seq,qpc_100ns,qpc_ref_100ns,posicao_dispositivo,quadros,inicio_saida_quadros,zeros_antes,descontinuidade,silencioso,erro_timestamp,reabertura,pico"
     )?;
     let mut lac = BufWriter::new(File::create(dir.join(format!("{nome}_lacunas.jsonl")))?);
     let mut det = DetectorDeLacunas::new(TAXA, tolerancia_100ns);
@@ -513,7 +514,9 @@ fn thread_gravacao(
             }
             med.quebrar_secao();
         }
-        if !p.erro_timestamp {
+        if p.erro_timestamp {
+            med.registrar_sem_timestamp();
+        } else {
             med.registrar(p.qpc_100ns, p.quadros);
         }
         for _ in 0..d.zeros_antes as usize * canais {
@@ -524,8 +527,11 @@ fn thread_gravacao(
         }
         writeln!(
             csv,
-            "{seq},{},{},{},{},{},{},{},{},{},{:.5}",
+            "{seq},{},{},{},{},{},{},{},{},{},{},{:.5}",
             p.qpc_100ns,
+            d.qpc_referencia_100ns
+                .map(|q| q.to_string())
+                .unwrap_or_default(),
             p.posicao_dispositivo,
             p.quadros,
             d.inicio_saida_quadros,
@@ -837,15 +843,56 @@ fn trocar_saida(trecho: &str) -> Res<()> {
     Ok(())
 }
 
+/// Imprime o QPC de um quadro da saída (`<stream>_48k.wav`), lendo `<stream>_pacotes.csv`.
+fn qpc_de_quadro(csv: &Path, quadro: u64) -> Res<()> {
+    let texto = fs::read_to_string(csv)?;
+    let mut linhas = texto.lines();
+    let cab: Vec<&str> = linhas.next().ok_or("CSV vazio")?.split(',').collect();
+    let col = |nome: &str| -> Res<usize> {
+        cab.iter()
+            .position(|c| *c == nome)
+            .ok_or_else(|| format!("coluna {nome} ausente (CSV de versão antiga?)").into())
+    };
+    let (c_ref, c_ini, c_q) = (
+        col("qpc_ref_100ns")?,
+        col("inicio_saida_quadros")?,
+        col("quadros")?,
+    );
+    let mut pacotes = Vec::new();
+    for l in linhas {
+        let v: Vec<&str> = l.split(',').collect();
+        pacotes.push(PacoteNaSaida {
+            inicio_saida_quadros: v[c_ini].parse()?,
+            qpc_100ns: v[c_ref].parse().ok(),
+            quadros: v[c_q].parse()?,
+        });
+    }
+    let (tipo, qpc) = match qpc_do_quadro(&pacotes, quadro, TAXA) {
+        Some(QpcDoQuadro::Capturado(q)) => ("capturado", q),
+        Some(QpcDoQuadro::Preenchido(q)) => ("preenchido_na_lacuna", q),
+        None => return Err("quadro fora da gravação ou sem QPC confiável".into()),
+    };
+    println!(
+        "{}",
+        json!({"quadro": quadro, "segundo_no_wav": quadro as f64 / TAXA as f64, "qpc_100ns": qpc, "tipo": tipo})
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("gravar") => ler_opcoes(&args[1..]).and_then(gravar),
         Some("dispositivos") => dispositivos(),
         Some("trocar-saida") if args.len() == 2 => trocar_saida(&args[1]),
+        Some("qpc-do-quadro") if args.len() == 3 => args[2]
+            .parse()
+            .map_err(Into::into)
+            .and_then(|q| qpc_de_quadro(Path::new(&args[1]), q)),
         _ => {
             eprintln!(
-                "uso:\n  captura-wasapi gravar [--duracao S] [--saida DIR] [--tolerancia-ms MS] [--sem-manter-saida] [--loopback-autoroteado] [--sem-mic] [--mic TRECHO] [--sem-reabrir]\n  captura-wasapi dispositivos\n  captura-wasapi trocar-saida <trecho do nome>"
+                "uso:\n  captura-wasapi gravar [--duracao S] [--saida DIR] [--tolerancia-ms MS] [--sem-manter-saida] [--loopback-autoroteado] [--sem-mic] [--mic TRECHO] [--sem-reabrir]\n  captura-wasapi dispositivos\n  captura-wasapi trocar-saida <trecho do nome>
+  captura-wasapi qpc-do-quadro <stream_pacotes.csv> <quadro do WAV de 48 kHz>"
             );
             std::process::exit(2);
         }
