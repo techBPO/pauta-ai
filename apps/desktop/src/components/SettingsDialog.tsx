@@ -10,6 +10,8 @@ interface SettingsDialogProps {
   mode: TranscriptionMode;
   theme: ThemePreference;
   model: ModelInfo;
+  errorMessage: string | null;
+  verifying?: boolean;
   onSelectMic: (id: string) => void;
   onModeChange: (mode: TranscriptionMode) => void;
   onThemeChange: (theme: ThemePreference) => void;
@@ -24,6 +26,8 @@ export function SettingsDialog({
   mode,
   theme,
   model,
+  errorMessage,
+  verifying = false,
   onSelectMic,
   onModeChange,
   onThemeChange,
@@ -151,11 +155,20 @@ export function SettingsDialog({
               {model.path}
             </p>
             <div className="mt-2.5 flex justify-end">
-              <Button variant="secondary" size="sm" onClick={onVerifyModel}>
-                Verificar SHA-256
+              <Button variant="secondary" size="sm" onClick={onVerifyModel} disabled={verifying}>
+                {verifying ? "Verificando…" : "Verificar SHA-256"}
               </Button>
             </div>
           </div>
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="rounded-[8px] border border-[var(--danger)] bg-[var(--danger-tint)] px-3 py-2 text-xs text-[var(--danger)]"
+            >
+              {errorMessage}
+            </div>
+          )}
         </div>
 
         <div className="mt-6 flex justify-end">

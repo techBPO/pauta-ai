@@ -1,6 +1,6 @@
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { MeetingDetailDto } from "../lib/backend.ts";
+import { extractErrorMessage, type MeetingDetailDto } from "../lib/backend.ts";
 import {
   formatDurationMs,
   formatGapSummary,
@@ -22,6 +22,7 @@ export function MeetingDetailView({ detail, onRename, onDelete }: MeetingDetailV
   const [title, setTitle] = useState(meeting.title);
   const [gapsOpen, setGapsOpen] = useState(gaps.length > 0);
   const [copied, setCopied] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -29,28 +30,50 @@ export function MeetingDetailView({ detail, onRename, onDelete }: MeetingDetailV
     setTitle(meeting.title);
     setGapsOpen(gaps.length > 0);
     setCopied(false);
+    setActionError(null);
   }, [gaps.length, meeting.title]);
 
   const handleTitleBlur = async () => {
-    const trimmed = title.trim();
-    if (trimmed === meeting.title) return;
-    await onRename(meeting.id, trimmed || "Reunião sem título");
+    const trimmed = title.trim() || "Reunião sem título";
+    if (trimmed === meeting.title) {
+      setTitle(meeting.title);
+      return;
+    }
+    setActionError(null);
+    try {
+      await onRename(meeting.id, trimmed);
+    } catch (err) {
+      setTitle(meeting.title);
+      setActionError(extractErrorMessage(err));
+    }
   };
 
   const handleCopy = async () => {
+    setActionError(null);
     const text = formatTranscriptForCopy(segments);
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
+    if (!navigator.clipboard?.writeText) {
+      setActionError("A área de transferência não está disponível neste ambiente.");
+      return;
     }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2200);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2200);
+    } catch (err) {
+      setCopied(false);
+      setActionError(extractErrorMessage(err));
+    }
   };
 
   const handleConfirmDelete = async () => {
     setBusy(true);
+    setActionError(null);
     try {
       await onDelete(meeting.id);
       setConfirmDeleteOpen(false);
+    } catch (err) {
+      setConfirmDeleteOpen(false);
+      setActionError(extractErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -112,6 +135,15 @@ export function MeetingDetailView({ detail, onRename, onDelete }: MeetingDetailV
               </Button>
             </div>
           </div>
+
+          {actionError && (
+            <div
+              role="alert"
+              className="mt-3 rounded-[8px] border border-[var(--danger)] bg-[var(--danger-tint)] px-3 py-2 text-xs text-[var(--danger)]"
+            >
+              {actionError}
+            </div>
+          )}
 
           {gaps.length > 0 && (
             <div className="mt-4 rounded-[10px] border border-[var(--border-strong)] bg-[var(--warning-tint)] px-3.5 py-2.5 text-xs text-[var(--warning)]">

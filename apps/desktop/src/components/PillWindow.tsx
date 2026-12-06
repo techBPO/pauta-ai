@@ -12,17 +12,38 @@ export function PillWindow({ backend }: { backend: DesktopBackend }) {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
-    const syncElapsed = () => {
+    const hydrate = async () => {
+      try {
+        const [appStatus, ms] = await Promise.all([
+          backend.getAppStatus(),
+          backend.recordingElapsedMs(),
+        ]);
+        if (!active) return;
+        if (ms !== null) setElapsedMs(ms);
+        if (appStatus.activeMeetingId) {
+          const detail = await backend.getMeeting(appStatus.activeMeetingId);
+          if (!active) return;
+          setStatus(detail.meeting.status);
+          if (ms === null) setElapsedMs(detail.meeting.durationMs);
+          if (detail.gaps.length > 0 || detail.meeting.gapCount > 0) {
+            setHasGap(true);
+          }
+        }
+      } catch {
+        // mantém fallback seguro se ainda estiver inicializando
+      }
+    };
+
+    void hydrate();
+
+    const timer = window.setInterval(() => {
       void backend
         .recordingElapsedMs()
         .then((ms) => {
           if (active && ms !== null) setElapsedMs(ms);
         })
         .catch(() => {});
-    };
-
-    syncElapsed();
-    const timer = window.setInterval(syncElapsed, 1000);
+    }, 1000);
 
     void Promise.all([
       backend.onMeetingStatus((m) => {
@@ -83,7 +104,7 @@ export function PillWindow({ backend }: { backend: DesktopBackend }) {
           <button
             type="button"
             aria-label="Retomar gravação"
-            onClick={() => void backend.resumeRecording()}
+            onClick={() => void backend.resumeRecording().catch(() => {})}
             className="rounded-full p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
             <Play className="h-3.5 w-3.5" />
@@ -92,7 +113,7 @@ export function PillWindow({ backend }: { backend: DesktopBackend }) {
           <button
             type="button"
             aria-label="Pausar gravação"
-            onClick={() => void backend.pauseRecording()}
+            onClick={() => void backend.pauseRecording().catch(() => {})}
             className="rounded-full p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
             <Pause className="h-3.5 w-3.5" />
@@ -101,7 +122,7 @@ export function PillWindow({ backend }: { backend: DesktopBackend }) {
         <button
           type="button"
           aria-label="Encerrar gravação"
-          onClick={() => void backend.stopRecording()}
+          onClick={() => void backend.stopRecording().catch(() => {})}
           className="rounded-full bg-[var(--action-primary)] p-1.5 text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)]"
         >
           <Square className="h-3 w-3" />
@@ -109,7 +130,7 @@ export function PillWindow({ backend }: { backend: DesktopBackend }) {
         <button
           type="button"
           aria-label="Abrir janela principal"
-          onClick={() => void backend.focusMain()}
+          onClick={() => void backend.focusMain().catch(() => {})}
           className="rounded-full p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
         >
           <Maximize2 className="h-3.5 w-3.5" />

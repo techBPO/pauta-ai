@@ -385,4 +385,150 @@ describe("Pauta Desktop UI (Spec 002)", () => {
 
     expect(await screen.findByText(/Lacuna/i)).toBeInTheDocument();
   });
+
+  it("restaura sessão ativa e lacunas ao reabrir a janela principal e a pill em estado pausado", async () => {
+    const pausedDetail: MeetingDetailDto = {
+      meeting: {
+        id: "m-active-paused",
+        title: "Sessão em andamento",
+        status: "paused",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-06T12:00:00Z",
+        endedAt: null,
+        durationMs: 300_000,
+        interrupted: false,
+        gapCount: 1,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "seg-prev",
+          startMs: 10_000,
+          endMs: 14_000,
+          text: "Segmento já salvo antes de reabrir.",
+          source: "microphone",
+          final: true,
+        },
+      ],
+      gaps: [
+        {
+          id: "gap-prev",
+          meetingId: "m-active-paused",
+          kind: "device_change",
+          source: "system",
+          startMs: 20_000,
+          durationMs: 140,
+          reason: "fone reconectado",
+        },
+      ],
+    };
+
+    const { backend } = createMockBackend({ ...READY_STATUS, activeMeetingId: "m-active-paused" }, [
+      pausedDetail,
+    ]);
+
+    // 1) Janela principal restaura captura ativa + segmentos + lacunas
+    render(<App backend={backend} />);
+    expect(await screen.findByText("Segmento já salvo antes de reabrir.")).toBeInTheDocument();
+    expect(screen.getByTestId("inline-gap-gap-prev")).toHaveTextContent(/fone reconectado/i);
+    expect(screen.getByRole("button", { name: /Retomar/i })).toBeInTheDocument();
+
+    // 2) Pill hidrata status Pausada e badge Lacuna imediatamente
+    cleanup();
+    window.location.hash = "#/pill";
+    render(<App backend={backend} />);
+    expect(await screen.findByText(/Pausada/i)).toBeInTheDocument();
+    expect(screen.getByText(/Lacuna/i)).toBeInTheDocument();
+  });
+
+  it("exibe erros ao falhar rename ou cópia, reverte título e não confirma cópia", async () => {
+    const user = userEvent.setup();
+    const savedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-err-1",
+        title: "Título original",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-05T13:30:00Z",
+        endedAt: "2026-12-05T14:00:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "s-1",
+          startMs: 1000,
+          endMs: 3000,
+          text: "Texto da reunião",
+          source: "microphone",
+          final: true,
+        },
+      ],
+      gaps: [],
+    };
+
+    const { backend } = createMockBackend(READY_STATUS, [savedMeeting]);
+    backend.renameMeeting = vi.fn(async () => {
+      throw { code: "sqlite_error", message: "falha ao renomear no banco" };
+    });
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async () => {
+          throw new Error("clipboard bloqueado");
+        }),
+      },
+    });
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByText("Título original"));
+
+    const titleInput = await screen.findByLabelText("Título da reunião");
+    await user.clear(titleInput);
+    await user.type(titleInput, "Novo título");
+    titleInput.blur();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/falha ao renomear no banco/i);
+    expect(titleInput).toHaveValue("Título original");
+
+    await user.click(screen.getByRole("button", { name: /Copiar transcrição/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/clipboard bloqueado/i);
+    expect(screen.queryByText(/^Copiado$/i)).not.toBeInTheDocument();
+  });
+
+  it("acompanha mudanças dinâmicas de tema do Windows quando preferência é system", async () => {
+    let matches = false;
+    let changeHandler: (() => void) | null = null;
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({
+        get matches() {
+          return matches;
+        },
+        addEventListener: (_ev: string, fn: () => void) => {
+          changeHandler = fn;
+        },
+        removeEventListener: () => {
+          changeHandler = null;
+        },
+      })),
+    );
+
+    const { backend } = createMockBackend(READY_STATUS);
+    render(<App backend={backend} />);
+    await screen.findByRole("button", { name: /Nova reunião/i });
+
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    matches = true;
+    act(() => {
+      changeHandler?.();
+    });
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    vi.unstubAllGlobals();
+  });
 });

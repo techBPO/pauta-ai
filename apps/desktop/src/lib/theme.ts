@@ -35,3 +35,19 @@ export function applyTheme(pref: ThemePreference): void {
   const isDark = resolveDarkMode(pref);
   document.documentElement.classList.toggle("dark", isDark);
 }
+
+export function subscribeSystemTheme(pref: ThemePreference, onChange: () => void): () => void {
+  if (
+    pref !== "system" ||
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return () => {};
+  }
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  if (typeof mq.addEventListener === "function") {
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }
+  return () => {};
+}

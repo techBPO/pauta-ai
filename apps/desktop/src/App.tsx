@@ -1,6 +1,6 @@
 import type { CaptureGap, TranscriptSegment } from "@pauta/shared";
 import { Mic, Plus } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActiveCaptureView } from "./components/ActiveCaptureView.tsx";
 import { MeetingDetailView } from "./components/MeetingDetailView.tsx";
 import { OnboardingWizard } from "./components/OnboardingWizard.tsx";
@@ -23,10 +23,30 @@ import {
   applyTheme,
   loadThemePreference,
   saveThemePreference,
+  subscribeSystemTheme,
   type ThemePreference,
 } from "./lib/theme.ts";
 
 type ViewState = { kind: "empty" } | { kind: "capture" } | { kind: "detail"; meetingId: string };
+
+function mergeGaps(existing: CaptureGap[], incoming: CaptureGap[]): CaptureGap[] {
+  const byId = new Map(existing.map((g) => [g.id, g]));
+  for (const gap of incoming) {
+    byId.set(gap.id, gap);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.startMs - b.startMs);
+}
+
+function mergeSegments(
+  existing: TranscriptSegment[],
+  incoming: TranscriptSegment[],
+): TranscriptSegment[] {
+  const byId = new Map(existing.map((s) => [s.id, s]));
+  for (const seg of incoming) {
+    byId.set(seg.id, seg);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.startMs - b.startMs);
+}
 
 export function App({ backend: injectedBackend }: { backend?: DesktopBackend } = {}) {
   const backend = useMemo(() => injectedBackend ?? createTauriBackend(), [injectedBackend]);
@@ -42,7 +62,10 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const [meetings, setMeetings] = useState<MeetingDto[]>([]);
   const [view, setView] = useState<ViewState>({ kind: "empty" });
   const [selectedDetail, setSelectedDetail] = useState<MeetingDetailDto | null>(null);
+  const [globalError, setGlobalError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [verifyingModel, setVerifyingModel] = useState(false);
 
   // Estado da captura ativa
   const [draftTitle, setDraftTitle] = useState("");
@@ -57,9 +80,18 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Ref estável para evitar recriar listeners e perder lacunas/segmentos durante transições
+  const activeMeetingIdRef = useRef<string | null>(null);
+  const startingCaptureRef = useRef(false);
+
+  useEffect(() => {
+    activeMeetingIdRef.current = activeMeeting?.id ?? null;
+  }, [activeMeeting]);
+
   useEffect(() => {
     applyTheme(theme);
     saveThemePreference(theme);
+    return subscribeSystemTheme(theme, () => applyTheme(theme));
   }, [theme]);
 
   const refreshMeetings = useCallback(async () => {
@@ -67,12 +99,13 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setMeetings(list);
   }, [backend]);
 
+  // Hidratação inicial (incluindo restauração de sessão ativa ao reabrir a janela)
   useEffect(() => {
     if (isPillRoute) return;
     let active = true;
 
     void Promise.all([backend.getAppStatus(), backend.listMeetings(), backend.listMicrophones()])
-      .then(([status, list, mics]) => {
+      .then(async ([status, list, mics]) => {
         if (!active) return;
         setAppStatus(status);
         setOnboardingDone(status.consentAccepted && status.model.status === "ready");
@@ -82,14 +115,35 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         setMode(status.transcriptionMode);
         setMeetings(list);
         setDevices(mics);
+
+        if (status.activeMeetingId) {
+          activeMeetingIdRef.current = status.activeMeetingId;
+          try {
+            const [detail, ms] = await Promise.all([
+              backend.getMeeting(status.activeMeetingId),
+              backend.recordingElapsedMs(),
+            ]);
+            if (!active) return;
+            setActiveMeeting(detail.meeting);
+            setLiveSegments((prev) => mergeSegments(prev, detail.segments));
+            setLiveGaps((prev) => mergeGaps(prev, detail.gaps));
+            setElapsedMs(ms ?? detail.meeting.durationMs);
+            setView({ kind: "capture" });
+          } catch (err) {
+            if (active) setGlobalError(extractErrorMessage(err));
+          }
+        }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (active) setGlobalError(extractErrorMessage(err));
+      });
 
     return () => {
       active = false;
     };
   }, [backend, isPillRoute]);
 
+  // Listeners estáveis (montados uma única vez para nunca perder eventos INV-03)
   useEffect(() => {
     if (isPillRoute) return;
     let active = true;
@@ -115,33 +169,36 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
           const exists = prev.some((m) => m.id === meeting.id);
           return exists ? prev.map((m) => (m.id === meeting.id ? meeting : m)) : [meeting, ...prev];
         });
-        setActiveMeeting((prev) => (prev && prev.id === meeting.id ? meeting : prev));
-        if (meeting.status === "transcribed") {
-          void backend.getMeeting(meeting.id).then((detail) => {
-            if (!active) return;
-            setSelectedDetail(detail);
-            setView({ kind: "detail", meetingId: meeting.id });
-          });
+        if (activeMeetingIdRef.current === meeting.id || startingCaptureRef.current) {
+          activeMeetingIdRef.current = meeting.id;
+          setActiveMeeting(meeting);
+        }
+        if (meeting.status === "transcribed" && activeMeetingIdRef.current === meeting.id) {
+          void backend
+            .getMeeting(meeting.id)
+            .then((detail) => {
+              if (!active) return;
+              setSelectedDetail(detail);
+              setView({ kind: "detail", meetingId: meeting.id });
+            })
+            .catch((err) => {
+              if (active) setGlobalError(extractErrorMessage(err));
+            });
         }
       }),
       backend.onTranscriptSegments(({ meetingId, segments }) => {
         if (!active) return;
-        setLiveSegments((prev) => {
-          if (activeMeeting && activeMeeting.id !== meetingId) return prev;
-          const byId = new Map(prev.map((s) => [s.id, s]));
-          for (const seg of segments) {
-            byId.set(seg.id, seg);
-          }
-          return Array.from(byId.values()).sort((a, b) => a.startMs - b.startMs);
-        });
+        const currentId = activeMeetingIdRef.current;
+        if (currentId !== null && currentId !== meetingId) return;
+        if (currentId === null && !startingCaptureRef.current) return;
+        setLiveSegments((prev) => mergeSegments(prev, segments));
       }),
       backend.onCaptureGap(({ meetingId, gap }) => {
         if (!active) return;
-        setLiveGaps((prev) => {
-          if (activeMeeting && activeMeeting.id !== meetingId) return prev;
-          if (prev.some((g) => g.id === gap.id)) return prev;
-          return [...prev, gap];
-        });
+        const currentId = activeMeetingIdRef.current;
+        if (currentId !== null && currentId !== meetingId) return;
+        if (currentId === null && !startingCaptureRef.current) return;
+        setLiveGaps((prev) => mergeGaps(prev, [gap]));
       }),
       backend.onCaptureLevel(({ source, level }) => {
         if (!active) return;
@@ -160,7 +217,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       active = false;
       for (const fn of unlisteners) fn();
     };
-  }, [activeMeeting, backend, isPillRoute]);
+  }, [backend, isPillRoute]);
 
   useEffect(() => {
     if (activeMeeting?.status !== "recording") return;
@@ -186,7 +243,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   if (!appStatus) {
     return (
       <div className="flex h-full items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--text-muted)]">
-        Carregando Pauta…
+        {globalError ?? "Carregando Pauta…"}
       </div>
     );
   }
@@ -208,46 +265,66 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const handleOpenNewMeeting = () => {
     setDraftTitle("");
     setActiveMeeting(null);
+    activeMeetingIdRef.current = null;
     setLiveSegments([]);
     setLiveGaps([]);
     setElapsedMs(0);
     setCaptureError(null);
+    setGlobalError(null);
     setView({ kind: "capture" });
   };
 
   const handleSelectMeeting = async (id: string) => {
+    setGlobalError(null);
     if (activeMeeting && activeMeeting.id === id && activeMeeting.status !== "transcribed") {
       setView({ kind: "capture" });
       return;
     }
-    const detail = await backend.getMeeting(id);
-    setSelectedDetail(detail);
-    setView({ kind: "detail", meetingId: id });
+    try {
+      const detail = await backend.getMeeting(id);
+      setSelectedDetail(detail);
+      setView({ kind: "detail", meetingId: id });
+    } catch (err) {
+      setGlobalError(extractErrorMessage(err));
+    }
   };
 
   const handleStartRecording = async () => {
     setBusy(true);
     setCaptureError(null);
+    setGlobalError(null);
+    // Limpa estado antes de iniciar para não descartar eventos emitidos durante startRecording
+    setLiveSegments([]);
+    setLiveGaps([]);
+    setElapsedMs(0);
+    startingCaptureRef.current = true;
     try {
       const m = await backend.startRecording({
         title: draftTitle.trim() || undefined,
         microphoneId: selectedMicId || undefined,
         mode,
       });
+      activeMeetingIdRef.current = m.id;
       setActiveMeeting(m);
-      setLiveSegments([]);
-      setLiveGaps([]);
-      setElapsedMs(0);
+      try {
+        const detail = await backend.getMeeting(m.id);
+        setLiveSegments((prev) => mergeSegments(prev, detail.segments));
+        setLiveGaps((prev) => mergeGaps(prev, detail.gaps));
+      } catch {
+        // se ainda não houver detalhe adicional, segue com os eventos em tempo real
+      }
       await refreshMeetings();
     } catch (err) {
       setCaptureError(extractErrorMessage(err));
     } finally {
+      startingCaptureRef.current = false;
       setBusy(false);
     }
   };
 
   const handlePause = async () => {
     setBusy(true);
+    setCaptureError(null);
     try {
       setActiveMeeting(await backend.pauseRecording());
     } catch (err) {
@@ -259,6 +336,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   const handleResume = async () => {
     setBusy(true);
+    setCaptureError(null);
     try {
       setActiveMeeting(await backend.resumeRecording());
     } catch (err) {
@@ -270,6 +348,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   const handleStop = async () => {
     setBusy(true);
+    setCaptureError(null);
     try {
       setActiveMeeting(await backend.stopRecording());
     } catch (err) {
@@ -309,6 +388,19 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     }
   };
 
+  const handleVerifyModelFromSettings = async () => {
+    setVerifyingModel(true);
+    setSettingsError(null);
+    try {
+      const info = await backend.verifyModel();
+      setAppStatus((prev) => (prev ? { ...prev, model: info } : prev));
+    } catch (err) {
+      setSettingsError(extractErrorMessage(err));
+    } finally {
+      setVerifyingModel(false);
+    }
+  };
+
   const isRecording = activeMeeting?.status === "recording";
 
   return (
@@ -332,10 +424,22 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         model={appStatus.model}
         onNewMeeting={handleOpenNewMeeting}
         onSelectMeeting={(id) => void handleSelectMeeting(id)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsError(null);
+          setSettingsOpen(true);
+        }}
       />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {globalError && (
+          <div
+            role="alert"
+            className="border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-2.5 text-xs text-[var(--danger)]"
+          >
+            {globalError}
+          </div>
+        )}
+
         {view.kind === "capture" ? (
           <ActiveCaptureView
             meeting={activeMeeting}
@@ -345,12 +449,16 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             selectedMicId={selectedMicId}
             onSelectMic={(id) => {
               setSelectedMicId(id);
-              void backend.setMicrophone(id);
+              void backend
+                .setMicrophone(id)
+                .catch((err) => setCaptureError(extractErrorMessage(err)));
             }}
             mode={mode}
             onModeChange={(next) => {
               setMode(next);
-              void backend.setTranscriptionMode(next);
+              void backend
+                .setTranscriptionMode(next)
+                .catch((err) => setCaptureError(extractErrorMessage(err)));
             }}
             elapsedMs={elapsedMs}
             micLevelDbfs={micLevelDbfs}
@@ -405,17 +513,21 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         mode={mode}
         theme={theme}
         model={appStatus.model}
+        errorMessage={settingsError}
+        verifying={verifyingModel}
         onSelectMic={(id) => {
           setSelectedMicId(id);
-          void backend.setMicrophone(id);
+          void backend.setMicrophone(id).catch((err) => setSettingsError(extractErrorMessage(err)));
         }}
         onModeChange={(next) => {
           setMode(next);
-          void backend.setTranscriptionMode(next);
+          void backend
+            .setTranscriptionMode(next)
+            .catch((err) => setSettingsError(extractErrorMessage(err)));
         }}
         onThemeChange={setTheme}
         onVerifyModel={() => {
-          void backend.verifyModel();
+          void handleVerifyModelFromSettings();
         }}
         onClose={() => setSettingsOpen(false)}
       />
