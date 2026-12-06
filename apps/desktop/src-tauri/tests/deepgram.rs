@@ -156,6 +156,25 @@ fn url_oficial_e_parametros_obrigatorios() {
         bad_host.build_listen_url(),
         Err(DeepgramError::InvalidEndpoint)
     );
+
+    // Regressão: bypass via userinfo (`@`) apontando para host externo deve ser rejeitado.
+    for bypass in [
+        "ws://127.0.0.1:80@evil.example/v1/listen",
+        "ws://localhost:80@evil.example/v1/listen",
+        "ws://127.0.0.1.evil.example:8080/v1/listen",
+        "wss://127.0.0.1:8080/v1/listen",
+        "ws://127.0.0.1/v1/listen",
+    ] {
+        let cfg = DeepgramConfig {
+            endpoint_override: Some(bypass.into()),
+            ..DeepgramConfig::default()
+        };
+        assert_eq!(
+            cfg.build_listen_url(),
+            Err(DeepgramError::InvalidEndpoint),
+            "endpoint malicioso aceito: {bypass}"
+        );
+    }
 }
 
 #[test]
@@ -573,7 +592,141 @@ fn estouro_de_buffer_emite_lacuna_network_drop_inv03() {
     assert_eq!(detail.gaps[0].kind, CaptureGapKind::NetworkDrop);
 }
 
+#[test]
+fn canal_silencioso_nao_trava_confirmacao_nem_gera_network_drop_falso() {
+    // Apenas o canal 0 recebe finais; o canal 1 permanece calado.
+    let mut assembler = TranscriptAssembler::new(2, false);
+    let mut buf = ReconnectBuffer::new(2, (FRAME_SAMPLES * 3) as u64);
+
+    for i in 0..10u64 {
+        let frame = PcmFrame {
+            start_sample: i * FRAME_SAMPLES as u64,
+            samples: vec![0i16; FRAME_SAMPLES * 2],
+        };
+        let dropped = buf.push(frame);
+        assert_eq!(
+            dropped, None,
+            "canal calado não deve causar estouro/network_drop falso no quadro {i}"
+        );
+        let _ = buf.next_to_send();
+        let start_s = (i * 50) as f64 / 1000.0;
+        let json = format!(
+            r#"{{"type":"Results","channel_index":[0,2],"start":{start_s},"duration":0.05,"is_final":true,"channel":{{"alternatives":[{{"transcript":"ok","words":[{{"word":"ok","start":{start_s},"end":{end_s}}}]}}]}}}}"#,
+            end_s = start_s + 0.05
+        );
+        let _ = assembler.ingest_json(&json, 0);
+        buf.confirm_ms(assembler.confirmed_frontier_ms());
+    }
+    assert!(assembler.confirmed_frontier_ms() >= 450);
+}
+
+#[test]
+fn eof_apos_close_stream_sem_metadata_falha_transcricao() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (addr, server_task) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(t) = msg
+                    && t.contains("CloseStream")
+                {
+                    // Fecha abruptamente sem enviar `Metadata`.
+                    drop(ws);
+                    break;
+                }
+            }
+        });
+        (addr, task)
+    });
+
+    struct NoopCb;
+    impl pauta_desktop::stt::deepgram::DeepgramCallbacks for NoopCb {
+        fn on_final(&mut self, _seg: TranscriptSegment) -> Result<(), FailureStage> {
+            Ok(())
+        }
+        fn on_partial(&mut self, _seg: TranscriptSegment) {}
+        fn on_gap(&mut self, _gap: CaptureGap) -> Result<(), FailureStage> {
+            Ok(())
+        }
+        fn on_reconnecting(&mut self, _r: bool) {}
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<StreamAudioChunk>();
+    tx.send(StreamAudioChunk {
+        source: AudioSource::Microphone,
+        start_sample: 0,
+        samples: vec![0.1; FRAME_SAMPLES],
+    })
+    .unwrap();
+    drop(tx);
+
+    let cfg = DeepgramConfig {
+        endpoint_override: Some(format!("ws://{addr}/v1/listen")),
+        close_timeout_ms: 500,
+        ..DeepgramConfig::default()
+    };
+    let sink = MemoryLogSink::new();
+    let logger = Logger::new(sink);
+
+    let outcome = run_deepgram_stream(
+        &cfg,
+        &ApiKey::parse("dg_close_test_key").unwrap(),
+        rx,
+        &mut NoopCb,
+        &logger,
+    );
+    rt.block_on(server_task).unwrap();
+
+    assert_eq!(outcome.failure, Some(FailureStage::Transcription));
+}
+
 proptest! {
+    /// Propriedade de segurança: qualquer `endpoint_override` com `@` ou host não loopback
+    /// é sempre rejeitado.
+    #[test]
+    fn endpoint_override_rejeita_hosts_externos_e_userinfo(
+        host in "[a-z]{3,12}\\.[a-z]{2,6}",
+        port in 1u16..65535,
+    ) {
+        let urls = [
+            format!("ws://127.0.0.1:{port}@{host}/v1/listen"),
+            format!("ws://localhost:{port}@{host}/v1/listen"),
+            format!("ws://{host}:{port}/v1/listen"),
+            format!("wss://{host}:{port}/v1/listen"),
+        ];
+        for url in urls {
+            let cfg = DeepgramConfig {
+                endpoint_override: Some(url),
+                ..DeepgramConfig::default()
+            };
+            prop_assert_eq!(cfg.build_listen_url(), Err(DeepgramError::InvalidEndpoint));
+        }
+    }
+
+    /// Propriedade INV-03: se apenas um canal recebe finais, `confirmed_frontier_ms`
+    /// acompanha esse canal sem ficar preso em zero.
+    #[test]
+    fn canal_ativo_unico_avanca_fronteira_de_confirmacao(
+        active_ch in 0usize..2,
+        end_ms in 50u64..10_000,
+    ) {
+        let mut assembler = TranscriptAssembler::new(2, false);
+        let dur_s = end_ms as f64 / 1000.0;
+        let json = format!(
+            r#"{{"type":"Results","channel_index":[{active_ch},2],"start":0.0,"duration":{dur_s},"is_final":true,"channel":{{"alternatives":[{{"transcript":"ok","words":[]}}]}}}}"#
+        );
+        let _ = assembler.ingest_json(&json, 0);
+        prop_assert!(assembler.confirmed_frontier_ms() >= end_ms.saturating_sub(1));
+    }
     /// INV-02: para qualquer sequência de resultados finais e offsets de reconexão,
     /// os segmentos emitidos em cada canal são sempre monotônicos e sem sobreposição.
     #[test]

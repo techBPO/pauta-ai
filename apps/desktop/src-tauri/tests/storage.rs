@@ -362,3 +362,101 @@ fn migration_v2_persiste_provedor_duracao_faturavel_speaker_e_network_drop() {
     assert_eq!(detail.gaps.len(), 1);
     assert_eq!(detail.gaps[0].kind, CaptureGapKind::NetworkDrop);
 }
+
+#[test]
+fn migracao_de_banco_v1_preserva_dados_e_integridade_fk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-v1.sqlite3");
+
+    // Cria banco manualmente no schema v1 (exatamente como no marco 002) com dados reais.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE meetings (
+                id            TEXT PRIMARY KEY NOT NULL,
+                title         TEXT NOT NULL DEFAULT '',
+                status        TEXT NOT NULL CHECK (status IN ('draft','recording','paused','finalizing','transcribed','failed')),
+                failed_stage  TEXT CHECK (failed_stage IN ('capture','transcription','finalization','persistence')),
+                mode          TEXT NOT NULL CHECK (mode IN ('live','post-meeting')),
+                started_at_ms INTEGER NOT NULL,
+                ended_at_ms   INTEGER,
+                duration_ms   INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+                interrupted   INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                CHECK ((status = 'failed') = (failed_stage IS NOT NULL))
+            );
+            CREATE TABLE transcript_segments (
+                id         TEXT PRIMARY KEY NOT NULL,
+                meeting_id TEXT NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
+                source     TEXT NOT NULL CHECK (source IN ('microphone','system')),
+                start_ms   INTEGER NOT NULL CHECK (start_ms >= 0),
+                end_ms     INTEGER NOT NULL,
+                text       TEXT NOT NULL,
+                CHECK (start_ms <= end_ms)
+            );
+            CREATE TABLE capture_gaps (
+                id          TEXT PRIMARY KEY NOT NULL,
+                meeting_id  TEXT NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
+                kind        TEXT NOT NULL CHECK (kind IN ('discontinuity','timestamp_error','device_change','stream_drop')),
+                source      TEXT NOT NULL CHECK (source IN ('microphone','system')),
+                start_ms    INTEGER NOT NULL CHECK (start_ms >= 0),
+                duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+                reason      TEXT NOT NULL
+            );
+            CREATE TABLE app_settings (
+                key   TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            );
+            INSERT INTO meetings (id, title, status, mode, started_at_ms, duration_ms, updated_at_ms)
+                VALUES ('m-v1', 'Legado 002', 'transcribed', 'live', 1000, 5000, 6000);
+            INSERT INTO transcript_segments (id, meeting_id, source, start_ms, end_ms, text)
+                VALUES ('s-v1', 'm-v1', 'microphone', 100, 900, 'Texto legado');
+            INSERT INTO capture_gaps (id, meeting_id, kind, source, start_ms, duration_ms, reason)
+                VALUES ('g-v1', 'm-v1', 'stream_drop', 'system', 1000, 200, 'drop');
+            PRAGMA user_version = 1;
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Abre com Storage (dispara migration v1 -> v2).
+    let mut s = Storage::open(&db_path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 2);
+
+    let detail = s.meeting_detail("m-v1").unwrap().unwrap();
+    assert_eq!(detail.meeting.title, "Legado 002");
+    assert_eq!(detail.meeting.stt_provider, SttProvider::LocalWhisper);
+    assert_eq!(detail.meeting.billable_duration_ms, 0);
+    assert_eq!(detail.segments.len(), 1);
+    assert_eq!(detail.segments[0].text, "Texto legado");
+    assert_eq!(detail.segments[0].speaker_id, None);
+    assert_eq!(detail.gaps.len(), 1);
+    assert_eq!(detail.gaps[0].kind, CaptureGapKind::StreamDrop);
+
+    // Agora aceita gravar lacuna `network_drop` na reunião migrada.
+    s.save_gap(
+        "m-v1",
+        &CaptureGap {
+            id: "g-v2".into(),
+            kind: CaptureGapKind::NetworkDrop,
+            source: AudioSource::System,
+            start_ms: 2000,
+            duration_ms: 500,
+            reason: "reconnect_buffer_overflow".into(),
+        },
+    )
+    .unwrap();
+    drop(s);
+
+    // Verifica integridade referencial no SQLite.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+    let violations: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(violations.is_empty(), "violações de FK: {violations:?}");
+}

@@ -163,6 +163,25 @@ fn percent_encode(v: &str) -> String {
         .collect()
 }
 
+fn validate_local_endpoint(raw: &str) -> Result<&str, DeepgramError> {
+    let uri: tokio_tungstenite::tungstenite::http::Uri =
+        raw.parse().map_err(|_| DeepgramError::InvalidEndpoint)?;
+    if uri.scheme_str() != Some("ws") {
+        return Err(DeepgramError::InvalidEndpoint);
+    }
+    let authority = uri.authority().ok_or(DeepgramError::InvalidEndpoint)?;
+    if authority.as_str().contains('@') {
+        return Err(DeepgramError::InvalidEndpoint);
+    }
+    if !matches!(authority.host(), "127.0.0.1" | "localhost") {
+        return Err(DeepgramError::InvalidEndpoint);
+    }
+    if authority.port_u16().is_none() || uri.query().is_some() {
+        return Err(DeepgramError::InvalidEndpoint);
+    }
+    Ok(raw)
+}
+
 impl DeepgramConfig {
     pub fn channels(&self) -> u16 {
         if self.multichannel { 2 } else { 1 }
@@ -176,12 +195,7 @@ impl DeepgramConfig {
             return Err(DeepgramError::InvalidConfig);
         }
         let base = match &self.endpoint_override {
-            Some(url) => {
-                if !url.starts_with("ws://127.0.0.1:") && !url.starts_with("ws://localhost:") {
-                    return Err(DeepgramError::InvalidEndpoint);
-                }
-                url.as_str()
-            }
+            Some(url) => validate_local_endpoint(url)?,
             None => match self.region {
                 DeepgramRegion::Us => URL_US,
                 DeepgramRegion::Eu => URL_EU,
@@ -564,6 +578,7 @@ pub struct TranscriptAssembler {
     channels: usize,
     diarize: bool,
     frontier_ms: Vec<u64>,
+    seen_channel: Vec<bool>,
 }
 
 impl TranscriptAssembler {
@@ -573,7 +588,19 @@ impl TranscriptAssembler {
             channels: ch,
             diarize,
             frontier_ms: vec![0; ch],
+            seen_channel: vec![false; ch],
         }
+    }
+
+    /// Menor fronteira entre os canais que já reportaram finais (evita que um canal
+    /// silencioso prenda a confirmação em zero e cause `network_drop` falso).
+    pub fn confirmed_frontier_ms(&self) -> u64 {
+        self.frontier_ms
+            .iter()
+            .zip(self.seen_channel.iter())
+            .filter_map(|(&f, &seen)| seen.then_some(f))
+            .min()
+            .unwrap_or(0)
     }
 
     pub fn min_frontier_ms(&self) -> u64 {
@@ -651,6 +678,7 @@ impl TranscriptAssembler {
 
         // Resultado final: avança a fronteira monotônica mesmo em silêncio.
         let prev_frontier = self.frontier_ms[ch];
+        self.seen_channel[ch] = true;
         self.frontier_ms[ch] = prev_frontier.max(abs_end);
 
         let alt = alt?;
@@ -1019,6 +1047,7 @@ async fn run_async(
         let mut last_send = Instant::now();
         let mut last_frame_sent = Instant::now() - min_frame_interval;
         let mut close_sent = false;
+        let mut received_metadata_after_close = false;
         let mut close_deadline: Option<Instant> = None;
         let mut dropped = false;
 
@@ -1092,6 +1121,7 @@ async fn run_async(
                     let s = txt.as_str();
                     if let Ok(ServerMessage::Metadata) = serde_json::from_str::<ServerMessage>(s) {
                         if close_sent {
+                            received_metadata_after_close = true;
                             let _ = ws.close(None).await;
                             break;
                         }
@@ -1109,10 +1139,10 @@ async fn run_async(
                                 if let Err(stage) = callbacks.on_final(seg) {
                                     failure.get_or_insert(stage);
                                 }
-                                buffer.confirm_ms(assembler.min_frontier_ms());
                             }
                         }
                     }
+                    buffer.confirm_ms(assembler.confirmed_frontier_ms());
                 }
                 Ok(Some(Ok(Message::Close(_)))) => {
                     if !close_sent {
@@ -1122,6 +1152,12 @@ async fn run_async(
                 }
                 Ok(Some(Ok(_))) => {}
             }
+        }
+
+        if close_sent && !received_metadata_after_close {
+            logger.error("deepgram.incomplete_close", &[]);
+            failure.get_or_insert(FailureStage::Transcription);
+            break;
         }
 
         if dropped {

@@ -201,14 +201,16 @@ impl SecretStore for WindowsCredentialStore {
             let res = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
                 Ok(None)
             } else {
-                let slice = std::slice::from_raw_parts(
-                    cred.CredentialBlob,
-                    cred.CredentialBlobSize as usize,
-                );
-                match std::str::from_utf8(slice) {
+                let len = cred.CredentialBlobSize as usize;
+                let slice = std::slice::from_raw_parts(cred.CredentialBlob, len);
+                let parsed = match std::str::from_utf8(slice) {
                     Ok(s) => ApiKey::parse(s).map(Some),
                     Err(_) => Err(SecretError::VaultUnavailable),
+                };
+                for i in 0..len {
+                    std::ptr::write_volatile(cred.CredentialBlob.add(i), 0);
                 }
+                parsed
             };
             CredFree(cred_ptr.cast());
             res

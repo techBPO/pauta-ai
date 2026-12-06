@@ -410,8 +410,15 @@ fn set_deepgram_diarize(state: State<'_, AppState>, enabled: bool) -> CmdResult<
 }
 
 #[tauri::command]
-fn set_deepgram_api_key(state: State<'_, AppState>, api_key: String) -> CmdResult<()> {
-    state.secrets.set_deepgram_api_key(&api_key)?;
+fn set_deepgram_api_key(state: State<'_, AppState>, mut api_key: String) -> CmdResult<()> {
+    let res = state.secrets.set_deepgram_api_key(&api_key);
+    unsafe {
+        for b in api_key.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    api_key.clear();
+    res?;
     state.logger.info("settings.deepgram_key_saved", &[]);
     Ok(())
 }
