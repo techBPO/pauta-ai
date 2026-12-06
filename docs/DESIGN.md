@@ -28,14 +28,14 @@ Guia visual e de componentes do **Pauta** para o app desktop (Windows, Tauri + R
 **Símbolo adotado:** **Pauta + ponto** — 3 linhas horizontais de pauta/agenda combinadas a 1 ponto de gravação no canto superior direito. Geométrico, monocromático em repouso e legível em `16×16` (bandeja do Windows).
 
 - **Em repouso:** todas as formas em `currentColor`.
-- **Gravando (header, pill flutuante e tray):** o ponto superior direito acende em `--danger` (`#C93B2B` no claro / `#E56353` no escuro).
-- **Ícone do app (`.ico` Windows):** squircle `#1C1B18` com linhas `#FAF9F6` e ponto `#E56353`.
+- **Gravando (header, pill flutuante e tray):** o ponto superior direito acende em `--danger` (`#B32D1E` no claro / `#E56353` no escuro).
+- **Ícone do app (`.ico` Windows):** squircle `#1C1B18` com linhas `#FAF9F5` e ponto `#E56353`.
 
 ```svg
 <!-- Ícone 24x24 (base para 16px, 32px e header) -->
 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
   <rect x="3" y="5.5" width="12" height="2.2" rx="1.1" fill="currentColor" />
-  <circle cx="19" cy="6.6" r="2.2" fill="#C93B2B" />
+  <circle cx="19" cy="6.6" r="2.2" fill="#B32D1E" />
   <rect x="3" y="10.9" width="18" height="2.2" rx="1.1" fill="currentColor" />
   <rect x="3" y="16.3" width="14" height="2.2" rx="1.1" fill="currentColor" />
 </svg>
@@ -53,27 +53,27 @@ Contraste mínimo **WCAG AA** (`≥ 4.5:1` para texto normal, `≥ 3:1` para íc
 ### Neutros quentes e ação principal (Carvão / Tinta)
 | Token | Light | Dark | Uso |
 |---|---|---|---|
-| `--bg-canvas` | `#FAF9F6` | `#141413` | Fundo principal da área de conteúdo |
-| `--bg-surface` | `#FFFFFF` | `#1C1B19` | Cards, sidebar, pill flutuante, painéis |
-| `--bg-subtle` | `#F3F1EC` | `#252420` | Hover de lista, tag `Remoto`, inputs |
-| `--border-subtle` | `#E6E2DA` | `#2E2C27` | Divisores, bordas de sidebar, cards e painéis |
-| `--border-strong` | `#D2CCC0` | `#3F3C35` | Bordas de inputs, tag `Você`, foco secundário |
+| `--bg-canvas` | `#FAF9F5` | `#141311` | Fundo principal da área de conteúdo |
+| `--bg-surface` | `#FFFFFF` | `#1C1B18` | Cards, sidebar, pill flutuante, painéis |
+| `--bg-subtle` | `#F0EEE7` | `#25241F` | Hover de lista, tag `Remoto`, inputs |
+| `--border-subtle` | `#E5E2D9` | `#2E2C27` | Divisores, bordas de sidebar, cards e painéis |
+| `--border-strong` | `#928D80` | `#706C62` | Bordas de controles/inputs (≥ 3:1 WCAG), tag `Você`, foco |
 | `--text-primary` | `#1C1B18` | `#F4F2EC` | Títulos, transcrição final, labels ativos |
-| `--text-secondary` | `#5C5850` | `#B5AFA4` | Metadados, subtítulos, origem `Remoto` |
-| `--text-muted` | `#8A8478` | `#7E786E` | Timestamps, placeholders, texto parcial |
+| `--text-secondary` | `#5C5950` | `#B5B1A6` | Metadados, subtítulos, origem `Remoto` |
+| `--text-muted` | `#68645B` | `#9E9A8F` | Timestamps, placeholders, texto parcial (≥ 4,5:1 WCAG) |
 | `--action-primary` | `#1C1B18` | `#F4F2EC` | CTA principal (Nova reunião, Avançar, Encerrar) |
-| `--action-primary-hover` | `#33312C` | `#DFDCD3` | Hover do CTA principal |
-| `--action-primary-fg` | `#FAF9F6` | `#141413` | Texto sobre `--action-primary` |
+| `--action-primary-hover` | `#34322D` | `#DFDCD3` | Hover do CTA principal |
+| `--action-primary-fg` | `#FAF9F5` | `#141311` | Texto sobre `--action-primary` |
 
 ### Semânticas (estritas)
 | Estado | Token | Light | Dark | Uso |
 |---|---|---|---|---|
-| Gravando / Erro | `--danger` | `#C93B2B` | `#E56353` | Ponto de gravação ativa, botão destrutivo, status `Falha` |
-| Gravando / Erro (fundo) | `--danger-tint` | `#FDF0EE` | `#2E1917` | Pill "Gravando", banner de erro |
-| Lacuna (INV-03) / Pausa | `--warning` | `#B4690E` | `#E09A3E` | Banner/marcador de lacuna, alerta na pill, status `Pausada` |
-| Lacuna / Pausa (fundo) | `--warning-tint` | `#FDF6EA` | `#2B2113` | Fundo de alerta de lacuna e estado pausado |
+| Gravando / Erro | `--danger` | `#B32D1E` | `#E56353` | Ponto de gravação ativa, botão destrutivo, status `Falha` (≥ 4,5:1 WCAG) |
+| Gravando / Erro (fundo) | `--danger-tint` | `#F8E6E3` | `#3A1D19` | Pill "Gravando", banner de erro |
+| Lacuna (INV-03) / Pausa | `--warning` | `#8C4E07` | `#E5A246` | Banner/marcador de lacuna, alerta na pill, status `Pausada` (≥ 4,5:1 WCAG) |
+| Lacuna / Pausa (fundo) | `--warning-tint` | `#F6EAD5` | `#35260F` | Fundo de alerta de lacuna e estado pausado |
 | Sucesso / Verificado | `--success` | `#1F5E43` | `#4FA882` | SHA-256 verificado, modelo pronto, feedback "Copiado" |
-| Sucesso (fundo) | `--success-tint` | `#EAF3EE` | `#182B22` | Badge discreto "Modelo pronto / Offline" |
+| Sucesso (fundo) | `--success-tint` | `#E1EFE8` | `#14281F` | Badge discreto "Modelo pronto / Offline" |
 
 ### Separação de interlocutores na transcrição (feed editorial linear)
 - **`Você` (microfone):** tag discreta em tinta suave (`background: #ECEAE3` / dark `#2C2A25`, `border: 1px solid var(--border-strong)`, texto `--text-primary`).
@@ -121,30 +121,26 @@ Contraste mínimo **WCAG AA** (`≥ 4.5:1` para texto normal, `≥ 3:1` para íc
 
 ```css
 :root {
-  --bg-canvas: #faf9f6;
+  --bg-canvas: #faf9f5;
   --bg-surface: #ffffff;
-  --bg-subtle: #f3f1ec;
-  --border-subtle: #e6e2da;
-  --border-strong: #d2ccc0;
+  --bg-subtle: #f0eee7;
+  --border-subtle: #e5e2d9;
+  --border-strong: #928d80;
 
   --text-primary: #1c1b18;
-  --text-secondary: #5c5850;
-  --text-muted: #8a8478;
+  --text-secondary: #5c5950;
+  --text-muted: #68645b;
 
   --action-primary: #1c1b18;
-  --action-primary-hover: #33312c;
-  --action-primary-fg: #faf9f6;
+  --action-primary-hover: #34322d;
+  --action-primary-fg: #faf9f5;
 
-  --speaker-you-bg: #eceae3;
-  --speaker-you-border: #d2ccc0;
-  --speaker-remote-bg: #f3f1ec;
-
-  --danger: #c93b2b;
-  --danger-tint: #fdf0ee;
-  --warning: #b4690e;
-  --warning-tint: #fdf6ea;
+  --danger: #b32d1e;
+  --danger-tint: #f8e6e3;
+  --warning: #8c4e07;
+  --warning-tint: #f6ead5;
   --success: #1f5e43;
-  --success-tint: #eaf3ee;
+  --success-tint: #e1efe8;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -152,30 +148,26 @@ Contraste mínimo **WCAG AA** (`≥ 4.5:1` para texto normal, `≥ 3:1` para íc
 }
 
 .dark {
-  --bg-canvas: #141413;
-  --bg-surface: #1c1b19;
-  --bg-subtle: #252420;
+  --bg-canvas: #141311;
+  --bg-surface: #1c1b18;
+  --bg-subtle: #25241f;
   --border-subtle: #2e2c27;
-  --border-strong: #3f3c35;
+  --border-strong: #706c62;
 
   --text-primary: #f4f2ec;
-  --text-secondary: #b5afa4;
-  --text-muted: #7e786e;
+  --text-secondary: #b5b1a6;
+  --text-muted: #9e9a8f;
 
   --action-primary: #f4f2ec;
   --action-primary-hover: #dfdcd3;
-  --action-primary-fg: #141413;
-
-  --speaker-you-bg: #2c2a25;
-  --speaker-you-border: #3f3c35;
-  --speaker-remote-bg: #252420;
+  --action-primary-fg: #141311;
 
   --danger: #e56353;
-  --danger-tint: #2e1917;
-  --warning: #e09a3e;
-  --warning-tint: #2b2113;
+  --danger-tint: #3a1d19;
+  --warning: #e5a246;
+  --warning-tint: #35260f;
   --success: #4fa882;
-  --success-tint: #182b22;
+  --success-tint: #14281f;
 }
 ```
 
