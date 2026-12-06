@@ -271,22 +271,34 @@ enum AudClaim {
 }
 
 impl AudClaim {
-    fn validate(&self, expected: &[&str], azp: Option<&str>) -> bool {
-        // OIDC Core §3.1.3.7 (#5): se `azp` estiver presente, deve corresponder a um cliente esperado.
+    fn validate(
+        &self,
+        expected_client_id: &str,
+        trusted_extra_audiences: &[&str],
+        azp: Option<&str>,
+    ) -> bool {
+        // OIDC Core §3.1.3.7 (#5): se `azp` estiver presente, deve ser exatamente o client_id do fluxo.
         if let Some(azp_val) = azp
-            && !expected.contains(&azp_val)
+            && azp_val != expected_client_id
         {
             return false;
         }
         match self {
-            AudClaim::One(s) => expected.contains(&s.as_str()),
+            AudClaim::One(s) => s == expected_client_id,
             AudClaim::Many(list) => {
-                // OIDC Core §3.1.3.7 (#3/#4): rejeitar audiências adicionais não confiáveis
-                // e exigir `azp` válido quando houver múltiplas audiências.
-                if list.is_empty() || !list.iter().all(|s| expected.contains(&s.as_str())) {
+                // OIDC Core §3.1.3.7 (#3/#4):
+                // - `aud` deve conter o `expected_client_id`;
+                // - nenhum elemento pode ficar fora da lista confiável;
+                // - múltiplas audiências exigem `azp == expected_client_id`.
+                if list.is_empty() || !list.iter().any(|s| s == expected_client_id) {
                     return false;
                 }
-                if list.len() > 1 && azp.is_none() {
+                if !list.iter().all(|s| {
+                    s == expected_client_id || trusted_extra_audiences.contains(&s.as_str())
+                }) {
+                    return false;
+                }
+                if list.len() > 1 && azp != Some(expected_client_id) {
                     return false;
                 }
                 true
@@ -346,7 +358,8 @@ fn select_rsa_jwk<'a>(jwks: &'a JwksDocument, kid: Option<&str>) -> Option<&'a J
 pub fn validate_id_token(
     id_token: &str,
     expected_nonce: &str,
-    expected_audiences: &[&str],
+    expected_client_id: &str,
+    trusted_extra_audiences: &[&str],
     now_secs: u64,
     jwks: &JwksDocument,
 ) -> Result<Option<String>, OAuthError> {
@@ -394,11 +407,13 @@ pub fn validate_id_token(
     if !claims.iss.as_deref().is_some_and(is_valid_siwc_issuer) {
         return Err(OAuthError::InvalidIdToken);
     }
-    if !claims
-        .aud
-        .as_ref()
-        .is_some_and(|aud| aud.validate(expected_audiences, claims.azp.as_deref()))
-    {
+    if !claims.aud.as_ref().is_some_and(|aud| {
+        aud.validate(
+            expected_client_id,
+            trusted_extra_audiences,
+            claims.azp.as_deref(),
+        )
+    }) {
         return Err(OAuthError::InvalidIdToken);
     }
     let exp = claims.exp.ok_or(OAuthError::InvalidIdToken)?;
@@ -486,13 +501,14 @@ pub fn exchange_code_for_tokens(
     let id_token = body.id_token.as_deref().ok_or(OAuthError::InvalidIdToken)?;
     let jwks = fetch_siwc_jwks()?;
     let now_secs = crate::storage::now_ms() / 1000;
-    let mut expected_auds = vec![SIWC_CLIENT_ID];
-    if let Some(ref cid) = body.client_id
-        && cid != SIWC_CLIENT_ID
-    {
-        expected_auds.push(cid.as_str());
-    }
-    let email_label = validate_id_token(id_token, expected_nonce, &expected_auds, now_secs, &jwks)?;
+    let email_label = validate_id_token(
+        id_token,
+        expected_nonce,
+        SIWC_CLIENT_ID,
+        &[],
+        now_secs,
+        &jwks,
+    )?;
 
     let expires_in_ms = body.expires_in.unwrap_or(3600).saturating_mul(1000);
     Ok(CodexCredentials {

@@ -169,11 +169,13 @@ const out = {
   valid: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600, email: "dev@example.com" }),
   spoofedIss: sign(hdr, { iss: "https://auth.openai.com.evil.example", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 }),
   wrongAud: sign(hdr, { iss: "https://auth.openai.com", aud: "other_client", nonce: "nonce-456", exp: now + 3600 }),
+  multiAudMissingClientId: sign(hdr, { iss: "https://auth.openai.com", aud: ["trusted_extra"], azp: "trusted_extra", nonce: "nonce-456", exp: now + 3600 }),
+  multiAudAzpIsExtra: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "trusted_extra"], azp: "trusted_extra", nonce: "nonce-456", exp: now + 3600 }),
   multiAudUntrusted: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "untrusted_client"], azp: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 }),
   multiAudMissingAzp: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "trusted_extra"], nonce: "nonce-456", exp: now + 3600 }),
   multiAudWrongAzp: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "trusted_extra"], azp: "untrusted_client", nonce: "nonce-456", exp: now + 3600 }),
   multiAudValid: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "trusted_extra"], azp: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600, email: "multi@example.com" }),
-  singleAudWrongAzp: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", azp: "untrusted_client", nonce: "nonce-456", exp: now + 3600 }),
+  singleAudWrongAzp: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", azp: "trusted_extra", nonce: "nonce-456", exp: now + 3600 }),
   expired: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now - 300 }),
   algNone: `${b64u({ alg: "none", kid: "test-key-1" })}.${b64u({ iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 })}.sig`,
 };
@@ -191,14 +193,29 @@ process.stdout.write(JSON.stringify(out));
     let jwks: JwksDocument = serde_json::from_value(fx["jwks"].clone()).unwrap();
     let now_secs = fx["now"].as_u64().unwrap();
     let valid_jwt = fx["valid"].as_str().unwrap();
-    let auds = [SIWC_CLIENT_ID];
+    let no_extra: [&str; 0] = [];
+    let trusted_extra = ["trusted_extra"];
 
     assert_eq!(
-        validate_id_token(valid_jwt, "nonce-456", &auds, now_secs, &jwks),
+        validate_id_token(
+            valid_jwt,
+            "nonce-456",
+            SIWC_CLIENT_ID,
+            &no_extra,
+            now_secs,
+            &jwks
+        ),
         Ok(Some("dev@example.com".into()))
     );
     assert_eq!(
-        validate_id_token(valid_jwt, "wrong-nonce", &auds, now_secs, &jwks),
+        validate_id_token(
+            valid_jwt,
+            "wrong-nonce",
+            SIWC_CLIENT_ID,
+            &no_extra,
+            now_secs,
+            &jwks
+        ),
         Err(OAuthError::NonceMismatch)
     );
     // Assinatura adulterada ou fictícia deve falhar
@@ -208,7 +225,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             &tampered_parts.join("."),
             "nonce-456",
-            &auds,
+            SIWC_CLIENT_ID,
+            &no_extra,
             now_secs,
             &jwks
         ),
@@ -223,7 +241,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             &format!("{}.{}.{}", orig_parts[0], tampered_payload, orig_parts[2]),
             "nonce-456",
-            &auds,
+            SIWC_CLIENT_ID,
+            &no_extra,
             now_secs,
             &jwks
         ),
@@ -234,29 +253,53 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             fx["spoofedIss"].as_str().unwrap(),
             "nonce-456",
-            &auds,
+            SIWC_CLIENT_ID,
+            &no_extra,
             now_secs,
             &jwks
         ),
         Err(OAuthError::InvalidIdToken)
     );
-    // Audiência errada, múltiplas audiências não confiáveis / azp inválido, token expirado e alg=none devem falhar
+    // Audiência errada, sem client_id do fluxo, múltiplas audiências não confiáveis / azp != client_id, expirado e alg=none devem falhar
     assert_eq!(
         validate_id_token(
             fx["wrongAud"].as_str().unwrap(),
             "nonce-456",
-            &auds,
+            SIWC_CLIENT_ID,
+            &no_extra,
             now_secs,
             &jwks
         ),
         Err(OAuthError::InvalidIdToken)
     );
-    let multi_auds = [SIWC_CLIENT_ID, "trusted_extra"];
+    assert_eq!(
+        validate_id_token(
+            fx["multiAudMissingClientId"].as_str().unwrap(),
+            "nonce-456",
+            SIWC_CLIENT_ID,
+            &trusted_extra,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    assert_eq!(
+        validate_id_token(
+            fx["multiAudAzpIsExtra"].as_str().unwrap(),
+            "nonce-456",
+            SIWC_CLIENT_ID,
+            &trusted_extra,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
     assert_eq!(
         validate_id_token(
             fx["multiAudUntrusted"].as_str().unwrap(),
             "nonce-456",
-            &multi_auds,
+            SIWC_CLIENT_ID,
+            &trusted_extra,
             now_secs,
             &jwks
         ),
@@ -266,7 +309,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             fx["multiAudMissingAzp"].as_str().unwrap(),
             "nonce-456",
-            &multi_auds,
+            SIWC_CLIENT_ID,
+            &trusted_extra,
             now_secs,
             &jwks
         ),
@@ -276,7 +320,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             fx["multiAudWrongAzp"].as_str().unwrap(),
             "nonce-456",
-            &multi_auds,
+            SIWC_CLIENT_ID,
+            &trusted_extra,
             now_secs,
             &jwks
         ),
@@ -286,7 +331,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             fx["singleAudWrongAzp"].as_str().unwrap(),
             "nonce-456",
-            &auds,
+            SIWC_CLIENT_ID,
+            &trusted_extra,
             now_secs,
             &jwks
         ),
@@ -296,7 +342,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             fx["multiAudValid"].as_str().unwrap(),
             "nonce-456",
-            &multi_auds,
+            SIWC_CLIENT_ID,
+            &trusted_extra,
             now_secs,
             &jwks
         ),
@@ -306,7 +353,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             fx["expired"].as_str().unwrap(),
             "nonce-456",
-            &auds,
+            SIWC_CLIENT_ID,
+            &no_extra,
             now_secs,
             &jwks
         ),
@@ -316,7 +364,8 @@ process.stdout.write(JSON.stringify(out));
         validate_id_token(
             fx["algNone"].as_str().unwrap(),
             "nonce-456",
-            &auds,
+            SIWC_CLIENT_ID,
+            &no_extra,
             now_secs,
             &jwks
         ),
