@@ -88,6 +88,12 @@ export function ActiveCaptureView({
   const sysPct = dbfsToMeterPercent(systemLevelDbfs);
   const notesDebounceRef = useRef<number | null>(null);
   const lastSavedNotesRef = useRef(notes);
+  const lastMeetingIdRef = useRef<string | null>(meeting?.id ?? null);
+
+  if (lastMeetingIdRef.current !== (meeting?.id ?? null)) {
+    lastMeetingIdRef.current = meeting?.id ?? null;
+    lastSavedNotesRef.current = notes;
+  }
 
   useEffect(() => {
     return () => {
@@ -97,14 +103,22 @@ export function ActiveCaptureView({
     };
   }, []);
 
+  const persistNotes = async (value: string) => {
+    if (value === lastSavedNotesRef.current) return;
+    try {
+      await onSaveNotes(value);
+      lastSavedNotesRef.current = value;
+    } catch {
+      // Erro exibido pelo App; não marca como salva para permitir nova tentativa.
+    }
+  };
+
   const flushNotes = (value: string) => {
     if (notesDebounceRef.current !== null) {
       window.clearTimeout(notesDebounceRef.current);
       notesDebounceRef.current = null;
     }
-    if (value === lastSavedNotesRef.current) return;
-    lastSavedNotesRef.current = value;
-    void onSaveNotes(value);
+    void persistNotes(value);
   };
 
   const handleNotesChange = (value: string) => {
@@ -114,10 +128,7 @@ export function ActiveCaptureView({
     }
     notesDebounceRef.current = window.setTimeout(() => {
       notesDebounceRef.current = null;
-      if (value !== lastSavedNotesRef.current) {
-        lastSavedNotesRef.current = value;
-        void onSaveNotes(value);
-      }
+      void persistNotes(value);
     }, 600);
   };
 

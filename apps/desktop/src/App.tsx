@@ -729,6 +729,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
                 await handleSaveNotes(activeMeeting.id, content);
               } catch (err) {
                 setCaptureError(extractErrorMessage(err));
+                throw err;
               }
             }}
           />
