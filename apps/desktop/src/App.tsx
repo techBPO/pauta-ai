@@ -92,12 +92,18 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   // Ref estável para evitar recriar listeners e perder lacunas/segmentos durante transições
   const activeMeetingIdRef = useRef<string | null>(null);
+  const activeMeetingLiveRef = useRef(false);
   const startingCaptureRef = useRef(false);
   const pendingSegmentsRef = useRef<Map<string, TranscriptSegment[]>>(new Map());
   const pendingGapsRef = useRef<Map<string, CaptureGap[]>>(new Map());
 
   useEffect(() => {
     activeMeetingIdRef.current = activeMeeting?.id ?? null;
+    activeMeetingLiveRef.current =
+      activeMeeting !== null &&
+      (activeMeeting.status === "recording" ||
+        activeMeeting.status === "paused" ||
+        activeMeeting.status === "finalizing");
   }, [activeMeeting]);
 
   useEffect(() => {
@@ -135,6 +141,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
         if (status.activeMeetingId) {
           activeMeetingIdRef.current = status.activeMeetingId;
+          activeMeetingLiveRef.current = true;
           try {
             const [detail, ms] = await Promise.all([
               backend.getMeeting(status.activeMeetingId),
@@ -193,11 +200,18 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
           meeting.status === "recording";
         if (isCurrent || isNewRecording) {
           activeMeetingIdRef.current = meeting.id;
+          activeMeetingLiveRef.current =
+            meeting.status === "recording" ||
+            meeting.status === "paused" ||
+            meeting.status === "finalizing";
           setActiveMeeting(meeting);
         }
-        if (meeting.status === "transcribed" && isCurrent) {
+        if ((meeting.status === "transcribed" || meeting.status === "failed") && isCurrent) {
+          activeMeetingLiveRef.current = false;
           setLivePartials({});
           setReconnecting(false);
+        }
+        if (meeting.status === "transcribed" && isCurrent) {
           void backend
             .getMeeting(meeting.id)
             .then((detail) => {
@@ -231,13 +245,13 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       }),
       backend.onTranscriptPartial(({ meetingId, segment }) => {
         if (!active) return;
-        if (activeMeetingIdRef.current === meetingId) {
+        if (activeMeetingIdRef.current === meetingId && activeMeetingLiveRef.current) {
           setLivePartials((prev) => ({ ...prev, [segment.source]: segment }));
         }
       }),
       backend.onSttReconnecting(({ meetingId, reconnecting: isReconnecting }) => {
         if (!active) return;
-        if (activeMeetingIdRef.current === meetingId) {
+        if (activeMeetingIdRef.current === meetingId && activeMeetingLiveRef.current) {
           setReconnecting(isReconnecting);
         }
       }),
@@ -353,6 +367,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setDraftTitle("");
     setActiveMeeting(null);
     activeMeetingIdRef.current = null;
+    activeMeetingLiveRef.current = false;
     setLiveSegments([]);
     setLivePartials({});
     setLiveGaps([]);
@@ -399,6 +414,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         sttProvider: appStatus.sttProvider,
       });
       activeMeetingIdRef.current = m.id;
+      activeMeetingLiveRef.current = true;
       setActiveMeeting(m);
       const bufferedSegments = pendingSegmentsRef.current.get(m.id) ?? [];
       const bufferedGaps = pendingGapsRef.current.get(m.id) ?? [];
@@ -659,6 +675,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             await handleSaveApiKey(key);
           } catch (err) {
             setSettingsError(extractErrorMessage(err));
+            throw err;
           }
         }}
         onDeleteApiKey={async () => {

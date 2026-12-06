@@ -806,5 +806,85 @@ describe("Pauta Desktop UI (Spec 002)", () => {
 
     expect(await screen.findByText(/Duração faturável: 02:00/i)).toBeInTheDocument();
     expect(screen.getByText(/Deepgram Nova-3/i)).toBeInTheDocument();
+
+    // Regressão: eventos tardios de partial/reconnecting da reunião já concluída são ignorados
+    act(() => {
+      controls.emitPartial({
+        meetingId: "m-live-1",
+        segment: {
+          id: "partial-late",
+          startMs: 5_000,
+          endMs: 5_500,
+          text: "Parcial tardio proibido",
+          source: "system",
+          final: false,
+        },
+      });
+      controls.emitReconnecting({ meetingId: "m-live-1", reconnecting: true });
+    });
+    expect(screen.queryByText("Parcial tardio proibido")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Reconectando à Deepgram/i)).not.toBeInTheDocument();
+  });
+
+  it("Spec 003 regressão: captura erro de região/diarização no onboarding, desabilita Concluir durante troca e preserva input se falhar salvar chave", async () => {
+    const user = userEvent.setup();
+    let resolveProviderSwitch: (() => void) | null = null;
+    const { backend } = createMockBackend({
+      ...READY_STATUS,
+      consentAccepted: true,
+      sttProvider: "local_whisper",
+      model: { ...READY_STATUS.model, status: "ready" },
+    });
+    // Força onboarding visível com modelo ready mas sem consentimento inicial
+    const mock2 = createMockBackend({
+      ...READY_STATUS,
+      consentAccepted: false,
+      model: { ...READY_STATUS.model, status: "ready" },
+    });
+    mock2.backend.setSttProvider = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveProviderSwitch = resolve;
+        }),
+    );
+    mock2.backend.setDeepgramRegion = vi.fn(async () => {
+      throw { code: "sqlite_error", message: "falha ao salvar região" };
+    });
+
+    render(<App backend={mock2.backend} />);
+    await user.click(await screen.findByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: /^Avançar$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Avançar$/i }));
+
+    // Modelo local está pronto -> Concluir começa habilitado
+    expect(screen.getByRole("button", { name: /^Concluir$/i })).toBeEnabled();
+
+    // Inicia troca para Deepgram: enquanto pendente, Concluir deve ficar desabilitado
+    await user.click(screen.getByRole("button", { name: /Nuvem \(Deepgram Nova-3\)/i }));
+    expect(screen.getByRole("button", { name: /^Concluir$/i })).toBeDisabled();
+
+    act(() => {
+      resolveProviderSwitch?.();
+    });
+    expect(await screen.findByText(/mip_opt_out=true/i)).toBeInTheDocument();
+
+    // Falha ao trocar região exibe alerta sem rejeição não tratada
+    await user.click(screen.getByRole("button", { name: /^UE$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/falha ao salvar região/i);
+
+    // Nos Ajustes: se falhar salvar chave, preserva o input para não perder o texto digitado
+    cleanup();
+    backend.setDeepgramApiKey = vi.fn(async () => {
+      throw { code: "vault_unavailable", message: "cofre indisponível" };
+    });
+    render(<App backend={backend} />);
+    await screen.findByText(/Nenhuma reunião gravada ainda/i);
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    await user.click(screen.getByRole("button", { name: /Nuvem \(Deepgram Nova-3\)/i }));
+    const input = screen.getByLabelText(/API key da Deepgram/i);
+    await user.type(input, "dg_retry_key");
+    await user.click(screen.getByRole("button", { name: /Salvar chave/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/cofre indisponível/i);
+    expect(input).toHaveValue("dg_retry_key");
   });
 });

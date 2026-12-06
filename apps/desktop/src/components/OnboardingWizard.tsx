@@ -209,15 +209,40 @@ export function OnboardingWizard({
     }
   };
 
+  const handleSelectRegion = async (next: DeepgramRegion) => {
+    setBusy(true);
+    setLocalError(null);
+    try {
+      await onRegionChange(next);
+    } catch (err) {
+      setLocalError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleDiarize = async (enabled: boolean) => {
+    setBusy(true);
+    setLocalError(null);
+    try {
+      await onDiarizeChange(enabled);
+    } catch (err) {
+      setLocalError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const totalBytes = downloadProgress?.totalBytes ?? model.approxSizeBytes;
   const downloadedBytes = downloadProgress?.downloadedBytes ?? 0;
   const progressPct =
     totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
   const displayError = modelError ?? localError;
   const canComplete =
-    sttProvider === "deepgram"
-      ? hasDeepgramApiKey && !busy
-      : model.status === "ready" && !model.downloading;
+    !busy &&
+    (sttProvider === "deepgram"
+      ? hasDeepgramApiKey
+      : model.status === "ready" && !model.downloading);
 
   const stepNames = ["Consentimento", "Microfone", "Transcrição"] as const;
 
@@ -546,7 +571,7 @@ export function OnboardingWizard({
                           key={reg}
                           type="button"
                           disabled={busy}
-                          onClick={() => void onRegionChange(reg)}
+                          onClick={() => void handleSelectRegion(reg)}
                           className={`h-8 rounded-[6px] border text-xs font-medium ${
                             deepgramRegion === reg
                               ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
@@ -564,7 +589,7 @@ export function OnboardingWizard({
                       type="checkbox"
                       checked={deepgramDiarize}
                       disabled={busy}
-                      onChange={(e) => void onDiarizeChange(e.target.checked)}
+                      onChange={(e) => void handleToggleDiarize(e.target.checked)}
                       className="h-3.5 w-3.5 accent-[var(--action-primary)]"
                     />
                     <span>Diarização (falantes)</span>

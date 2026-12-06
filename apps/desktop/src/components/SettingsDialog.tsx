@@ -66,6 +66,8 @@ export function SettingsDialog({
     try {
       await onSaveApiKey(trimmed);
       setApiKeyInput("");
+    } catch {
+      // Erro exibido pelo dialog; preserva o texto digitado para o usuário corrigir.
     } finally {
       setSavingKey(false);
     }
