@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AudioDevice, ModelInfo, TranscriptionMode } from "../lib/backend.ts";
 import type { ThemePreference } from "../lib/theme.ts";
 import { Button } from "./ui/Primitives.tsx";
@@ -98,6 +98,15 @@ export function SettingsDialog({
     isFirstLoginNoticeDismissed(),
   );
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, open]);
+
   if (!open) return null;
 
   const handleSaveKey = async () => {
@@ -150,9 +159,9 @@ export function SettingsDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-dialog-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+      className="animate-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[3px]"
     >
-      <div className="max-h-[90vh] w-full max-w-[500px] overflow-y-auto rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 shadow-lg">
+      <div className="animate-dialog-panel max-h-[90vh] w-full max-w-[520px] overflow-y-auto rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-dialog)]">
         <div className="flex items-center justify-between">
           <h2
             id="settings-dialog-title"

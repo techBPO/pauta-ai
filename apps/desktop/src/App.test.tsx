@@ -1170,11 +1170,20 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
       screen.getByText(/Responsável: Não definido · Prazo: Não definido/i),
     ).toBeInTheDocument();
 
-    // Clique em evidência destaca o segmento correspondente na transcrição
-    const evidenceButtons = screen.getAllByRole("button", { name: /Evidência seg-ev-1/i });
+    // Clique em evidência mostra timestamp limpo (00:05) em vez de UUID e destaca o segmento na transcrição
+    const evidenceButtons = screen.getAllByRole("button", {
+      name: /Evidência 00:05 \(seg-ev-1\)/i,
+    });
     const firstEvidence = evidenceButtons[0];
     if (!firstEvidence) throw new Error("botão de evidência não encontrado");
+    expect(firstEvidence).toHaveTextContent("00:05");
+    expect(firstEvidence).not.toHaveTextContent("seg-ev-1");
+
+    // Recolher a coluna de transcrição e clicar na evidência deve reabrir e destacar o segmento
+    await user.click(screen.getByRole("button", { name: /^Transcrição/i }));
+    expect(screen.queryByLabelText(/Buscar na transcrição/i)).not.toBeInTheDocument();
     await user.click(firstEvidence);
+    expect(screen.getByLabelText(/Buscar na transcrição/i)).toBeInTheDocument();
     const segNode = document.querySelector('[data-segment-id="seg-ev-1"]');
     expect(segNode).toHaveAttribute("data-highlighted", "true");
 

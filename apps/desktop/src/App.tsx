@@ -662,6 +662,8 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         }
         isRecording={isRecording}
         model={appStatus.model}
+        sttProvider={appStatus.sttProvider}
+        codexConnected={appStatus.codexConnected}
         onNewMeeting={handleOpenNewMeeting}
         onSelectMeeting={(id) => void handleSelectMeeting(id)}
         onOpenSettings={() => {
@@ -747,19 +749,28 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             onUpdateDecisionStatus={handleUpdateDecisionStatus}
           />
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-            <div className="max-w-sm">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+          <div className="animate-surface-in flex flex-1 flex-col items-center justify-center p-8 text-center">
+            <div className="max-w-md rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-9 shadow-[var(--shadow-sm)]">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]">
                 <Mic className="h-5 w-5" />
               </div>
-              <h1 className="mt-4 text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+              <h1 className="mt-4 text-lg font-semibold tracking-[-0.025em] text-[var(--text-primary)]">
                 {meetings.length === 0 ? "Nenhuma reunião gravada ainda" : "Selecione uma reunião"}
               </h1>
-              <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
+              <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
                 Tudo fica salvo localmente em SQLite e o áudio temporário é descartado
                 automaticamente ao encerrar a transcrição.
               </p>
-              <div className="mt-5">
+              <div className="mt-4 flex flex-wrap justify-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5">Sem bots</span>
+                <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5">
+                  SQLite local
+                </span>
+                <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5">
+                  Resumo revisável
+                </span>
+              </div>
+              <div className="mt-6">
                 <Button variant="primary" onClick={handleOpenNewMeeting}>
                   <Plus className="h-4 w-4" />
                   Iniciar primeira reunião

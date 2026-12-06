@@ -16,6 +16,8 @@ interface TranscriptFeedProps {
   autoScroll?: boolean;
   highlightedSegmentIds?: readonly string[];
   scrollToSegmentId?: string | null;
+  searchQuery?: string;
+  compact?: boolean;
 }
 
 export function TranscriptFeed({
@@ -27,28 +29,44 @@ export function TranscriptFeed({
   autoScroll = false,
   highlightedSegmentIds = [],
   scrollToSegmentId = null,
+  searchQuery = "",
+  compact = false,
 }: TranscriptFeedProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
   const highlightedSet = useMemo(() => new Set(highlightedSegmentIds), [highlightedSegmentIds]);
+  const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const items = useMemo<TimelineItem[]>(() => {
+    const filteredSegments = normalizedQuery
+      ? segments.filter(
+          (s) =>
+            s.text.toLowerCase().includes(normalizedQuery) ||
+            (s.speakerId?.toLowerCase().includes(normalizedQuery) ?? false),
+        )
+      : segments;
+    const filteredPartials = normalizedQuery
+      ? partials.filter((s) => s.text.toLowerCase().includes(normalizedQuery))
+      : partials;
+
     const merged: TimelineItem[] = [
-      ...segments.map((segment) => ({
+      ...filteredSegments.map((segment) => ({
         kind: "segment" as const,
         sortMs: segment.startMs,
         segment,
       })),
-      ...partials.map((segment) => ({
+      ...filteredPartials.map((segment) => ({
         kind: "segment" as const,
         sortMs: segment.startMs,
         segment,
       })),
-      ...gaps.map((gap) => ({ kind: "gap" as const, sortMs: gap.startMs, gap })),
+      ...(normalizedQuery
+        ? []
+        : gaps.map((gap) => ({ kind: "gap" as const, sortMs: gap.startMs, gap }))),
     ];
     merged.sort((a, b) => a.sortMs - b.sortMs);
     return merged;
-  }, [gaps, partials, segments]);
+  }, [gaps, normalizedQuery, partials, segments]);
 
   useEffect(() => {
     if (!autoScroll || !pinnedToBottomRef.current || items.length === 0) return;
@@ -80,7 +98,7 @@ export function TranscriptFeed({
   };
 
   return (
-    <div className="relative flex-1 overflow-hidden">
+    <div className="relative flex-1 min-h-0 overflow-hidden">
       {showTopFade && items.length > 0 && (
         <div
           aria-hidden="true"
@@ -90,26 +108,28 @@ export function TranscriptFeed({
       <div
         ref={containerRef}
         onScroll={handleScroll}
-        className="h-full overflow-y-auto px-6 pt-5 pb-[72px]"
+        className={`h-full overflow-y-auto ${compact ? "px-4 pt-3 pb-10" : "px-6 pt-5 pb-[72px]"}`}
       >
-        <div className="mx-auto max-w-[680px]">
+        <div className={compact ? "mx-auto max-w-full" : "mx-auto max-w-[680px]"}>
           {items.length === 0 ? (
-            <p className="py-12 text-center text-sm text-[var(--text-muted)]">{emptyMessage}</p>
+            <p className="py-12 text-center text-sm text-[var(--text-muted)]">
+              {normalizedQuery ? "Nenhum trecho encontrado para essa busca." : emptyMessage}
+            </p>
           ) : (
-            <div className="space-y-3.5">
+            <div className={compact ? "space-y-2.5" : "space-y-3"}>
               {items.map((item) => {
                 if (item.kind === "gap") {
                   return (
                     <div
                       key={`gap-${item.gap.id}`}
                       data-testid={`inline-gap-${item.gap.id}`}
-                      className="flex items-center gap-2.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--warning-tint)] px-3 py-2 text-xs text-[var(--warning)]"
+                      className="flex items-center gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--warning-tint)]/75 px-3 py-1.5 text-[11px] text-[var(--warning)]"
                     >
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
                       <span className="font-mono-tabular shrink-0 font-medium">
                         {formatDurationMs(item.gap.startMs)}
                       </span>
-                      <span>— {formatGapSummary(item.gap)}</span>
+                      <span className="truncate">— {formatGapSummary(item.gap)}</span>
                     </div>
                   );
                 }
@@ -122,28 +142,34 @@ export function TranscriptFeed({
                     key={segment.id}
                     data-segment-id={segment.id}
                     data-highlighted={isHighlighted ? "true" : "false"}
-                    className={`grid grid-cols-[52px_1fr] gap-3 rounded-[8px] px-2 py-1.5 transition-colors ${
+                    className={`animate-segment-in relative grid grid-cols-[46px_1fr] gap-2.5 rounded-[10px] px-2.5 py-2 transition-[background-color,box-shadow] duration-200 ${
                       isHighlighted
-                        ? "bg-[var(--warning-tint)] ring-1 ring-[var(--action-primary)]"
-                        : ""
+                        ? "animate-highlight-flash bg-[var(--warning-tint)] ring-1 ring-[var(--border-focus)]"
+                        : "hover:bg-[var(--bg-subtle)]/55"
                     }`}
                   >
-                    <span className="font-mono-tabular pt-0.5 text-xs text-[var(--text-muted)]">
+                    <span className="font-mono-tabular pt-0.5 text-[11px] text-[var(--text-muted)]">
                       {formatDurationMs(segment.startMs)}
                     </span>
-                    <div>
+                    <div className="min-w-0">
                       <span
-                        className={`inline-block rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium ${
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                           isYou
-                            ? "border border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                            ? "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
                             : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
                         }`}
                       >
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            isYou ? "bg-[var(--success)]" : "bg-[var(--text-muted)]"
+                          }`}
+                        />
                         {isYou ? "Você" : "Remoto"}
                         {segment.speakerId ? ` · ${segment.speakerId}` : ""}
                       </span>
                       <p
-                        className={`mt-1 text-[15px] leading-[1.65] ${
+                        className={`mt-1 leading-[1.6] ${compact ? "text-[13.5px]" : "text-[14.5px]"} ${
                           segment.final
                             ? "text-[var(--text-primary)]"
                             : "italic text-[var(--text-muted)]"
