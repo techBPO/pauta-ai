@@ -1,0 +1,24 @@
+[package]
+name = "deepgram_streaming"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike S3 do Pauta: Deepgram streaming (Nova-3, pt-BR), reconexão sem perder finais, multicanal e diarização"
+license = "AGPL-3.0-or-later"
+default-run = "deepgram_streaming"
+
+[dependencies]
+anyhow = "1.0.105"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+hound = "3.5.1"
+# Provedor de criptografia "ring" (sem cmake/NASM no Windows), sem os padrões do rustls.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+# WER com a mesma normalização do S2 (resultados comparáveis entre os spikes).
+whisper_ptbr = { path = "../002-whisper-ptbr" }
+
+[dev-dependencies]
+proptest = "1.12.0"

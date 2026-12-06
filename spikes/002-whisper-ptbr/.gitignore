@@ -1,0 +1,6 @@
+# Baixados ou gerados pelos scripts; nunca no Git.
+/bin/
+/models/
+/data/
+/out/
+/target/

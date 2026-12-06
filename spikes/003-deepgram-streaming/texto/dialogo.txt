@@ -1,0 +1,30 @@
+# Diálogo sintético escrito para o spike S3 (sem nomes de pessoas nem dados reais).
+# Cada linha começa com A: (vai para o canal do microfone) ou B: (vai para o canal do sistema).
+# Linhas vazias e linhas começando com # são ignoradas.
+A: Bom dia. Obrigado por entrar na chamada. Hoje a ideia é revisar o cronograma da migração e fechar os próximos passos.
+B: Bom dia. Pode começar, estou com a planilha aberta aqui.
+A: Na semana passada terminamos a cópia dos dados de teste. O banco novo já recebeu três tabelas e as contagens bateram.
+B: Ótimo. E as tabelas grandes, de pedidos e de pagamentos? Elas eram o maior risco.
+A: Essas ainda não. A cópia de pedidos leva umas seis horas, então precisamos de uma janela no fim de semana.
+B: Sábado à noite funciona para mim. Domingo de manhã eu preciso validar os relatórios antes de liberar o acesso.
+A: Combinado. Então a cópia começa no sábado às vinte e duas horas e termina, se tudo correr bem, antes das quatro da manhã.
+B: E se der problema no meio? Qual é o plano de volta?
+A: O banco antigo continua ligado e só leitura. Se a validação falhar, apontamos o sistema de volta para ele e perdemos no máximo uma hora.
+B: Uma hora é aceitável. Mas eu queria um teste do retorno antes do sábado, não quero descobrir no dia que o procedimento não funciona.
+A: Faz sentido. Podemos ensaiar o retorno na quinta-feira à tarde, no ambiente de homologação.
+B: Quinta às quinze horas eu consigo. Quem vai executar o ensaio?
+A: Eu executo e você acompanha a validação. Depois registramos o tempo que levou em cada etapa.
+B: Perfeito. Outro ponto: o time de suporte precisa saber do horário da manutenção.
+A: Verdade. Vou mandar um aviso hoje para o suporte e outro na sexta para os clientes que usam a integração.
+B: Inclua no aviso que os relatórios ficam indisponíveis entre meia-noite e as oito da manhã de domingo.
+A: Anotado. Sobre o orçamento, a máquina nova do banco custa um pouco mais do que o previsto, cerca de quinze por cento.
+B: Isso precisa de aprovação. Eu levo para a reunião de quarta e trago a resposta.
+A: Se não aprovarem, a alternativa é ficar com a máquina menor e aceitar consultas mais lentas no fim do mês.
+B: Prefiro não depender disso. Vou defender a máquina maior, com os números de desempenho do último teste.
+A: Eu te mando os números ainda hoje, com o gráfico de tempo de resposta por hora.
+B: Obrigado. Mais alguma coisa para a pauta de hoje?
+A: Só uma dúvida: a senha do usuário de serviço vence no mês que vem. Quem cuida da troca?
+B: Isso fica comigo. Eu troco no cofre de segredos e aviso quando estiver feito, sem mandar a senha por mensagem.
+A: Ótimo. Então resumindo: ensaio do retorno na quinta, cópia no sábado, avisos hoje e na sexta, e aprovação do orçamento na quarta.
+B: Isso. E a troca da senha do usuário de serviço até o fim do mês. Obrigado, até quinta.
+A: Até quinta. Bom trabalho.
