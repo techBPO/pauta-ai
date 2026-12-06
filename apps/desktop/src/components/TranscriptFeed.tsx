@@ -9,6 +9,7 @@ type TimelineItem =
 
 interface TranscriptFeedProps {
   segments: TranscriptSegment[];
+  partials?: TranscriptSegment[];
   gaps: CaptureGap[];
   emptyMessage: string;
   showTopFade?: boolean;
@@ -17,6 +18,7 @@ interface TranscriptFeedProps {
 
 export function TranscriptFeed({
   segments,
+  partials = [],
   gaps,
   emptyMessage,
   showTopFade = false,
@@ -32,11 +34,16 @@ export function TranscriptFeed({
         sortMs: segment.startMs,
         segment,
       })),
+      ...partials.map((segment) => ({
+        kind: "segment" as const,
+        sortMs: segment.startMs,
+        segment,
+      })),
       ...gaps.map((gap) => ({ kind: "gap" as const, sortMs: gap.startMs, gap })),
     ];
     merged.sort((a, b) => a.sortMs - b.sortMs);
     return merged;
-  }, [gaps, segments]);
+  }, [gaps, partials, segments]);
 
   useEffect(() => {
     if (!autoScroll || !pinnedToBottomRef.current || items.length === 0) return;
@@ -104,6 +111,7 @@ export function TranscriptFeed({
                         }`}
                       >
                         {isYou ? "Você" : "Remoto"}
+                        {segment.speakerId ? ` · ${segment.speakerId}` : ""}
                       </span>
                       <p
                         className={`mt-1 text-[15px] leading-[1.65] ${

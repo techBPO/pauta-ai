@@ -68,14 +68,18 @@ export function formatGapKind(kind: CaptureGapKind): string {
 
 export function formatGapSummary(gap: CaptureGap): string {
   const sourceLabel = gap.source === "microphone" ? "microfone" : "áudio do sistema";
-  const reason = gap.reason.trim() || formatGapKind(gap.kind);
+  const reason =
+    gap.kind === "network_drop"
+      ? formatGapKind(gap.kind)
+      : gap.reason.trim() || formatGapKind(gap.kind);
   return `Lacuna de ${gap.durationMs} ms (${sourceLabel} · ${reason})`;
 }
 
 export function formatTranscriptForCopy(segments: readonly TranscriptSegment[]): string {
   return segments
     .map((seg) => {
-      const speaker = seg.source === "microphone" ? "Você" : "Remoto";
+      const base = seg.source === "microphone" ? "Você" : "Remoto";
+      const speaker = seg.speakerId ? `${base} · ${seg.speakerId}` : base;
       return `[${formatDurationMs(seg.startMs)}] ${speaker}: ${seg.text}`;
     })
     .join("\n");

@@ -1,5 +1,17 @@
-import type { CaptureGap, TranscriptSegment } from "@pauta/shared";
-import { AlertTriangle, Loader2, Mic, Pause, Play, RotateCcw, Square, Volume2 } from "lucide-react";
+import type { CaptureGap, SttProvider, TranscriptSegment } from "@pauta/shared";
+import {
+  AlertTriangle,
+  Cloud,
+  Cpu,
+  Loader2,
+  Mic,
+  Pause,
+  Play,
+  RotateCcw,
+  Square,
+  Volume2,
+  WifiOff,
+} from "lucide-react";
 import type { AudioDevice, MeetingDto, TranscriptionMode } from "../lib/backend.ts";
 import { dbfsToMeterPercent, formatDurationMs, formatGapSummary } from "../lib/format.ts";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
@@ -14,11 +26,15 @@ interface ActiveCaptureViewProps {
   onSelectMic: (id: string) => void;
   mode: TranscriptionMode;
   onModeChange: (mode: TranscriptionMode) => void;
+  sttProvider: SttProvider;
+  hasDeepgramApiKey: boolean;
   elapsedMs: number;
   micLevelDbfs: number;
   systemLevelDbfs: number;
   segments: TranscriptSegment[];
+  partials: TranscriptSegment[];
   gaps: CaptureGap[];
+  reconnecting: boolean;
   errorMessage: string | null;
   busy: boolean;
   onStart: () => void;
@@ -38,11 +54,15 @@ export function ActiveCaptureView({
   onSelectMic,
   mode,
   onModeChange,
+  sttProvider,
+  hasDeepgramApiKey,
   elapsedMs,
   micLevelDbfs,
   systemLevelDbfs,
   segments,
+  partials,
   gaps,
+  reconnecting,
   errorMessage,
   busy,
   onStart,
@@ -53,6 +73,9 @@ export function ActiveCaptureView({
   onOpenSaved,
 }: ActiveCaptureViewProps) {
   const status = meeting?.status ?? "draft";
+  const activeProvider: SttProvider = meeting?.sttProvider ?? sttProvider;
+  const isDeepgram = activeProvider === "deepgram";
+  const missingDeepgramKey = sttProvider === "deepgram" && !hasDeepgramApiKey;
   const latestGap = gaps[gaps.length - 1] ?? null;
   const micPct = dbfsToMeterPercent(micLevelDbfs);
   const sysPct = dbfsToMeterPercent(systemLevelDbfs);
@@ -61,12 +84,28 @@ export function ActiveCaptureView({
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-6">
         <div className="w-full max-w-[520px] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7">
-          <h1 className="text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
-            Nova reunião
-          </h1>
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+              Nova reunião
+            </h1>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              {sttProvider === "deepgram" ? (
+                <>
+                  <Cloud className="h-3 w-3" />
+                  Deepgram
+                </>
+              ) : (
+                <>
+                  <Cpu className="h-3 w-3" />
+                  Local
+                </>
+              )}
+            </span>
+          </div>
           <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-            Captura local do microfone e do áudio do sistema, com transcrição offline pelo Whisper
-            small.
+            {sttProvider === "deepgram"
+              ? "Captura do microfone e do áudio do sistema com streaming ao vivo na Deepgram Nova-3 (mip_opt_out=true)."
+              : "Captura local do microfone e do áudio do sistema, com transcrição offline pelo Whisper small."}
           </p>
 
           <div className="mt-5 space-y-4">
@@ -109,40 +148,53 @@ export function ActiveCaptureView({
               </select>
             </div>
 
-            <div>
-              <span className="block text-xs font-medium text-[var(--text-secondary)]">
-                Modo de transcrição
-              </span>
-              <div className="mt-1.5 grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => onModeChange("live")}
-                  className={`rounded-[8px] border p-3 text-left text-xs transition-colors ${
-                    mode === "live"
-                      ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                      : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  <div className="font-medium">Ao vivo</div>
-                  <div className="mt-0.5 text-[var(--text-muted)]">
-                    Exibe falas durante a chamada
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onModeChange("post_meeting")}
-                  className={`rounded-[8px] border p-3 text-left text-xs transition-colors ${
-                    mode === "post_meeting"
-                      ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                      : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  <div className="font-medium">Processar ao encerrar</div>
-                  <div className="mt-0.5 text-[var(--text-muted)]">Poupa CPU durante a chamada</div>
-                </button>
+            {sttProvider === "local_whisper" && (
+              <div>
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Modo de transcrição
+                </span>
+                <div className="mt-1.5 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onModeChange("live")}
+                    className={`rounded-[8px] border p-3 text-left text-xs transition-colors ${
+                      mode === "live"
+                        ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    <div className="font-medium">Ao vivo</div>
+                    <div className="mt-0.5 text-[var(--text-muted)]">
+                      Exibe falas durante a chamada
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onModeChange("post_meeting")}
+                    className={`rounded-[8px] border p-3 text-left text-xs transition-colors ${
+                      mode === "post_meeting"
+                        ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    <div className="font-medium">Processar ao encerrar</div>
+                    <div className="mt-0.5 text-[var(--text-muted)]">
+                      Poupa CPU durante a chamada
+                    </div>
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
+
+          {missingDeepgramKey && (
+            <p
+              role="alert"
+              className="mt-4 rounded-[8px] border border-[var(--warning)] bg-[var(--warning-tint)] p-3 text-xs text-[var(--warning)]"
+            >
+              Cadastre uma API key da Deepgram nos Ajustes antes de iniciar a gravação na nuvem.
+            </p>
+          )}
 
           {errorMessage && (
             <p
@@ -154,7 +206,7 @@ export function ActiveCaptureView({
           )}
 
           <div className="mt-6 flex justify-end">
-            <Button variant="primary" onClick={onStart} disabled={busy}>
+            <Button variant="primary" onClick={onStart} disabled={busy || missingDeepgramKey}>
               <Mic className="h-4 w-4" />
               Iniciar gravação
             </Button>
@@ -171,6 +223,20 @@ export function ActiveCaptureView({
           <h1 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
             {meeting?.title.trim() || "Reunião sem título"}
           </h1>
+
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-[var(--text-secondary)]">
+            {isDeepgram ? "Deepgram" : "Local"}
+          </span>
+
+          {reconnecting && (
+            <span
+              role="status"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--warning-tint)] px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[var(--warning)]"
+            >
+              <WifiOff className="h-3.5 w-3.5" />
+              Reconectando à Deepgram…
+            </span>
+          )}
 
           {status === "recording" && (
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--danger-tint)] px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[var(--danger)]">
@@ -290,11 +356,12 @@ export function ActiveCaptureView({
 
       <TranscriptFeed
         segments={segments}
+        partials={partials}
         gaps={gaps}
         showTopFade
         autoScroll={status === "recording"}
         emptyMessage={
-          mode === "post_meeting"
+          !isDeepgram && mode === "post_meeting"
             ? "Modo pós-reunião ativo: a transcrição será gerada ao encerrar a gravação."
             : "Ouvindo microfone e áudio do sistema… As falas aparecerão aqui."
         }

@@ -1,4 +1,10 @@
-import type { CaptureGap, TranscriptSegment } from "@pauta/shared";
+import type {
+  AudioSource,
+  CaptureGap,
+  DeepgramRegion,
+  SttProvider,
+  TranscriptSegment,
+} from "@pauta/shared";
 import { Mic, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActiveCaptureView } from "./components/ActiveCaptureView.tsx";
@@ -73,7 +79,11 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const [mode, setMode] = useState<TranscriptionMode>("live");
   const [activeMeeting, setActiveMeeting] = useState<MeetingDto | null>(null);
   const [liveSegments, setLiveSegments] = useState<TranscriptSegment[]>([]);
+  const [livePartials, setLivePartials] = useState<Partial<Record<AudioSource, TranscriptSegment>>>(
+    {},
+  );
   const [liveGaps, setLiveGaps] = useState<CaptureGap[]>([]);
+  const [reconnecting, setReconnecting] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [micLevelDbfs, setMicLevelDbfs] = useState(-100);
   const [systemLevelDbfs, setSystemLevelDbfs] = useState(-100);
@@ -110,7 +120,12 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       .then(async ([status, list, mics]) => {
         if (!active) return;
         setAppStatus(status);
-        setOnboardingDone(status.consentAccepted && status.model.status === "ready");
+        setOnboardingDone(
+          status.consentAccepted &&
+            (status.sttProvider === "deepgram"
+              ? status.hasDeepgramApiKey
+              : status.model.status === "ready"),
+        );
         setSelectedMicId(
           status.microphoneId ?? mics.find((d) => d.isDefault)?.id ?? mics[0]?.id ?? "",
         );
@@ -181,6 +196,8 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
           setActiveMeeting(meeting);
         }
         if (meeting.status === "transcribed" && isCurrent) {
+          setLivePartials({});
+          setReconnecting(false);
           void backend
             .getMeeting(meeting.id)
             .then((detail) => {
@@ -198,11 +215,30 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         const currentId = activeMeetingIdRef.current;
         if (currentId === meetingId) {
           setLiveSegments((prev) => mergeSegments(prev, segments));
+          setLivePartials((prev) => {
+            const next = { ...prev };
+            for (const seg of segments) {
+              delete next[seg.source];
+            }
+            return next;
+          });
           return;
         }
         if (currentId === null && startingCaptureRef.current) {
           const prev = pendingSegmentsRef.current.get(meetingId) ?? [];
           pendingSegmentsRef.current.set(meetingId, mergeSegments(prev, segments));
+        }
+      }),
+      backend.onTranscriptPartial(({ meetingId, segment }) => {
+        if (!active) return;
+        if (activeMeetingIdRef.current === meetingId) {
+          setLivePartials((prev) => ({ ...prev, [segment.source]: segment }));
+        }
+      }),
+      backend.onSttReconnecting(({ meetingId, reconnecting: isReconnecting }) => {
+        if (!active) return;
+        if (activeMeetingIdRef.current === meetingId) {
+          setReconnecting(isReconnecting);
         }
       }),
       backend.onCaptureGap(({ meetingId, gap }) => {
@@ -265,15 +301,49 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     );
   }
 
+  const handleProviderChange = async (provider: SttProvider) => {
+    await backend.setSttProvider(provider);
+    setAppStatus((prev) => (prev ? { ...prev, sttProvider: provider } : prev));
+  };
+
+  const handleRegionChange = async (region: DeepgramRegion) => {
+    await backend.setDeepgramRegion(region);
+    setAppStatus((prev) => (prev ? { ...prev, deepgramRegion: region } : prev));
+  };
+
+  const handleDiarizeChange = async (enabled: boolean) => {
+    await backend.setDeepgramDiarize(enabled);
+    setAppStatus((prev) => (prev ? { ...prev, deepgramDiarize: enabled } : prev));
+  };
+
+  const handleSaveApiKey = async (apiKey: string) => {
+    await backend.setDeepgramApiKey(apiKey);
+    setAppStatus((prev) => (prev ? { ...prev, hasDeepgramApiKey: true } : prev));
+  };
+
+  const handleDeleteApiKey = async () => {
+    await backend.deleteDeepgramApiKey();
+    setAppStatus((prev) => (prev ? { ...prev, hasDeepgramApiKey: false } : prev));
+  };
+
   if (!onboardingDone) {
     return (
       <OnboardingWizard
         backend={backend}
         initialConsent={appStatus.consentAccepted}
         initialMicId={appStatus.microphoneId}
+        sttProvider={appStatus.sttProvider}
+        deepgramRegion={appStatus.deepgramRegion}
+        deepgramDiarize={appStatus.deepgramDiarize}
+        hasDeepgramApiKey={appStatus.hasDeepgramApiKey}
         model={appStatus.model}
         downloadProgress={downloadProgress}
         modelError={modelError}
+        onProviderChange={handleProviderChange}
+        onRegionChange={handleRegionChange}
+        onDiarizeChange={handleDiarizeChange}
+        onSaveApiKey={handleSaveApiKey}
+        onDeleteApiKey={handleDeleteApiKey}
         onComplete={() => setOnboardingDone(true)}
       />
     );
@@ -284,7 +354,9 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setActiveMeeting(null);
     activeMeetingIdRef.current = null;
     setLiveSegments([]);
+    setLivePartials({});
     setLiveGaps([]);
+    setReconnecting(false);
     setElapsedMs(0);
     setCaptureError(null);
     setGlobalError(null);
@@ -312,7 +384,9 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setGlobalError(null);
     // Limpa estado antes de iniciar para não descartar eventos emitidos durante startRecording
     setLiveSegments([]);
+    setLivePartials({});
     setLiveGaps([]);
+    setReconnecting(false);
     setElapsedMs(0);
     pendingSegmentsRef.current.clear();
     pendingGapsRef.current.clear();
@@ -322,6 +396,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         title: draftTitle.trim() || undefined,
         microphoneId: selectedMicId || undefined,
         mode,
+        sttProvider: appStatus.sttProvider,
       });
       activeMeetingIdRef.current = m.id;
       setActiveMeeting(m);
@@ -489,11 +564,17 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
                 .setTranscriptionMode(next)
                 .catch((err) => setCaptureError(extractErrorMessage(err)));
             }}
+            sttProvider={appStatus.sttProvider}
+            hasDeepgramApiKey={appStatus.hasDeepgramApiKey}
             elapsedMs={elapsedMs}
             micLevelDbfs={micLevelDbfs}
             systemLevelDbfs={systemLevelDbfs}
             segments={liveSegments}
+            partials={Object.values(livePartials).filter(
+              (seg): seg is TranscriptSegment => seg !== undefined,
+            )}
             gaps={liveGaps}
+            reconnecting={reconnecting}
             errorMessage={captureError}
             busy={busy}
             onStart={() => void handleStartRecording()}
@@ -540,6 +621,10 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         devices={devices}
         selectedMicId={selectedMicId}
         mode={mode}
+        sttProvider={appStatus.sttProvider}
+        deepgramRegion={appStatus.deepgramRegion}
+        deepgramDiarize={appStatus.deepgramDiarize}
+        hasDeepgramApiKey={appStatus.hasDeepgramApiKey}
         theme={theme}
         model={appStatus.model}
         errorMessage={settingsError}
@@ -553,6 +638,36 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
           void backend
             .setTranscriptionMode(next)
             .catch((err) => setSettingsError(extractErrorMessage(err)));
+        }}
+        onProviderChange={(next) => {
+          setSettingsError(null);
+          void handleProviderChange(next).catch((err) =>
+            setSettingsError(extractErrorMessage(err)),
+          );
+        }}
+        onRegionChange={(next) => {
+          setSettingsError(null);
+          void handleRegionChange(next).catch((err) => setSettingsError(extractErrorMessage(err)));
+        }}
+        onDiarizeChange={(next) => {
+          setSettingsError(null);
+          void handleDiarizeChange(next).catch((err) => setSettingsError(extractErrorMessage(err)));
+        }}
+        onSaveApiKey={async (key) => {
+          setSettingsError(null);
+          try {
+            await handleSaveApiKey(key);
+          } catch (err) {
+            setSettingsError(extractErrorMessage(err));
+          }
+        }}
+        onDeleteApiKey={async () => {
+          setSettingsError(null);
+          try {
+            await handleDeleteApiKey();
+          } catch (err) {
+            setSettingsError(extractErrorMessage(err));
+          }
         }}
         onThemeChange={setTheme}
         onVerifyModel={() => {

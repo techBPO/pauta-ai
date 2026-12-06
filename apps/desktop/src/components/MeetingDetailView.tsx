@@ -106,7 +106,19 @@ export function MeetingDetailView({ detail, onRename, onDelete }: MeetingDetailV
                 <span className="font-mono-tabular">{formatDurationMs(meeting.durationMs)}</span>
                 <span>·</span>
                 <span>{formatStatusLabel(meeting.status, meeting.interrupted)}</span>
-                {meeting.status === "transcribed" && (
+                <span>·</span>
+                <span>
+                  {meeting.sttProvider === "deepgram" ? "Deepgram Nova-3" : "Whisper local"}
+                </span>
+                {meeting.sttProvider === "deepgram" && (
+                  <>
+                    <span>·</span>
+                    <span className="font-mono-tabular">
+                      Duração faturável: {formatDurationMs(meeting.billableDurationMs ?? 0)}
+                    </span>
+                  </>
+                )}
+                {meeting.status === "transcribed" && meeting.sttProvider !== "deepgram" && (
                   <>
                     <span>·</span>
                     <span>Áudio temporário descartado</span>
