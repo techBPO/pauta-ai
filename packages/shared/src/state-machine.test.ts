@@ -26,6 +26,16 @@ describe("Meeting state machine (INV-06)", () => {
 
     state = transitionMeetingState(state, { type: "COMPLETE_TRANSCRIPTION" });
     expect(state).toEqual({ status: "transcribed", failedStage: null });
+
+    state = transitionMeetingState(state, { type: "START_AI_PROCESSING" });
+    expect(state).toEqual({ status: "processing", failedStage: null });
+
+    state = transitionMeetingState(state, { type: "COMPLETE_AI_PROCESSING" });
+    expect(state).toEqual({ status: "ready", failedStage: null });
+
+    // Reprocessamento manual a partir de ready
+    state = transitionMeetingState(state, { type: "START_AI_PROCESSING" });
+    expect(state).toEqual({ status: "processing", failedStage: null });
   });
 
   it("permite encerrar diretamente a partir de paused", () => {
@@ -65,12 +75,15 @@ describe("Meeting state machine (INV-06)", () => {
       transcription: "recording",
       finalization: "finalizing",
       persistence: "finalizing",
+      ai_processing: "processing",
     } as const;
 
     for (const [stage, expectedStatus] of Object.entries(expectedRetryStatus)) {
       const typedStage = stage as keyof typeof expectedRetryStatus;
+      const fromStatus =
+        typedStage === "ai_processing" ? ("processing" as const) : ("recording" as const);
       const failed = transitionMeetingState(
-        { status: "recording", failedStage: null },
+        { status: fromStatus, failedStage: null },
         { type: "FAIL", stage: typedStage },
       );
       expect(failed).toEqual({ status: "failed", failedStage: typedStage });
@@ -92,8 +105,13 @@ describe("Meeting state machine (INV-06)", () => {
       "paused->failed",
       "finalizing->transcribed",
       "finalizing->failed",
+      "transcribed->processing",
+      "processing->ready",
+      "processing->failed",
+      "ready->processing",
       "failed->recording",
       "failed->finalizing",
+      "failed->processing",
     ]);
 
     const eventArb = fc.oneof(
@@ -102,6 +120,8 @@ describe("Meeting state machine (INV-06)", () => {
       fc.constant({ type: "RESUME" as const }),
       fc.constant({ type: "FINISH" as const }),
       fc.constant({ type: "COMPLETE_TRANSCRIPTION" as const }),
+      fc.constant({ type: "START_AI_PROCESSING" as const }),
+      fc.constant({ type: "COMPLETE_AI_PROCESSING" as const }),
       fc.constant({ type: "RETRY" as const }),
       fc
         .constantFrom(
@@ -109,6 +129,7 @@ describe("Meeting state machine (INV-06)", () => {
           "transcription" as const,
           "finalization" as const,
           "persistence" as const,
+          "ai_processing" as const,
         )
         .map((stage) => ({ type: "FAIL" as const, stage })),
     );

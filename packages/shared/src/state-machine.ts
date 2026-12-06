@@ -11,6 +11,8 @@ export type MeetingEvent =
   | { type: "RESUME" }
   | { type: "FINISH" }
   | { type: "COMPLETE_TRANSCRIPTION" }
+  | { type: "START_AI_PROCESSING" }
+  | { type: "COMPLETE_AI_PROCESSING" }
   | { type: "FAIL"; stage: MeetingFailureStage }
   | { type: "RETRY" };
 
@@ -19,8 +21,10 @@ const ALLOWED_TRANSITIONS: Record<MeetingStatus, readonly MeetingStatus[]> = {
   recording: ["paused", "finalizing", "failed"],
   paused: ["recording", "finalizing", "failed"],
   finalizing: ["transcribed", "failed"],
-  transcribed: [],
-  failed: ["recording", "finalizing"],
+  transcribed: ["processing"],
+  processing: ["ready", "failed"],
+  ready: ["processing"],
+  failed: ["recording", "finalizing", "processing"],
 };
 
 export function createInitialMeetingState(): MeetingState {
@@ -70,14 +74,28 @@ export function transitionMeetingState(current: MeetingState, event: MeetingEven
       }
       return { status: "transcribed", failedStage: null };
     }
+    case "START_AI_PROCESSING": {
+      if (current.status !== "transcribed" && current.status !== "ready") {
+        throw new Error(`Transição inválida: START_AI_PROCESSING em ${current.status}`);
+      }
+      return { status: "processing", failedStage: null };
+    }
+    case "COMPLETE_AI_PROCESSING": {
+      if (current.status !== "processing") {
+        throw new Error(`Transição inválida: COMPLETE_AI_PROCESSING em ${current.status}`);
+      }
+      return { status: "ready", failedStage: null };
+    }
     case "RETRY": {
       if (current.status !== "failed" || current.failedStage === null) {
         throw new Error(`Transição inválida: RETRY em ${current.status}`);
       }
       const nextStatus: MeetingStatus =
-        current.failedStage === "finalization" || current.failedStage === "persistence"
-          ? "finalizing"
-          : "recording";
+        current.failedStage === "ai_processing"
+          ? "processing"
+          : current.failedStage === "finalization" || current.failedStage === "persistence"
+            ? "finalizing"
+            : "recording";
       return { status: nextStatus, failedStage: null };
     }
   }
