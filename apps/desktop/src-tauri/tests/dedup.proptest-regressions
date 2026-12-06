@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 13a6d818f71428b1a4a3d091f46e6f911bdb99b49f9d9842cb3f5b47e8a0cc68 # shrinks to brutas = [(40, 120, 1), (40, 120, 1)], bloco = 160, janela_max = 12000, sobreposicao = 2000

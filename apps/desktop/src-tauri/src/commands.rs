@@ -1,0 +1,686 @@
+//! Runtime Tauri (Windows): estado do app, comandos IPC tipados para a UI e eventos
+//! em tempo real.
+//!
+//! Eventos emitidos:
+//! - `meeting://status` (`MeetingDto`): toda mudança de status da reunião;
+//! - `capture://gap` (`{ meetingId, gap }`): lacuna registrada (INV-03);
+//! - `capture://level` (`{ source, level }`): nível dos dois canais (~10/s);
+//! - `transcript://segments` (`{ meetingId, segments }`): segmentos finais;
+//! - `model://progress` (`DownloadProgress`) e `model://status` (`ModelInfo`).
+//!
+//! A janela `pill` (sempre no topo) aparece ao gravar ou pausar e some fora disso.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::capture::level::SignalLevel;
+use crate::capture::temp;
+use crate::capture::windows_wasapi::{self, AudioDevice, WasapiBackend};
+use crate::capture::{AudioSource, CaptureGap};
+use crate::logging::{LogValue, Logger};
+use crate::session::{RecordingSession, SessionConfig, SessionError, SessionObserver};
+use crate::state::{FailureStage, MeetingEvent, MeetingStatus, TranscriptionMode};
+use crate::storage::{Meeting, MeetingDetailDto, MeetingDto, Storage, StorageError};
+use crate::stt::TranscriptSegment;
+use crate::stt::live::WindowConfig;
+use crate::stt::model::{DownloadProgress, ModelError, ModelStatus, ModelStore, SMALL_MODEL};
+use crate::stt::whisper::WhisperCli;
+
+const SETTING_CONSENT: &str = "consent_accepted";
+const SETTING_MICROPHONE: &str = "microphone_id";
+const SETTING_MODE: &str = "transcription_mode";
+const SETTING_WHISPER_CLI: &str = "whisper_cli_path";
+
+/// Erro devolvido à UI: código estável + mensagem genérica em pt-BR (nunca conteúdo).
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandError {
+    pub code: String,
+    pub message: String,
+}
+
+impl CommandError {
+    fn new(code: &str, message: &str) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<StorageError> for CommandError {
+    fn from(e: StorageError) -> Self {
+        Self::new(e.code(), &e.to_string())
+    }
+}
+
+impl From<SessionError> for CommandError {
+    fn from(e: SessionError) -> Self {
+        Self::new(e.code(), &e.to_string())
+    }
+}
+
+impl From<ModelError> for CommandError {
+    fn from(e: ModelError) -> Self {
+        Self::new(e.code(), &e.to_string())
+    }
+}
+
+impl From<crate::session::BackendError> for CommandError {
+    fn from(e: crate::session::BackendError) -> Self {
+        Self::new(e.code, &e.to_string())
+    }
+}
+
+type CmdResult<T> = Result<T, CommandError>;
+
+pub struct AppState {
+    storage: Arc<Mutex<Storage>>,
+    models: Arc<ModelStore>,
+    data_dir: PathBuf,
+    resource_dir: Option<PathBuf>,
+    temp_root: PathBuf,
+    recording: Mutex<Option<RecordingSession>>,
+    download_cancel: Arc<AtomicBool>,
+    downloading: Arc<AtomicBool>,
+    logger: Logger,
+}
+
+impl AppState {
+    fn init(app: &AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
+        let logger = Logger::stderr();
+        let data_dir = app.path().app_data_dir()?;
+        std::fs::create_dir_all(&data_dir)?;
+        let temp_root = data_dir.join("tmp-audio");
+        // Áudio temporário de uma execução que caiu nunca fica no disco.
+        let removed = temp::cleanup_orphans(&temp_root).unwrap_or(0);
+        let mut storage = Storage::open(&data_dir.join("pauta.sqlite3"))?;
+        let recovered = storage.recover_interrupted()?;
+        logger.info(
+            "app.started",
+            &[
+                ("recovered_meetings", LogValue::from(recovered.len())),
+                ("orphan_temp_removed", LogValue::from(removed)),
+            ],
+        );
+        Ok(Self {
+            storage: Arc::new(Mutex::new(storage)),
+            models: Arc::new(ModelStore::new(&data_dir.join("models"), SMALL_MODEL)),
+            resource_dir: app.path().resource_dir().ok(),
+            data_dir,
+            temp_root,
+            recording: Mutex::new(None),
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            downloading: Arc::new(AtomicBool::new(false)),
+            logger,
+        })
+    }
+
+    fn storage(&self) -> MutexGuard<'_, Storage> {
+        self.storage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn recording(&self) -> MutexGuard<'_, Option<RecordingSession>> {
+        self.recording.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `whisper-cli.exe`: caminho configurado, recurso empacotado ou pasta de dados.
+    fn whisper_cli(&self) -> Option<PathBuf> {
+        let configured = self
+            .storage()
+            .get_setting(SETTING_WHISPER_CLI)
+            .ok()
+            .flatten()
+            .map(PathBuf::from);
+        let candidates = configured.into_iter().chain(
+            [
+                self.resource_dir.as_ref().map(|r| r.join("whisper")),
+                Some(self.data_dir.join("whisper")),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|d| d.join("whisper-cli.exe")),
+        );
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    fn model_info(&self) -> ModelInfo {
+        let spec = self.models.spec();
+        ModelInfo {
+            name: spec.name,
+            status: self.models.status(),
+            approx_size_bytes: spec.approx_size_bytes,
+            path: self.models.path().display().to_string(),
+            downloading: self.downloading.load(Ordering::SeqCst),
+            engine_available: self.whisper_cli().is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub name: &'static str,
+    pub status: ModelStatus,
+    pub approx_size_bytes: u64,
+    pub path: String,
+    pub downloading: bool,
+    /// O executável `whisper-cli` foi encontrado.
+    pub engine_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStatus {
+    pub consent_accepted: bool,
+    pub microphone_id: Option<String>,
+    pub transcription_mode: TranscriptionMode,
+    pub model: ModelInfo,
+    pub active_meeting_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GapEvent<'a> {
+    meeting_id: &'a str,
+    gap: &'a CaptureGap,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentsEvent<'a> {
+    meeting_id: &'a str,
+    segments: &'a [TranscriptSegment],
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LevelEvent {
+    source: AudioSource,
+    level: SignalLevel,
+}
+
+fn set_pill_visible(app: &AppHandle, visible: bool) {
+    if let Some(w) = app.get_webview_window("pill") {
+        let _ = if visible { w.show() } else { w.hide() };
+    }
+}
+
+/// Repassa os eventos da sessão para as janelas.
+struct TauriObserver {
+    app: AppHandle,
+}
+
+impl SessionObserver for TauriObserver {
+    fn on_status(&self, meeting: &Meeting) {
+        set_pill_visible(
+            &self.app,
+            matches!(
+                meeting.status,
+                MeetingStatus::Recording | MeetingStatus::Paused
+            ),
+        );
+        let _ = self.app.emit("meeting://status", MeetingDto::from(meeting));
+    }
+    fn on_gap(&self, meeting_id: &str, gap: &CaptureGap) {
+        let _ = self.app.emit("capture://gap", GapEvent { meeting_id, gap });
+    }
+    fn on_segments(&self, meeting_id: &str, segments: &[TranscriptSegment]) {
+        let _ = self.app.emit(
+            "transcript://segments",
+            SegmentsEvent {
+                meeting_id,
+                segments,
+            },
+        );
+    }
+    fn on_level(&self, source: AudioSource, level: SignalLevel) {
+        let _ = self
+            .app
+            .emit("capture://level", LevelEvent { source, level });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding e ajustes
+
+#[tauri::command]
+fn get_app_status(state: State<'_, AppState>) -> CmdResult<AppStatus> {
+    let s = state.storage();
+    let consent = s.get_setting(SETTING_CONSENT)?.as_deref() == Some("true");
+    let microphone_id = s.get_setting(SETTING_MICROPHONE)?;
+    let mode = s
+        .get_setting(SETTING_MODE)?
+        .and_then(|m| TranscriptionMode::parse(&m))
+        .unwrap_or(TranscriptionMode::Live);
+    drop(s);
+    let active = state
+        .recording()
+        .as_ref()
+        .map(|r| r.meeting_id().to_string());
+    Ok(AppStatus {
+        consent_accepted: consent,
+        microphone_id,
+        transcription_mode: mode,
+        model: state.model_info(),
+        active_meeting_id: active,
+    })
+}
+
+/// Passo 1 do onboarding: o usuário confirmou que o loopback captura todo o áudio do
+/// sistema e que vai avisar os participantes.
+#[tauri::command]
+fn accept_consent(state: State<'_, AppState>) -> CmdResult<()> {
+    state.storage().set_setting(SETTING_CONSENT, "true")?;
+    state.logger.info("onboarding.consent_accepted", &[]);
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_microphones() -> CmdResult<Vec<AudioDevice>> {
+    tauri::async_runtime::spawn_blocking(windows_wasapi::list_input_devices)
+        .await
+        .map_err(|_| CommandError::new("internal", "falha interna"))?
+        .map_err(Into::into)
+}
+
+/// Nível do microfone durante `duration_ms` (padrão 300 ms), para o medidor da UI.
+#[tauri::command]
+async fn measure_microphone_level(
+    device_id: Option<String>,
+    duration_ms: Option<u64>,
+) -> CmdResult<SignalLevel> {
+    let duration = Duration::from_millis(duration_ms.unwrap_or(300).clamp(50, 3_000));
+    tauri::async_runtime::spawn_blocking(move || {
+        windows_wasapi::measure_input_level(device_id, duration)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+fn set_microphone(state: State<'_, AppState>, device_id: String) -> CmdResult<()> {
+    state
+        .storage()
+        .set_setting(SETTING_MICROPHONE, &device_id)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_transcription_mode(state: State<'_, AppState>, mode: TranscriptionMode) -> CmdResult<()> {
+    state.storage().set_setting(SETTING_MODE, mode.as_str())?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Modelo `small`
+
+#[tauri::command]
+fn get_model_status(state: State<'_, AppState>) -> CmdResult<ModelInfo> {
+    Ok(state.model_info())
+}
+
+/// Confere o SHA-256 do modelo instalado (rejeita e apaga se estiver corrompido).
+#[tauri::command]
+async fn verify_model(app: AppHandle) -> CmdResult<ModelInfo> {
+    let models = app.state::<AppState>().models.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || models.verified_path())
+        .await
+        .map_err(|_| CommandError::new("internal", "falha interna"))?;
+    let state = app.state::<AppState>();
+    let info = state.model_info();
+    let _ = app.emit("model://status", &info);
+    r?;
+    Ok(info)
+}
+
+/// Inicia (ou retoma) o download do modelo em segundo plano. Progresso e resultado
+/// chegam pelos eventos `model://progress` e `model://status`.
+#[tauri::command]
+fn start_model_download(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ModelInfo> {
+    if state.downloading.swap(true, Ordering::SeqCst) {
+        return Ok(state.model_info());
+    }
+    state.download_cancel.store(false, Ordering::SeqCst);
+    let models = state.models.clone();
+    let cancel = state.download_cancel.clone();
+    let downloading = state.downloading.clone();
+    let logger = state.logger.clone();
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        logger.info(
+            "model.download_started",
+            &[("resume_from", LogValue::U64(models.resume_offset()))],
+        );
+        let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+        let mut on_progress = |p: DownloadProgress| {
+            if last_emit.elapsed() >= Duration::from_millis(200)
+                || Some(p.downloaded_bytes) == p.total_bytes
+            {
+                let _ = handle.emit("model://progress", p);
+                last_emit = std::time::Instant::now();
+            }
+        };
+        let r = models.download(&mut on_progress, &cancel);
+        downloading.store(false, Ordering::SeqCst);
+        match &r {
+            Ok(_) => logger.info("model.installed", &[]),
+            Err(e) => logger.warn(
+                "model.download_failed",
+                &[("code", LogValue::Code(e.code()))],
+            ),
+        }
+        let state = handle.state::<AppState>();
+        let _ = handle.emit("model://status", state.model_info());
+        if let Err(e) = r {
+            let _ = handle.emit("model://error", CommandError::from(e));
+        }
+    });
+    Ok(state.model_info())
+}
+
+#[tauri::command]
+fn cancel_model_download(state: State<'_, AppState>) -> CmdResult<()> {
+    state.download_cancel.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Gravação
+
+fn start_session(
+    app: &AppHandle,
+    state: &AppState,
+    meeting_id: String,
+    mode: TranscriptionMode,
+    mic: Option<String>,
+) -> CmdResult<MeetingDto> {
+    let mut slot = state.recording();
+    if slot.is_some() {
+        return Err(CommandError::new(
+            "already_recording",
+            "já existe uma gravação em andamento",
+        ));
+    }
+    let model = state.models.verified_path()?;
+    let cli = state.whisper_cli().ok_or_else(|| {
+        CommandError::new(
+            "engine_not_found",
+            "o executável whisper-cli não foi encontrado",
+        )
+    })?;
+    let engine = WhisperCli::new(
+        cli,
+        model,
+        state.temp_root.join(&meeting_id).join("whisper"),
+    );
+    let cfg = SessionConfig {
+        meeting_id: meeting_id.clone(),
+        mode,
+        temp_root: state.temp_root.clone(),
+        window: WindowConfig::default(),
+        gap_tolerance_100ns: 20_000,
+    };
+    let session = RecordingSession::start(
+        cfg,
+        Box::new(WasapiBackend::new(mic)),
+        Box::new(engine),
+        state.storage.clone(),
+        Arc::new(TauriObserver { app: app.clone() }),
+        state.logger.clone(),
+    )?;
+    *slot = Some(session);
+    drop(slot);
+    let m = state
+        .storage()
+        .meeting(&meeting_id)?
+        .ok_or(StorageError::NotFound)?;
+    Ok(MeetingDto::from(&m))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartRecordingRequest {
+    pub title: Option<String>,
+    pub microphone_id: Option<String>,
+    pub mode: Option<TranscriptionMode>,
+}
+
+/// Cria a reunião e começa a gravar (exige consentimento, modelo verificado e o
+/// executável do Whisper).
+#[tauri::command]
+fn start_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: StartRecordingRequest,
+) -> CmdResult<MeetingDto> {
+    let (consent, saved_mic) = {
+        let s = state.storage();
+        (
+            s.get_setting(SETTING_CONSENT)?.as_deref() == Some("true"),
+            s.get_setting(SETTING_MICROPHONE)?,
+        )
+    };
+    if !consent {
+        return Err(CommandError::new(
+            "consent_required",
+            "aceite o aviso de captura antes de gravar",
+        ));
+    }
+    let mode = request.mode.unwrap_or(TranscriptionMode::Live);
+    let meeting = state
+        .storage()
+        .create_meeting(request.title.as_deref().unwrap_or(""), mode)?;
+    let mic = request.microphone_id.or(saved_mic);
+    match start_session(&app, &state, meeting.id.clone(), mode, mic) {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            // Sem sessão, a reunião em rascunho não tem conteúdo: não deixa lixo.
+            if let Ok(Some(m)) = state.storage().meeting(&meeting.id)
+                && m.status == MeetingStatus::Draft
+            {
+                let _ = state.storage().delete_meeting(&meeting.id);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+fn pause_recording(state: State<'_, AppState>) -> CmdResult<MeetingDto> {
+    let slot = state.recording();
+    let s = slot
+        .as_ref()
+        .ok_or_else(|| CommandError::new("not_recording", "nenhuma gravação em andamento"))?;
+    Ok(MeetingDto::from(&s.pause()?))
+}
+
+#[tauri::command]
+fn resume_recording(state: State<'_, AppState>) -> CmdResult<MeetingDto> {
+    let slot = state.recording();
+    let s = slot
+        .as_ref()
+        .ok_or_else(|| CommandError::new("not_recording", "nenhuma gravação em andamento"))?;
+    Ok(MeetingDto::from(&s.resume()?))
+}
+
+/// Duração gravada até agora, sem as pausas (cronômetro da UI e da pill).
+#[tauri::command]
+fn recording_elapsed_ms(state: State<'_, AppState>) -> CmdResult<Option<u64>> {
+    Ok(state.recording().as_ref().map(|s| s.elapsed_ms()))
+}
+
+/// Encerra a captura e devolve a reunião em `finalizing`; a transcrição do que falta
+/// termina em segundo plano e chega por `meeting://status`.
+#[tauri::command]
+fn stop_recording(state: State<'_, AppState>) -> CmdResult<MeetingDto> {
+    let mut session = state
+        .recording()
+        .take()
+        .ok_or_else(|| CommandError::new("not_recording", "nenhuma gravação em andamento"))?;
+    let m = session.begin_stop()?;
+    let logger = state.logger.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = session.wait() {
+            logger.error(
+                "session.finish_failed",
+                &[("code", LogValue::Code(e.code()))],
+            );
+        }
+    });
+    Ok(MeetingDto::from(&m))
+}
+
+/// "Tentar novamente" numa reunião com falha: falha de captura/transcrição volta a
+/// gravar; falha de finalização/persistência conclui com os segmentos já salvos.
+#[tauri::command]
+fn retry_meeting(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<MeetingDto> {
+    let m = state
+        .storage()
+        .meeting(&id)?
+        .ok_or(StorageError::NotFound)?;
+    if m.status != MeetingStatus::Failed {
+        return Err(CommandError::new(
+            "invalid_transition",
+            "a reunião não está com falha",
+        ));
+    }
+    match m.failed_stage {
+        Some(FailureStage::Finalization | FailureStage::Persistence) => {
+            let mut s = state.storage();
+            s.apply_event(&id, MeetingEvent::Retry)?;
+            let done = s.apply_event(&id, MeetingEvent::CompleteTranscription)?;
+            drop(s);
+            let _ = app.emit("meeting://status", MeetingDto::from(&done));
+            Ok(MeetingDto::from(&done))
+        }
+        _ => {
+            let mic = state.storage().get_setting(SETTING_MICROPHONE)?;
+            start_session(&app, &state, id, m.mode, mic)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reuniões
+
+#[tauri::command]
+fn list_meetings(state: State<'_, AppState>) -> CmdResult<Vec<MeetingDto>> {
+    Ok(state
+        .storage()
+        .list_meetings()?
+        .iter()
+        .map(MeetingDto::from)
+        .collect())
+}
+
+#[tauri::command]
+fn get_meeting(state: State<'_, AppState>, id: String) -> CmdResult<MeetingDetailDto> {
+    let d = state
+        .storage()
+        .meeting_detail(&id)?
+        .ok_or(StorageError::NotFound)?;
+    Ok(MeetingDetailDto::from(&d))
+}
+
+#[tauri::command]
+fn rename_meeting(state: State<'_, AppState>, id: String, title: String) -> CmdResult<MeetingDto> {
+    let mut s = state.storage();
+    s.rename_meeting(&id, &title)?;
+    let m = s.meeting(&id)?.ok_or(StorageError::NotFound)?;
+    Ok(MeetingDto::from(&m))
+}
+
+/// Exclusão permanente: SQLite (reunião, segmentos, lacunas) e áudio temporário.
+#[tauri::command]
+fn delete_meeting(state: State<'_, AppState>, id: String) -> CmdResult<bool> {
+    if state
+        .recording()
+        .as_ref()
+        .is_some_and(|r| r.meeting_id() == id)
+    {
+        return Err(CommandError::new(
+            "meeting_in_use",
+            "encerre a gravação antes de excluir",
+        ));
+    }
+    let m = state.storage().meeting(&id)?;
+    if m.is_some_and(|m| m.status == MeetingStatus::Finalizing) {
+        return Err(CommandError::new(
+            "meeting_in_use",
+            "aguarde a finalização antes de excluir",
+        ));
+    }
+    let deleted = state.storage().delete_meeting(&id)?;
+    if let Ok(t) = temp::TempAudio::create(&state.temp_root, &id) {
+        let _ = t.discard();
+    }
+    state
+        .logger
+        .info("meeting.deleted", &[("found", LogValue::Bool(deleted))]);
+    Ok(deleted)
+}
+
+// ---------------------------------------------------------------------------
+// Janelas
+
+#[tauri::command]
+fn show_pill(app: AppHandle) {
+    set_pill_visible(&app, true);
+}
+
+#[tauri::command]
+fn hide_pill(app: AppHandle) {
+    set_pill_visible(&app, false);
+}
+
+/// Traz a janela principal para a frente (botão "Abrir janela" da pill).
+#[tauri::command]
+fn focus_main(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let state = AppState::init(app.handle())?;
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_status,
+            accept_consent,
+            list_microphones,
+            measure_microphone_level,
+            set_microphone,
+            set_transcription_mode,
+            get_model_status,
+            verify_model,
+            start_model_download,
+            cancel_model_download,
+            start_recording,
+            pause_recording,
+            resume_recording,
+            recording_elapsed_ms,
+            stop_recording,
+            retry_meeting,
+            list_meetings,
+            get_meeting,
+            rename_meeting,
+            delete_meeting,
+            show_pill,
+            hide_pill,
+            focus_main,
+        ])
+        .run(tauri::generate_context!())
+        .expect("falha ao iniciar o Pauta");
+}
