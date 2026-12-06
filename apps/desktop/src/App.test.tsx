@@ -378,6 +378,7 @@ const READY_STATUS: AppStatus = {
 afterEach(() => {
   cleanup();
   window.location.hash = "";
+  window.localStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -1032,7 +1033,7 @@ describe("Pauta Desktop UI (Spec 002)", () => {
 });
 
 describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
-  it("atende diretrizes SIWC OSS nos Ajustes: Continue with ChatGPT, aviso, badge e Manage usage", async () => {
+  it("atende diretrizes SIWC OSS nos Ajustes: Continue with ChatGPT, aviso após primeiro login, badge e Manage usage", async () => {
     const user = userEvent.setup();
     const { backend } = createMockBackend(READY_STATUS);
 
@@ -1040,15 +1041,21 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
     await screen.findByText(/Nenhuma reunião gravada ainda/i);
 
     await user.click(screen.getByRole("button", { name: /Ajustes/i }));
-    expect(screen.getByText(/You're using your ChatGPT plan/i)).toBeInTheDocument();
+    // Antes do login não exibe aviso de uso do plano
+    expect(screen.queryByText(/You're using your ChatGPT plan/i)).not.toBeInTheDocument();
     expect(screen.getByText(/nunca áudio/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Continue with ChatGPT/i }));
     expect(backend.startCodexLogin).toHaveBeenCalledTimes(1);
 
-    expect(await screen.findByText(/Using ChatGPT plan/i)).toBeInTheDocument();
+    // Após o primeiro login exibe o aviso uma única vez com opção de dispensar + badge + Manage usage
+    expect(await screen.findByText(/You're using your ChatGPT plan/i)).toBeInTheDocument();
+    expect(screen.getByText(/Using ChatGPT plan/i)).toBeInTheDocument();
     const manageLink = screen.getByRole("link", { name: /Manage usage/i });
     expect(manageLink).toHaveAttribute("href", "https://chatgpt.com/#settings/Account");
+
+    await user.click(screen.getByRole("button", { name: /^Entendi$/i }));
+    expect(screen.queryByText(/You're using your ChatGPT plan/i)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Desconectar/i }));
     expect(backend.disconnectCodex).toHaveBeenCalledTimes(1);
@@ -1239,9 +1246,127 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
     await user.click(await screen.findByText("Retrospectiva"));
     await user.click(await screen.findByRole("button", { name: /^Gerar resumo$/i }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      /Limite de uso do ChatGPT atingido \(429\)/i,
-    );
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Limite de uso do ChatGPT atingido \(429\)/i);
+    // Diretrizes SIWC OSS: Manage usage como ação principal no banner de limite
+    expect(alert.querySelector('a[href="https://chatgpt.com/#settings/Account"]')).not.toBeNull();
+    // Preserva 100% da transcrição e das notas manuais
     expect(screen.getByText("Transcrição intacta mesmo com erro 429.")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Anotações manuais/i)).toHaveValue("Nota preservada");
+  });
+
+  it("trata erro 403 preservando transcrição/notas e impede geração atrasada de sobrescrever outra reunião", async () => {
+    const user = userEvent.setup();
+    const meetingA: MeetingDetailDto = {
+      meeting: {
+        id: "m-race-a",
+        title: "Reunião A",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T15:00:00Z",
+        endedAt: "2026-12-06T15:10:00Z",
+        durationMs: 600_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "seg-a",
+          source: "microphone",
+          startMs: 1_000,
+          endMs: 3_000,
+          text: "Fala da reunião A.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "Nota A",
+      latestSummary: null,
+    };
+    const meetingB: MeetingDetailDto = {
+      meeting: {
+        id: "m-race-b",
+        title: "Reunião B",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T16:00:00Z",
+        endedAt: "2026-12-06T16:10:00Z",
+        durationMs: 600_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+      },
+      segments: [
+        {
+          id: "seg-b",
+          source: "system",
+          startMs: 1_000,
+          endMs: 3_000,
+          text: "Fala da reunião B.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "Nota B preservada",
+      latestSummary: null,
+    };
+
+    const { backend } = createMockBackend(
+      { ...READY_STATUS, codexConnected: true, codexAccountLabel: "dev@example.com" },
+      [meetingA, meetingB],
+    );
+
+    let resolveA: ((v: SummaryVersion) => void) | null = null;
+    backend.generateMeetingSummary = vi.fn((meetingId: string) => {
+      if (meetingId === "m-race-a") {
+        return new Promise<SummaryVersion>((resolve) => {
+          resolveA = resolve;
+        });
+      }
+      return Promise.reject({
+        code: "subscription_sharing_user_not_eligible",
+        message: "conta não elegível (403)",
+      });
+    });
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByText("Reunião A"));
+    await user.click(screen.getByRole("button", { name: /^Gerar resumo$/i }));
+
+    // Usuário troca para Reunião B antes da geração de A concluir
+    await user.click(screen.getByText("Reunião B"));
+    expect(await screen.findByText("Fala da reunião B.")).toBeInTheDocument();
+
+    // A termina atrasada e NÃO pode sobrescrever o detalhe de B
+    await act(async () => {
+      resolveA?.({
+        id: "sum-a",
+        meetingId: "m-race-a",
+        templateId: "tpl-technical",
+        summary: "Resumo atrasado de A.",
+        decisions: [],
+        actionItems: [],
+        openQuestions: [],
+        topics: [],
+        createdAt: "2026-12-06T16:05:00Z",
+      });
+    });
+    expect(screen.getByText("Fala da reunião B.")).toBeInTheDocument();
+    expect(screen.queryByText("Resumo atrasado de A.")).not.toBeInTheDocument();
+
+    // Na Reunião B, erro 403 preserva transcrição e notas
+    await user.click(screen.getByRole("button", { name: /^Gerar resumo$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Conta ChatGPT não elegível \(403\)/i,
+    );
+    expect(screen.getByText("Fala da reunião B.")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Anotações manuais/i)).toHaveValue("Nota B preservada");
   });
 });

@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type ActionItemStatus,
   extractErrorCode,
@@ -75,22 +75,68 @@ export function MeetingDetailView({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  const notesRef = useRef(initialNotes);
+  const lastSavedNotesRef = useRef(initialNotes);
+  const notesDebounceRef = useRef<number | null>(null);
+  const notesSavedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (notesDebounceRef.current !== null) {
+        window.clearTimeout(notesDebounceRef.current);
+      }
+      if (notesSavedTimerRef.current !== null) {
+        window.clearTimeout(notesSavedTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     setTitle(meeting.title);
-    setNotes(initialNotes);
     setGapsOpen(gaps.length > 0);
-  }, [gaps.length, initialNotes, meeting.title]);
+  }, [gaps.length, meeting.title]);
 
-  const handleNotesBlur = async () => {
-    if (notes === initialNotes) return;
+  const persistNotes = async (content: string) => {
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+      notesDebounceRef.current = null;
+    }
+    if (content === lastSavedNotesRef.current) return;
     setActionError(null);
     try {
-      await onSaveNotes(meeting.id, notes);
+      await onSaveNotes(meeting.id, content);
+      lastSavedNotesRef.current = content;
+      if (!mountedRef.current) return;
       setNotesSaved(true);
-      window.setTimeout(() => setNotesSaved(false), 1800);
+      if (notesSavedTimerRef.current !== null) {
+        window.clearTimeout(notesSavedTimerRef.current);
+      }
+      notesSavedTimerRef.current = window.setTimeout(() => {
+        notesSavedTimerRef.current = null;
+        if (mountedRef.current) setNotesSaved(false);
+      }, 1800);
     } catch (err) {
-      setActionError(extractErrorMessage(err));
+      if (mountedRef.current) setActionError(extractErrorMessage(err));
     }
+  };
+
+  const handleNotesChange = (value: string) => {
+    notesRef.current = value;
+    setNotes(value);
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+    }
+    notesDebounceRef.current = window.setTimeout(() => {
+      notesDebounceRef.current = null;
+      void persistNotes(value);
+    }, 600);
+  };
+
+  const handleNotesBlur = async () => {
+    await persistNotes(notesRef.current);
   };
 
   const handleGenerate = async (templateId: string) => {
@@ -98,15 +144,17 @@ export function MeetingDetailView({
     setSummaryErrorCode(null);
     setSummaryErrorMessage(null);
     try {
-      if (notes !== initialNotes) {
-        await onSaveNotes(meeting.id, notes);
+      if (notesRef.current !== lastSavedNotesRef.current) {
+        await persistNotes(notesRef.current);
       }
       await onGenerateSummary(meeting.id, templateId);
     } catch (err) {
-      setSummaryErrorCode(extractErrorCode(err));
-      setSummaryErrorMessage(extractErrorMessage(err));
+      if (mountedRef.current) {
+        setSummaryErrorCode(extractErrorCode(err));
+        setSummaryErrorMessage(extractErrorMessage(err));
+      }
     } finally {
-      setGeneratingSummary(false);
+      if (mountedRef.current) setGeneratingSummary(false);
     }
   };
 
@@ -294,7 +342,7 @@ export function MeetingDetailView({
               id="detail-meeting-notes"
               rows={2}
               value={notes}
-              onChange={(e) => setNotes(e.target.value)}
+              onChange={(e) => handleNotesChange(e.target.value)}
               onBlur={() => {
                 void handleNotesBlur();
               }}

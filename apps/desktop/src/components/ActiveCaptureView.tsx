@@ -12,6 +12,7 @@ import {
   Volume2,
   WifiOff,
 } from "lucide-react";
+import { useEffect, useRef } from "react";
 import type { AudioDevice, MeetingDto, TranscriptionMode } from "../lib/backend.ts";
 import { dbfsToMeterPercent, formatDurationMs, formatGapSummary } from "../lib/format.ts";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
@@ -85,6 +86,40 @@ export function ActiveCaptureView({
   const latestGap = gaps[gaps.length - 1] ?? null;
   const micPct = dbfsToMeterPercent(micLevelDbfs);
   const sysPct = dbfsToMeterPercent(systemLevelDbfs);
+  const notesDebounceRef = useRef<number | null>(null);
+  const lastSavedNotesRef = useRef(notes);
+
+  useEffect(() => {
+    return () => {
+      if (notesDebounceRef.current !== null) {
+        window.clearTimeout(notesDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const flushNotes = (value: string) => {
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+      notesDebounceRef.current = null;
+    }
+    if (value === lastSavedNotesRef.current) return;
+    lastSavedNotesRef.current = value;
+    void onSaveNotes(value);
+  };
+
+  const handleNotesChange = (value: string) => {
+    onNotesChange(value);
+    if (notesDebounceRef.current !== null) {
+      window.clearTimeout(notesDebounceRef.current);
+    }
+    notesDebounceRef.current = window.setTimeout(() => {
+      notesDebounceRef.current = null;
+      if (value !== lastSavedNotesRef.current) {
+        lastSavedNotesRef.current = value;
+        void onSaveNotes(value);
+      }
+    }, 600);
+  };
 
   if (status === "draft") {
     return (
@@ -373,9 +408,9 @@ export function ActiveCaptureView({
               id="active-meeting-notes"
               rows={2}
               value={notes}
-              onChange={(e) => onNotesChange(e.target.value)}
+              onChange={(e) => handleNotesChange(e.target.value)}
               onBlur={(e) => {
-                void onSaveNotes(e.target.value);
+                flushNotes(e.target.value);
               }}
               placeholder="Anote pontos importantes, decisões ou lembretes durante a reunião…"
               className="mt-1 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"

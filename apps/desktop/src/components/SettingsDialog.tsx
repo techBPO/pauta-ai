@@ -16,6 +16,23 @@ import type { ThemePreference } from "../lib/theme.ts";
 import { Button } from "./ui/Primitives.tsx";
 
 const CHATGPT_MANAGE_USAGE_URL = "https://chatgpt.com/#settings/Account";
+const FIRST_LOGIN_NOTICE_KEY = "pauta.codex_first_login_notice_dismissed";
+
+function isFirstLoginNoticeDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(FIRST_LOGIN_NOTICE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function dismissFirstLoginNoticeStorage(): void {
+  try {
+    window.localStorage.setItem(FIRST_LOGIN_NOTICE_KEY, "1");
+  } catch {
+    // Ignora storage indisponível.
+  }
+}
 
 interface SettingsDialogProps {
   open: boolean;
@@ -77,6 +94,9 @@ export function SettingsDialog({
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const [codexBusy, setCodexBusy] = useState(false);
+  const [firstLoginNoticeDismissed, setFirstLoginNoticeDismissed] = useState<boolean>(() =>
+    isFirstLoginNoticeDismissed(),
+  );
 
   if (!open) return null;
 
@@ -350,6 +370,27 @@ export function SettingsDialog({
 
             {codexConnected ? (
               <div className="mt-3 space-y-2">
+                {!firstLoginNoticeDismissed && (
+                  <div
+                    role="status"
+                    className="flex items-start justify-between gap-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] text-[var(--text-primary)]"
+                  >
+                    <span>
+                      <strong>You're using your ChatGPT plan.</strong> O uso de resumos consome a
+                      cota da sua assinatura conectada.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dismissFirstLoginNoticeStorage();
+                        setFirstLoginNoticeDismissed(true);
+                      }}
+                      className="shrink-0 font-medium text-[var(--text-secondary)] underline underline-offset-2 hover:text-[var(--text-primary)]"
+                    >
+                      Entendi
+                    </button>
+                  </div>
+                )}
                 {codexAccountLabel && codexAccountLabel !== "ChatGPT plan" && (
                   <p className="text-[11px] text-[var(--text-muted)]">
                     Conta conectada:{" "}
@@ -380,8 +421,8 @@ export function SettingsDialog({
             ) : (
               <div className="mt-3 space-y-2.5">
                 <p className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] text-[var(--text-secondary)]">
-                  <strong>You're using your ChatGPT plan.</strong> O login abre o navegador oficial
-                  da OpenAI (PKCE S256) e salva os tokens apenas no cofre do Windows.
+                  O login abre o navegador oficial da OpenAI (PKCE S256) e salva os tokens apenas no
+                  cofre do Windows.
                 </p>
                 <div className="flex justify-end">
                   <Button

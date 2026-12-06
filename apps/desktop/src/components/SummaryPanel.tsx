@@ -11,12 +11,13 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import type {
-  ActionItemStatus,
-  SummaryActionItem,
-  SummaryDecision,
-  SummaryTemplate,
-  SummaryVersion,
+import {
+  type ActionItemStatus,
+  extractErrorMessage,
+  type SummaryActionItem,
+  type SummaryDecision,
+  type SummaryTemplate,
+  type SummaryVersion,
 } from "../lib/backend.ts";
 import { Button } from "./ui/Primitives.tsx";
 
@@ -91,6 +92,7 @@ export function SummaryPanel({
   const [editAssignee, setEditAssignee] = useState("");
   const [editDueDate, setEditDueDate] = useState("");
   const [itemBusyId, setItemBusyId] = useState<string | null>(null);
+  const [panelError, setPanelError] = useState<string | null>(null);
 
   useEffect(() => {
     const first = templates[0];
@@ -110,6 +112,7 @@ export function SummaryPanel({
     const trimmedInstructions = customInstructions.trim();
     if (!trimmedName || !trimmedInstructions) return;
     setSavingTemplate(true);
+    setPanelError(null);
     try {
       const existingCustom = templates.find((t) => t.kind === "custom");
       const saved = await onSaveCustomTemplate(
@@ -119,6 +122,8 @@ export function SummaryPanel({
       );
       setSelectedTemplateId(saved.id);
       setCustomEditorOpen(false);
+    } catch (err) {
+      setPanelError(extractErrorMessage(err));
     } finally {
       setSavingTemplate(false);
     }
@@ -135,6 +140,7 @@ export function SummaryPanel({
     const title = editTitle.trim();
     if (!title) return;
     setItemBusyId(item.id);
+    setPanelError(null);
     try {
       await onUpdateActionItem(
         item.id,
@@ -144,6 +150,8 @@ export function SummaryPanel({
         item.status,
       );
       setEditingItemId(null);
+    } catch (err) {
+      setPanelError(extractErrorMessage(err));
     } finally {
       setItemBusyId(null);
     }
@@ -151,8 +159,11 @@ export function SummaryPanel({
 
   const handleActionStatus = async (item: SummaryActionItem, nextStatus: ActionItemStatus) => {
     setItemBusyId(item.id);
+    setPanelError(null);
     try {
       await onUpdateActionItem(item.id, item.title, item.assignee, item.dueDate, nextStatus);
+    } catch (err) {
+      setPanelError(extractErrorMessage(err));
     } finally {
       setItemBusyId(null);
     }
@@ -160,8 +171,11 @@ export function SummaryPanel({
 
   const handleDecisionStatus = async (decision: SummaryDecision, nextStatus: ActionItemStatus) => {
     setItemBusyId(decision.id);
+    setPanelError(null);
     try {
       await onUpdateDecisionStatus(decision.id, nextStatus);
+    } catch (err) {
+      setPanelError(extractErrorMessage(err));
     } finally {
       setItemBusyId(null);
     }
@@ -302,12 +316,21 @@ export function SummaryPanel({
         </div>
       )}
 
+      {panelError && (
+        <div
+          role="alert"
+          className="mt-3 rounded-[8px] border border-[var(--danger)] bg-[var(--danger-tint)] px-3.5 py-2 text-xs text-[var(--danger)]"
+        >
+          {panelError}
+        </div>
+      )}
+
       {(errorMessage || failedStage === "ai_processing") && (
         <div
           role="alert"
           className="mt-3 rounded-[8px] border border-[var(--danger)] bg-[var(--danger-tint)] px-3.5 py-2.5 text-xs text-[var(--danger)]"
         >
-          <div className="flex items-start justify-between gap-2">
+          <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <div>
@@ -330,15 +353,28 @@ export function SummaryPanel({
                 )}
               </div>
             </div>
-            {codexConnected && !isProcessing && (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => void onGenerate(selectedTemplateId)}
-              >
-                Tentar novamente
-              </Button>
-            )}
+            <div className="flex shrink-0 items-center gap-2">
+              {isRateLimited && (
+                <a
+                  href={CHATGPT_MANAGE_USAGE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 items-center gap-1 rounded-[6px] bg-[var(--action-primary)] px-2.5 text-xs font-medium text-[var(--bg-surface)] hover:opacity-90"
+                >
+                  Manage usage
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+              {codexConnected && !isProcessing && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void onGenerate(selectedTemplateId)}
+                >
+                  Tentar novamente
+                </Button>
+              )}
+            </div>
           </div>
         </div>
       )}

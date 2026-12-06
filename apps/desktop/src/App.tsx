@@ -96,6 +96,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   // Ref estável para evitar recriar listeners e perder lacunas/segmentos durante transições
   const activeMeetingIdRef = useRef<string | null>(null);
+  const selectedMeetingIdRef = useRef<string | null>(null);
   const activeMeetingLiveRef = useRef(false);
   const startingCaptureRef = useRef(false);
   const pendingSegmentsRef = useRef<Map<string, TranscriptSegment[]>>(new Map());
@@ -109,6 +110,10 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         activeMeeting.status === "paused" ||
         activeMeeting.status === "finalizing");
   }, [activeMeeting]);
+
+  useEffect(() => {
+    selectedMeetingIdRef.current = view.kind === "detail" ? view.meetingId : null;
+  }, [view]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -573,7 +578,11 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const handleGenerateSummary = async (meetingId: string, templateId: string) => {
     const version = await backend.generateMeetingSummary(meetingId, templateId);
     const [detail] = await Promise.all([backend.getMeeting(meetingId), refreshMeetings()]);
-    setSelectedDetail({ ...detail, latestSummary: version });
+    if (selectedMeetingIdRef.current === meetingId) {
+      setSelectedDetail((prev) =>
+        prev && prev.meeting.id === meetingId ? { ...detail, latestSummary: version } : prev,
+      );
+    }
   };
 
   const handleUpdateActionItem = async (
