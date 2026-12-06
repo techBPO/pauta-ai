@@ -12,8 +12,13 @@ import {
   Volume2,
   WifiOff,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
-import type { AudioDevice, MeetingDto, TranscriptionMode } from "../lib/backend.ts";
+import { useEffect, useRef, useState } from "react";
+import {
+  type AudioDevice,
+  extractErrorMessage,
+  type MeetingDto,
+  type TranscriptionMode,
+} from "../lib/backend.ts";
 import { dbfsToMeterPercent, formatDurationMs, formatGapSummary } from "../lib/format.ts";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
 import { Button } from "./ui/Primitives.tsx";
@@ -89,10 +94,12 @@ export function ActiveCaptureView({
   const notesDebounceRef = useRef<number | null>(null);
   const lastSavedNotesRef = useRef(notes);
   const lastMeetingIdRef = useRef<string | null>(meeting?.id ?? null);
+  const [notesError, setNotesError] = useState<string | null>(null);
 
   if (lastMeetingIdRef.current !== (meeting?.id ?? null)) {
     lastMeetingIdRef.current = meeting?.id ?? null;
     lastSavedNotesRef.current = notes;
+    if (notesError !== null) setNotesError(null);
   }
 
   useEffect(() => {
@@ -108,8 +115,9 @@ export function ActiveCaptureView({
     try {
       await onSaveNotes(value);
       lastSavedNotesRef.current = value;
-    } catch {
-      // Erro exibido pelo App; não marca como salva para permitir nova tentativa.
+      setNotesError(null);
+    } catch (err) {
+      setNotesError(extractErrorMessage(err));
     }
   };
 
@@ -435,6 +443,11 @@ export function ActiveCaptureView({
               placeholder="Anote pontos importantes, decisões ou lembretes durante a reunião…"
               className="mt-1 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
+            {notesError && (
+              <p role="alert" className="mt-1.5 text-xs text-[var(--danger)]">
+                {notesError}
+              </p>
+            )}
           </div>
         </div>
       )}

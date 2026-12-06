@@ -725,13 +725,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             onNotesChange={setLiveNotes}
             onSaveNotes={async (content) => {
               if (!activeMeeting) return;
-              try {
-                await handleSaveNotes(activeMeeting.id, content);
-                setCaptureError(null);
-              } catch (err) {
-                setCaptureError(extractErrorMessage(err));
-                throw err;
-              }
+              await handleSaveNotes(activeMeeting.id, content);
             }}
           />
         ) : view.kind === "detail" && selectedDetail ? (
