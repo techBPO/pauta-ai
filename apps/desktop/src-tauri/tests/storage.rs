@@ -1,0 +1,325 @@
+//! Persistência local em SQLite (R3.1–R3.5): criar, salvar segmentos e lacunas,
+//! fechar e reabrir o arquivo, recuperar sessão interrompida e excluir de vez.
+
+use pauta_desktop::capture::{AudioSource, CaptureGap, CaptureGapKind};
+use pauta_desktop::state::{FailureStage, MeetingEvent, MeetingStatus, TranscriptionMode};
+use pauta_desktop::storage::{Storage, StorageError, iso8601_utc};
+use pauta_desktop::stt::TranscriptSegment;
+
+fn segmento(
+    id: &str,
+    start_ms: u64,
+    end_ms: u64,
+    text: &str,
+    source: AudioSource,
+) -> TranscriptSegment {
+    TranscriptSegment {
+        id: id.into(),
+        start_ms,
+        end_ms,
+        text: text.into(),
+        source,
+        is_final: true,
+    }
+}
+
+fn lacuna(id: &str, start_ms: u64) -> CaptureGap {
+    CaptureGap {
+        id: id.into(),
+        kind: CaptureGapKind::DeviceChange,
+        source: AudioSource::System,
+        start_ms,
+        duration_ms: 230,
+        reason: "device_reopened".into(),
+    }
+}
+
+#[test]
+fn datas_em_iso_8601_utc() {
+    assert_eq!(iso8601_utc(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(iso8601_utc(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+    assert_eq!(iso8601_utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
+}
+
+#[test]
+fn reuniao_criada_comeca_em_draft_com_id_local() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let m = s
+        .create_meeting("Planejamento", TranscriptionMode::Live)
+        .unwrap();
+    assert_eq!(m.status, MeetingStatus::Draft);
+    assert_eq!(m.failed_stage, None);
+    assert_eq!(m.title, "Planejamento");
+    assert_eq!(m.id.len(), 36, "UUIDv7 textual");
+    assert_eq!(&m.id[14..15], "7", "versão 7");
+}
+
+#[test]
+fn persistencia_sobrevive_a_fechar_e_reabrir_o_arquivo() {
+    let dir = tempfile::tempdir().unwrap();
+    let caminho = dir.path().join("pauta.sqlite3");
+    let id = {
+        let mut s = Storage::open(&caminho).unwrap();
+        let m = s
+            .create_meeting("Daily", TranscriptionMode::PostMeeting)
+            .unwrap();
+        s.apply_event(&m.id, MeetingEvent::Start).unwrap();
+        s.save_segments(
+            &m.id,
+            &[
+                segmento(
+                    "s2",
+                    4_000,
+                    6_500,
+                    "seguimos com o item dois",
+                    AudioSource::System,
+                ),
+                segmento(
+                    "s1",
+                    1_000,
+                    3_000,
+                    "bom dia a todos",
+                    AudioSource::Microphone,
+                ),
+            ],
+        )
+        .unwrap();
+        s.save_gap(&m.id, &lacuna("g1", 3_500)).unwrap();
+        s.set_duration(&m.id, 7_000).unwrap();
+        s.apply_event(&m.id, MeetingEvent::Finish).unwrap();
+        s.apply_event(&m.id, MeetingEvent::CompleteTranscription)
+            .unwrap();
+        m.id
+    };
+    let s = Storage::open(&caminho).unwrap();
+    let d = s
+        .meeting_detail(&id)
+        .unwrap()
+        .expect("reunião existe depois de reabrir");
+    assert_eq!(d.meeting.status, MeetingStatus::Transcribed);
+    assert_eq!(d.meeting.mode, TranscriptionMode::PostMeeting);
+    assert_eq!(d.meeting.duration_ms, 7_000);
+    assert!(d.meeting.ended_at_ms.is_some());
+    assert_eq!(d.meeting.gap_count, 1);
+    assert_eq!(d.meeting.segment_count, 2);
+    assert_eq!(
+        d.segments,
+        vec![
+            segmento(
+                "s1",
+                1_000,
+                3_000,
+                "bom dia a todos",
+                AudioSource::Microphone
+            ),
+            segmento(
+                "s2",
+                4_000,
+                6_500,
+                "seguimos com o item dois",
+                AudioSource::System
+            ),
+        ]
+    );
+    assert_eq!(d.gaps, vec![lacuna("g1", 3_500)]);
+}
+
+#[test]
+fn migrations_sao_idempotentes() {
+    let dir = tempfile::tempdir().unwrap();
+    let caminho = dir.path().join("pauta.sqlite3");
+    let v1 = Storage::open(&caminho).unwrap().schema_version().unwrap();
+    let v2 = Storage::open(&caminho).unwrap().schema_version().unwrap();
+    assert_eq!(v1, v2);
+    assert!(v1 >= 1);
+}
+
+#[test]
+fn salvar_o_mesmo_segmento_duas_vezes_nao_duplica() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let m = s.create_meeting("x", TranscriptionMode::Live).unwrap();
+    let seg = segmento("s1", 0, 10, "oi", AudioSource::Microphone);
+    s.save_segments(&m.id, std::slice::from_ref(&seg)).unwrap();
+    s.save_segments(&m.id, std::slice::from_ref(&seg)).unwrap();
+    assert_eq!(s.meeting_detail(&m.id).unwrap().unwrap().segments.len(), 1);
+}
+
+#[test]
+fn segmento_com_inicio_depois_do_fim_e_rejeitado() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let m = s.create_meeting("x", TranscriptionMode::Live).unwrap();
+    let r = s.save_segments(
+        &m.id,
+        &[segmento("s1", 500, 100, "x", AudioSource::Microphone)],
+    );
+    assert!(matches!(r, Err(StorageError::InvalidSegment)));
+}
+
+#[test]
+fn transicao_invalida_nao_e_persistida() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let m = s.create_meeting("x", TranscriptionMode::Live).unwrap();
+    assert!(matches!(
+        s.apply_event(&m.id, MeetingEvent::Pause),
+        Err(StorageError::InvalidTransition(_))
+    ));
+    assert_eq!(
+        s.meeting(&m.id).unwrap().unwrap().status,
+        MeetingStatus::Draft
+    );
+}
+
+#[test]
+fn lista_da_mais_recente_para_a_mais_antiga() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let a = s
+        .create_meeting("primeira", TranscriptionMode::Live)
+        .unwrap();
+    let b = s
+        .create_meeting("segunda", TranscriptionMode::Live)
+        .unwrap();
+    let c = s
+        .create_meeting("terceira", TranscriptionMode::Live)
+        .unwrap();
+    let ids: Vec<String> = s
+        .list_meetings()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids, vec![c.id, b.id, a.id]);
+}
+
+#[test]
+fn renomear_atualiza_o_titulo() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let m = s.create_meeting("", TranscriptionMode::Live).unwrap();
+    s.rename_meeting(&m.id, "Revisão do contrato").unwrap();
+    assert_eq!(
+        s.meeting(&m.id).unwrap().unwrap().title,
+        "Revisão do contrato"
+    );
+    assert!(matches!(
+        s.rename_meeting("nao-existe", "x"),
+        Err(StorageError::NotFound)
+    ));
+}
+
+#[test]
+fn sessao_interrompida_vira_falha_recuperavel_sem_perder_segmentos() {
+    let dir = tempfile::tempdir().unwrap();
+    let caminho = dir.path().join("pauta.sqlite3");
+    let (gravando, pausada, finalizando, pronta) = {
+        let mut s = Storage::open(&caminho).unwrap();
+        let g = s
+            .create_meeting("gravando", TranscriptionMode::Live)
+            .unwrap();
+        s.apply_event(&g.id, MeetingEvent::Start).unwrap();
+        s.save_segments(
+            &g.id,
+            &[segmento(
+                "a",
+                0,
+                900,
+                "texto salvo",
+                AudioSource::Microphone,
+            )],
+        )
+        .unwrap();
+        let p = s
+            .create_meeting("pausada", TranscriptionMode::Live)
+            .unwrap();
+        s.apply_event(&p.id, MeetingEvent::Start).unwrap();
+        s.apply_event(&p.id, MeetingEvent::Pause).unwrap();
+        let f = s
+            .create_meeting("finalizando", TranscriptionMode::Live)
+            .unwrap();
+        s.apply_event(&f.id, MeetingEvent::Start).unwrap();
+        s.apply_event(&f.id, MeetingEvent::Finish).unwrap();
+        let t = s.create_meeting("pronta", TranscriptionMode::Live).unwrap();
+        s.apply_event(&t.id, MeetingEvent::Start).unwrap();
+        s.apply_event(&t.id, MeetingEvent::Finish).unwrap();
+        s.apply_event(&t.id, MeetingEvent::CompleteTranscription)
+            .unwrap();
+        (g.id, p.id, f.id, t.id)
+        // fecha sem encerrar: simula o app caindo no meio da gravação
+    };
+    let mut s = Storage::open(&caminho).unwrap();
+    let mut recuperadas = s.recover_interrupted().unwrap();
+    recuperadas.sort();
+    let mut esperadas = vec![gravando.clone(), pausada.clone(), finalizando.clone()];
+    esperadas.sort();
+    assert_eq!(recuperadas, esperadas);
+
+    let g = s.meeting_detail(&gravando).unwrap().unwrap();
+    assert_eq!(g.meeting.status, MeetingStatus::Failed);
+    assert_eq!(g.meeting.failed_stage, Some(FailureStage::Capture));
+    assert!(g.meeting.interrupted);
+    assert_eq!(g.segments.len(), 1, "segmentos já gravados ficam");
+    let f = s.meeting(&finalizando).unwrap().unwrap();
+    assert_eq!(f.failed_stage, Some(FailureStage::Finalization));
+    let t = s.meeting(&pronta).unwrap().unwrap();
+    assert_eq!(t.status, MeetingStatus::Transcribed);
+    assert!(!t.interrupted);
+    // Rodar de novo não muda nada.
+    assert!(s.recover_interrupted().unwrap().is_empty());
+}
+
+#[test]
+fn excluir_remove_reuniao_segmentos_e_lacunas_de_vez_inclusive_do_arquivo() {
+    let dir = tempfile::tempdir().unwrap();
+    let caminho = dir.path().join("pauta.sqlite3");
+    let marcador = "marcador-confidencial-7f3a9c";
+    let (apagar, manter) = {
+        let mut s = Storage::open(&caminho).unwrap();
+        let a = s.create_meeting("apagar", TranscriptionMode::Live).unwrap();
+        s.save_segments(
+            &a.id,
+            &[segmento("a1", 0, 1_000, marcador, AudioSource::Microphone)],
+        )
+        .unwrap();
+        s.save_gap(&a.id, &lacuna("ga", 10)).unwrap();
+        let b = s.create_meeting("manter", TranscriptionMode::Live).unwrap();
+        s.save_segments(
+            &b.id,
+            &[segmento("b1", 0, 1_000, "fica", AudioSource::System)],
+        )
+        .unwrap();
+        assert!(s.delete_meeting(&a.id).unwrap());
+        assert!(
+            !s.delete_meeting(&a.id).unwrap(),
+            "segunda exclusão não acha nada"
+        );
+        (a.id, b.id)
+    };
+    let s = Storage::open(&caminho).unwrap();
+    assert!(s.meeting_detail(&apagar).unwrap().is_none());
+    assert_eq!(s.count_rows_for_meeting(&apagar).unwrap(), (0, 0, 0));
+    assert_eq!(
+        s.meeting_detail(&manter).unwrap().unwrap().segments.len(),
+        1
+    );
+    drop(s);
+    // Nada do texto apagado sobra nas páginas livres do arquivo (secure_delete).
+    for entrada in std::fs::read_dir(dir.path()).unwrap() {
+        let bytes = std::fs::read(entrada.unwrap().path()).unwrap();
+        assert!(
+            !bytes
+                .windows(marcador.len())
+                .any(|w| w == marcador.as_bytes()),
+            "o texto apagado continua no arquivo"
+        );
+    }
+}
+
+#[test]
+fn configuracoes_do_app() {
+    let mut s = Storage::open_in_memory().unwrap();
+    assert_eq!(s.get_setting("consent_accepted").unwrap(), None);
+    s.set_setting("consent_accepted", "true").unwrap();
+    s.set_setting("consent_accepted", "false").unwrap();
+    assert_eq!(
+        s.get_setting("consent_accepted").unwrap().as_deref(),
+        Some("false")
+    );
+}
