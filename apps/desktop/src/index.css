@@ -6,53 +6,72 @@
 @import "@fontsource/geist-mono/500.css";
 
 :root {
+  interpolate-size: allow-keywords;
+
   --bg-canvas: #faf9f5;
   --bg-surface: #ffffff;
-  --bg-subtle: #f0eee7;
-  --border-subtle: #e5e2d9;
-  --border-strong: #928d80;
+  --bg-subtle: #f1efe8;
+  --bg-hover: #ebe8df;
+  --border-subtle: #e6e3da;
+  --border-strong: #c8c3b6;
+  --border-focus: #1c1b18;
 
-  --text-primary: #1c1b18;
-  --text-secondary: #5c5950;
-  --text-muted: #68645b;
+  --text-primary: #1a1916;
+  --text-secondary: #58554c;
+  --text-muted: #767268;
 
-  --action-primary: #1c1b18;
-  --action-primary-hover: #34322d;
+  --action-primary: #1a1916;
+  --action-primary-hover: #32302b;
   --action-primary-fg: #faf9f5;
 
   --danger: #b32d1e;
-  --danger-tint: #f8e6e3;
-  --warning: #8c4e07;
-  --warning-tint: #f6ead5;
-  --success: #1f5e43;
-  --success-tint: #e1efe8;
+  --danger-tint: #f9e8e5;
+  --warning: #8f4f06;
+  --warning-tint: #f7ecd7;
+  --success: #1b6446;
+  --success-tint: #e2f1ea;
+  --accent-highlight: #f3e4bd;
 
+  --shadow-xs: 0 1px 2px rgb(26 25 22 / 0.04);
+  --shadow-sm: 0 2px 6px rgb(26 25 22 / 0.05), 0 1px 2px rgb(26 25 22 / 0.04);
+  --shadow-md: 0 8px 24px rgb(26 25 22 / 0.08), 0 2px 6px rgb(26 25 22 / 0.04);
+  --shadow-dialog: 0 20px 50px rgb(26 25 22 / 0.18), 0 4px 12px rgb(26 25 22 / 0.08);
+
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
 }
 
 .dark {
-  --bg-canvas: #141311;
-  --bg-surface: #1c1b18;
-  --bg-subtle: #25241f;
-  --border-subtle: #2e2c27;
-  --border-strong: #706c62;
+  --bg-canvas: #131210;
+  --bg-surface: #1b1a17;
+  --bg-subtle: #24231e;
+  --bg-hover: #2d2b25;
+  --border-subtle: #2c2a24;
+  --border-strong: #4a473e;
+  --border-focus: #f4f2ec;
 
   --text-primary: #f4f2ec;
-  --text-secondary: #b5b1a6;
-  --text-muted: #9e9a8f;
+  --text-secondary: #b7b3a8;
+  --text-muted: #8f8b80;
 
   --action-primary: #f4f2ec;
   --action-primary-hover: #dfdcd3;
-  --action-primary-fg: #141311;
+  --action-primary-fg: #131210;
 
-  --danger: #e56353;
+  --danger: #ee6c5c;
   --danger-tint: #3a1d19;
-  --warning: #e5a246;
-  --warning-tint: #35260f;
-  --success: #4fa882;
-  --success-tint: #14281f;
+  --warning: #eab054;
+  --warning-tint: #342610;
+  --success: #56b88e;
+  --success-tint: #152b22;
+  --accent-highlight: #47391a;
+
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.25);
+  --shadow-sm: 0 2px 8px rgb(0 0 0 / 0.3);
+  --shadow-md: 0 10px 28px rgb(0 0 0 / 0.42);
+  --shadow-dialog: 0 24px 60px rgb(0 0 0 / 0.6);
 }
 
 * {
@@ -68,6 +87,7 @@ body,
   color: var(--text-primary);
   font-family: "Geist", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 .font-mono-tabular {
@@ -75,22 +95,185 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+/* Scrollbars finas e discretas (WebView2 / Chromium) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--border-strong) 55%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+/* Sistema de movimento: GPU-composited (transform/opacity) respeitando reduced-motion */
 @keyframes rec-pulse {
   0%,
   100% {
     opacity: 1;
+    transform: scale(1);
   }
   50% {
-    opacity: 0.35;
+    opacity: 0.4;
+    transform: scale(0.86);
+  }
+}
+
+@keyframes surface-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dialog-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dialog-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes segment-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes highlight-flash {
+  0% {
+    opacity: 0.75;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes shimmer-sweep {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
   }
 }
 
 .animate-rec-pulse {
-  animation: rec-pulse 1.6s ease-in-out infinite;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: rec-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+.animate-surface-in {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: surface-in 220ms var(--ease-out-quint) both;
+  }
+}
+
+.animate-dialog-backdrop {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: dialog-backdrop-in 160ms ease-out both;
+  }
+}
+
+.animate-dialog-panel {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: dialog-panel-in 220ms var(--ease-out-quint) both;
+  }
+}
+
+.animate-toast-in {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: toast-in 200ms var(--ease-out-quint) both;
+  }
+}
+
+.animate-segment-in {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: segment-in 180ms var(--ease-out-quint) both;
+  }
+}
+
+.animate-highlight-flash {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: highlight-flash 650ms ease-out both;
+  }
+}
+
+.shimmer-bar {
+  background: linear-gradient(
+    90deg,
+    var(--bg-subtle) 25%,
+    var(--bg-hover) 50%,
+    var(--bg-subtle) 75%
+  );
+  background-size: 200% 100%;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: shimmer-sweep 1.6s ease-in-out infinite;
+  }
+}
+
+/* Accordion/disclosure suave usando grid-template-rows */
+.collapsible-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 220ms var(--ease-out-quint),
+    opacity 180ms ease;
+}
+
+.collapsible-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.collapsible-grid > div {
+  overflow: hidden;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-rec-pulse {
-    animation: none;
+  .collapsible-grid {
+    transition: none;
   }
 }

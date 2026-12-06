@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Cloud,
   Cpu,
+  FileText,
   Loader2,
   Mic,
   Pause,
@@ -21,7 +22,7 @@ import {
 } from "../lib/backend.ts";
 import { dbfsToMeterPercent, formatDurationMs, formatGapSummary } from "../lib/format.ts";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
-import { Button } from "./ui/Primitives.tsx";
+import { AudioWave, Button } from "./ui/Primitives.tsx";
 
 interface ActiveCaptureViewProps {
   meeting: MeetingDto | null;
@@ -142,10 +143,10 @@ export function ActiveCaptureView({
 
   if (status === "draft") {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center p-6">
-        <div className="w-full max-w-[520px] rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7">
+      <div className="animate-surface-in flex flex-1 flex-col items-center justify-center p-6">
+        <div className="w-full max-w-[520px] rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-[var(--shadow-sm)]">
           <div className="flex items-center justify-between gap-2">
-            <h1 className="text-lg font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+            <h1 className="text-lg font-semibold tracking-[-0.025em] text-[var(--text-primary)]">
               Nova reunião
             </h1>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
@@ -162,7 +163,7 @@ export function ActiveCaptureView({
               )}
             </span>
           </div>
-          <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
+          <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
             {sttProvider === "deepgram"
               ? "Captura do microfone e do áudio do sistema com streaming ao vivo na Deepgram Nova-3 (mip_opt_out=true)."
               : "Captura local do microfone e do áudio do sistema, com transcrição offline pelo Whisper small."}
@@ -182,7 +183,7 @@ export function ActiveCaptureView({
                 value={draftTitle}
                 onChange={(e) => onDraftTitleChange(e.target.value)}
                 placeholder="Ex.: Alinhamento semanal de produto"
-                className="mt-1.5 h-9 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                className="mt-1.5 h-9 w-full rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--border-focus)] focus:outline-none"
               />
             </div>
 
@@ -197,7 +198,7 @@ export function ActiveCaptureView({
                 id="draft-mic-select"
                 value={selectedMicId}
                 onChange={(e) => onSelectMic(e.target.value)}
-                className="mt-1.5 h-9 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)]"
+                className="mt-1.5 h-9 w-full cursor-pointer rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] transition-colors focus:border-[var(--border-focus)] focus:outline-none"
               >
                 {devices.length === 0 && <option value="">Padrão do Windows</option>}
                 {devices.map((dev) => (
@@ -217,10 +218,10 @@ export function ActiveCaptureView({
                   <button
                     type="button"
                     onClick={() => onModeChange("live")}
-                    className={`rounded-[8px] border p-3 text-left text-xs transition-colors ${
+                    className={`cursor-pointer rounded-[10px] border p-3 text-left text-xs transition-[border-color,background-color,transform] duration-150 active:scale-[0.99] ${
                       mode === "live"
-                        ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                        ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-canvas)]"
                     }`}
                   >
                     <div className="font-medium">Ao vivo</div>
@@ -231,10 +232,10 @@ export function ActiveCaptureView({
                   <button
                     type="button"
                     onClick={() => onModeChange("post_meeting")}
-                    className={`rounded-[8px] border p-3 text-left text-xs transition-colors ${
+                    className={`cursor-pointer rounded-[10px] border p-3 text-left text-xs transition-[border-color,background-color,transform] duration-150 active:scale-[0.99] ${
                       mode === "post_meeting"
-                        ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                        ? "border-[var(--action-primary)] bg-[var(--bg-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-canvas)]"
                     }`}
                   >
                     <div className="font-medium">Processar ao encerrar</div>
@@ -250,7 +251,7 @@ export function ActiveCaptureView({
           {missingDeepgramKey && (
             <p
               role="alert"
-              className="mt-4 rounded-[8px] border border-[var(--warning)] bg-[var(--warning-tint)] p-3 text-xs text-[var(--warning)]"
+              className="animate-surface-in mt-4 rounded-[10px] border border-[var(--warning)] bg-[var(--warning-tint)] p-3 text-xs text-[var(--warning)]"
             >
               Cadastre uma API key da Deepgram nos Ajustes antes de iniciar a gravação na nuvem.
             </p>
@@ -259,7 +260,7 @@ export function ActiveCaptureView({
           {errorMessage && (
             <p
               role="alert"
-              className="mt-4 rounded-[8px] border border-[var(--danger)] bg-[var(--danger-tint)] p-3 text-xs text-[var(--danger)]"
+              className="animate-surface-in mt-4 rounded-[10px] border border-[var(--danger)] bg-[var(--danger-tint)] p-3 text-xs text-[var(--danger)]"
             >
               {errorMessage}
             </p>
@@ -277,10 +278,10 @@ export function ActiveCaptureView({
   }
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden">
+    <div className="animate-surface-in flex flex-1 flex-col overflow-hidden">
       <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6">
         <div className="flex min-w-0 items-center gap-3">
-          <h1 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+          <h1 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
             {meeting?.title.trim() || "Reunião sem título"}
           </h1>
 
@@ -291,7 +292,7 @@ export function ActiveCaptureView({
           {reconnecting && (
             <span
               role="status"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--warning-tint)] px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[var(--warning)]"
+              className="animate-surface-in inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--warning-tint)] px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[var(--warning)]"
             >
               <WifiOff className="h-3.5 w-3.5" />
               Reconectando à Deepgram…
@@ -327,14 +328,17 @@ export function ActiveCaptureView({
 
         <div className="flex shrink-0 items-center gap-2">
           {(status === "recording" || status === "paused") && (
-            <div className="mr-2 hidden items-center gap-3 text-[11px] text-[var(--text-muted)] md:flex">
-              <span className="inline-flex items-center gap-1">
+            <div className="mr-2 hidden items-center gap-3 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--text-muted)] md:flex">
+              <span className="inline-flex items-center gap-1.5">
                 <Mic className="h-3 w-3" />
-                <span className="font-mono-tabular">{micPct}%</span>
+                <AudioWave levelPercent={micPct} active={status === "recording"} tone="primary" />
+                <span className="font-mono-tabular w-7 text-right">{micPct}%</span>
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="h-3 w-px bg-[var(--border-subtle)]" aria-hidden="true" />
+              <span className="inline-flex items-center gap-1.5">
                 <Volume2 className="h-3 w-3" />
-                <span className="font-mono-tabular">{sysPct}%</span>
+                <AudioWave levelPercent={sysPct} active={status === "recording"} tone="muted" />
+                <span className="font-mono-tabular w-7 text-right">{sysPct}%</span>
               </span>
             </div>
           )}
@@ -370,7 +374,7 @@ export function ActiveCaptureView({
       {latestGap && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--warning-tint)] px-6 py-2.5 text-xs text-[var(--warning)]"
+          className="animate-surface-in flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--warning-tint)] px-6 py-2 text-xs text-[var(--warning)]"
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -393,7 +397,7 @@ export function ActiveCaptureView({
       {status === "failed" && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-3 text-xs text-[var(--danger)]"
+          className="animate-surface-in flex flex-wrap items-center justify-between gap-3 border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-3 text-xs text-[var(--danger)]"
         >
           <div>
             <strong>Falha na etapa: {meeting?.failedStage ?? "desconhecida"}.</strong> Os segmentos
@@ -417,53 +421,56 @@ export function ActiveCaptureView({
       {errorMessage && status !== "failed" && (
         <div
           role="alert"
-          className="border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-2.5 text-xs text-[var(--danger)]"
+          className="animate-surface-in border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-2.5 text-xs text-[var(--danger)]"
         >
           {errorMessage}
         </div>
       )}
 
-      {(status === "recording" || status === "paused" || status === "finalizing") && (
-        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3">
-          <div className="mx-auto max-w-[680px]">
+      {/* Workspace 2 colunas ao vivo: transcrição + bloco de anotações manuais estilo Granola */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <TranscriptFeed
+            segments={segments}
+            partials={partials}
+            gaps={gaps}
+            showTopFade
+            autoScroll={status === "recording"}
+            emptyMessage={
+              !isDeepgram && mode === "post_meeting"
+                ? "Modo pós-reunião ativo: a transcrição será gerada ao encerrar a gravação."
+                : "Ouvindo microfone e áudio do sistema… As falas aparecerão aqui."
+            }
+          />
+        </div>
+
+        {(status === "recording" || status === "paused" || status === "finalizing") && (
+          <aside className="flex w-[36%] min-w-[280px] max-w-[380px] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-4">
             <label
               htmlFor="active-meeting-notes"
-              className="block text-[11px] font-medium text-[var(--text-secondary)]"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
             >
+              <FileText className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               Anotações manuais (salvas localmente)
             </label>
             <textarea
               id="active-meeting-notes"
-              rows={2}
               value={notes}
               onChange={(e) => handleNotesChange(e.target.value)}
               onBlur={(e) => {
                 flushNotes(e.target.value);
               }}
               placeholder="Anote pontos importantes, decisões ou lembretes durante a reunião…"
-              className="mt-1 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+              className="mt-2.5 flex-1 resize-none rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:outline-none"
             />
             {notesError && (
-              <p role="alert" className="mt-1.5 text-xs text-[var(--danger)]">
+              <p role="alert" className="animate-surface-in mt-2 text-xs text-[var(--danger)]">
                 {notesError}
               </p>
             )}
-          </div>
-        </div>
-      )}
-
-      <TranscriptFeed
-        segments={segments}
-        partials={partials}
-        gaps={gaps}
-        showTopFade
-        autoScroll={status === "recording"}
-        emptyMessage={
-          !isDeepgram && mode === "post_meeting"
-            ? "Modo pós-reunião ativo: a transcrição será gerada ao encerrar a gravação."
-            : "Ouvindo microfone e áudio do sistema… As falas aparecerão aqui."
-        }
-      />
+          </aside>
+        )}
+      </div>
     </div>
   );
 }
