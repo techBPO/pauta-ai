@@ -61,6 +61,8 @@ export function formatGapKind(kind: CaptureGapKind): string {
       return "erro de timestamp";
     case "stream_drop":
       return "queda momentânea de stream";
+    case "network_drop":
+      return "queda de rede na transcrição em nuvem";
   }
 }
 
