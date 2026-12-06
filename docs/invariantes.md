@@ -12,9 +12,9 @@ A lista abaixo é a semente tirada do PRD. Os marcos acrescentam as invariantes 
 
 | ID | Invariante | Origem | Status | Cobertura |
 |---|---|---|---|---|
-| INV-01 | Segmentos finais não se sobrepõem nem se duplicam depois da deduplicação das janelas do Whisper | PRD §4 | testada (spike) | [`spikes/002-whisper-ptbr/tests/dedup.rs`](../spikes/002-whisper-ptbr/tests/dedup.rs) |
+| INV-01 | Segmentos finais não se sobrepõem nem se duplicam depois da deduplicação das janelas do Whisper | PRD §4 | aberta | parcial: sem sobreposição e cada fala inteira uma vez, com deduplicação por palavra ([`spikes/002-whisper-ptbr/tests/dedup.rs`](../spikes/002-whisper-ptbr/tests/dedup.rs)); fragmentos repetidos na deduplicação por segmento ainda podem sobrar |
 | INV-02 | Os timestamps de cada stream são monotônicos; `startMs ≤ endMs` | PRD §4 | testada (spike) | captura: [`spikes/001-captura-wasapi/tests/propriedades.rs`](../spikes/001-captura-wasapi/tests/propriedades.rs); finais da Deepgram após reconexões: [`spikes/003-deepgram-streaming/tests/propriedades.rs`](../spikes/003-deepgram-streaming/tests/propriedades.rs) |
-| INV-03 | Nenhum frame de áudio é perdido em silêncio: toda lacuna é registrada e mostrada | PRD §4, §9 | testada (spike) | registro de lacunas, inclusive com `TIMESTAMP_ERROR` e descontinuidade combinados: [`spikes/001-captura-wasapi/tests/propriedades.rs`](../spikes/001-captura-wasapi/tests/propriedades.rs). Falta a parte "mostrada" (UI) |
+| INV-03 | Nenhum frame de áudio é perdido em silêncio: toda lacuna é registrada e mostrada | PRD §4, §9 | aberta | parcial: o registro de toda lacuna, inclusive com `TIMESTAMP_ERROR` e descontinuidade combinados, é testado em [`spikes/001-captura-wasapi/tests/propriedades.rs`](../spikes/001-captura-wasapi/tests/propriedades.rs); falta a parte "mostrada" (UI) |
 | INV-04 | Nada vai para a nuvem (STT ou IA) sem uma escolha explícita do usuário | PRD §4, §5 | aberta | — |
 | INV-05 | A saída do Codex sempre valida contra o schema; campo ausente na transcrição fica nulo, nunca inventado | PRD §5 | aberta | — |
 | INV-06 | As transições de `Meeting.status` seguem só o grafo definido; `failed` guarda a etapa | PRD §7 | aberta | — |
