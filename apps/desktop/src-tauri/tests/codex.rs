@@ -169,6 +169,11 @@ const out = {
   valid: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600, email: "dev@example.com" }),
   spoofedIss: sign(hdr, { iss: "https://auth.openai.com.evil.example", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 }),
   wrongAud: sign(hdr, { iss: "https://auth.openai.com", aud: "other_client", nonce: "nonce-456", exp: now + 3600 }),
+  multiAudUntrusted: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "untrusted_client"], azp: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 }),
+  multiAudMissingAzp: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "trusted_extra"], nonce: "nonce-456", exp: now + 3600 }),
+  multiAudWrongAzp: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "trusted_extra"], azp: "untrusted_client", nonce: "nonce-456", exp: now + 3600 }),
+  multiAudValid: sign(hdr, { iss: "https://auth.openai.com", aud: ["dynamic_agent_client", "trusted_extra"], azp: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600, email: "multi@example.com" }),
+  singleAudWrongAzp: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", azp: "untrusted_client", nonce: "nonce-456", exp: now + 3600 }),
   expired: sign(hdr, { iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now - 300 }),
   algNone: `${b64u({ alg: "none", kid: "test-key-1" })}.${b64u({ iss: "https://auth.openai.com", aud: "dynamic_agent_client", nonce: "nonce-456", exp: now + 3600 })}.sig`,
 };
@@ -235,7 +240,7 @@ process.stdout.write(JSON.stringify(out));
         ),
         Err(OAuthError::InvalidIdToken)
     );
-    // Audiência errada, token expirado e alg=none devem falhar
+    // Audiência errada, múltiplas audiências não confiáveis / azp inválido, token expirado e alg=none devem falhar
     assert_eq!(
         validate_id_token(
             fx["wrongAud"].as_str().unwrap(),
@@ -245,6 +250,57 @@ process.stdout.write(JSON.stringify(out));
             &jwks
         ),
         Err(OAuthError::InvalidIdToken)
+    );
+    let multi_auds = [SIWC_CLIENT_ID, "trusted_extra"];
+    assert_eq!(
+        validate_id_token(
+            fx["multiAudUntrusted"].as_str().unwrap(),
+            "nonce-456",
+            &multi_auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    assert_eq!(
+        validate_id_token(
+            fx["multiAudMissingAzp"].as_str().unwrap(),
+            "nonce-456",
+            &multi_auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    assert_eq!(
+        validate_id_token(
+            fx["multiAudWrongAzp"].as_str().unwrap(),
+            "nonce-456",
+            &multi_auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    assert_eq!(
+        validate_id_token(
+            fx["singleAudWrongAzp"].as_str().unwrap(),
+            "nonce-456",
+            &auds,
+            now_secs,
+            &jwks
+        ),
+        Err(OAuthError::InvalidIdToken)
+    );
+    assert_eq!(
+        validate_id_token(
+            fx["multiAudValid"].as_str().unwrap(),
+            "nonce-456",
+            &multi_auds,
+            now_secs,
+            &jwks
+        ),
+        Ok(Some("multi@example.com".into()))
     );
     assert_eq!(
         validate_id_token(

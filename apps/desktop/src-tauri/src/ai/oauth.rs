@@ -271,10 +271,26 @@ enum AudClaim {
 }
 
 impl AudClaim {
-    fn matches_any(&self, expected: &[&str]) -> bool {
+    fn validate(&self, expected: &[&str], azp: Option<&str>) -> bool {
+        // OIDC Core §3.1.3.7 (#5): se `azp` estiver presente, deve corresponder a um cliente esperado.
+        if let Some(azp_val) = azp
+            && !expected.contains(&azp_val)
+        {
+            return false;
+        }
         match self {
             AudClaim::One(s) => expected.contains(&s.as_str()),
-            AudClaim::Many(list) => list.iter().any(|s| expected.contains(&s.as_str())),
+            AudClaim::Many(list) => {
+                // OIDC Core §3.1.3.7 (#3/#4): rejeitar audiências adicionais não confiáveis
+                // e exigir `azp` válido quando houver múltiplas audiências.
+                if list.is_empty() || !list.iter().all(|s| expected.contains(&s.as_str())) {
+                    return false;
+                }
+                if list.len() > 1 && azp.is_none() {
+                    return false;
+                }
+                true
+            }
         }
     }
 }
@@ -285,6 +301,8 @@ struct IdTokenClaims {
     iss: Option<String>,
     #[serde(default)]
     aud: Option<AudClaim>,
+    #[serde(default)]
+    azp: Option<String>,
     #[serde(default)]
     nonce: Option<String>,
     #[serde(default)]
@@ -379,7 +397,7 @@ pub fn validate_id_token(
     if !claims
         .aud
         .as_ref()
-        .is_some_and(|aud| aud.matches_any(expected_audiences))
+        .is_some_and(|aud| aud.validate(expected_audiences, claims.azp.as_deref()))
     {
         return Err(OAuthError::InvalidIdToken);
     }
