@@ -1380,22 +1380,32 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
         throw { code: "sqlite_error", message: "falha temporária ao salvar nota" };
       }
     });
+    backend.pauseRecording = vi.fn(async () => {
+      throw { code: "capture_pause_failed", message: "falha ao pausar gravação" };
+    });
 
     render(<App backend={backend} />);
     await user.click(await screen.findByRole("button", { name: /Iniciar primeira reunião/i }));
     await user.click(await screen.findByRole("button", { name: /Iniciar gravação/i }));
 
+    // Erro independente de captura (pausar gravação)
+    await user.click(await screen.findByRole("button", { name: /^Pausar$/i }));
+    expect(await screen.findByText(/falha ao pausar gravação/i)).toBeInTheDocument();
+
     const notesInput = await screen.findByLabelText(/Anotações manuais/i);
     await user.type(notesInput, "Nota importante ao vivo");
     await user.tab();
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/falha temporária ao salvar nota/i);
+    expect(await screen.findByText(/falha temporária ao salvar nota/i)).toBeInTheDocument();
     expect(backend.saveMeetingNotes).toHaveBeenCalledTimes(1);
 
-    // Novo foco e blur com o MESMO texto deve tentar salvar novamente e limpar o alerta
+    // Novo foco e blur com o MESMO texto tenta salvar novamente, limpa o erro da nota e PRESERVA o erro independente de captura
     await user.click(notesInput);
     await user.tab();
     await waitFor(() => expect(backend.saveMeetingNotes).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.queryByText(/falha temporária ao salvar nota/i)).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText(/falha ao pausar gravação/i)).toBeInTheDocument();
   });
 });
