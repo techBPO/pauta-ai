@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use pauta_desktop::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary};
 use pauta_desktop::ai::oauth::{
-    JwksDocument, OAuthError, SIWC_CLIENT_ID, SIWC_ISSUER, base64url_encode,
+    JwksDocument, OAuthCallback, OAuthError, SIWC_CLIENT_ID, SIWC_ISSUER, base64url_encode,
     build_siwc_authorize_url, compute_s256_challenge, generate_pkce_verifier, is_token_expired,
     is_valid_siwc_issuer, parse_oauth_callback, validate_id_token,
 };
@@ -125,13 +125,35 @@ fn oauth_pkce_url_e_callback_validam_state() {
     assert!(url.contains("client_id=dynamic_agent_client"));
     assert!(url.contains("code_challenge_method=S256"));
     assert!(url.contains("chatgpt.tokens.use.direct"));
+    assert!(url.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1"));
+    assert!(url.starts_with("https://auth.openai.com/api/accounts/authorize?"));
 
     assert_eq!(
-        parse_oauth_callback("/auth/callback?code=abc_123&state=state-123", "state-123"),
-        Ok("abc_123".into())
+        parse_oauth_callback(
+            "/auth/callback?code=abc_123&state=state-123&client_id=oaiapp_real_1",
+            "state-123"
+        ),
+        Ok(OAuthCallback {
+            code: "abc_123".into(),
+            client_id: "oaiapp_real_1".into(),
+        })
     );
     assert_eq!(
-        parse_oauth_callback("/auth/callback?code=abc_123&state=wrong", "state-123"),
+        parse_oauth_callback("/auth/callback?code=abc_123&state=state-123", "state-123"),
+        Err(OAuthError::InvalidCallback)
+    );
+    assert_eq!(
+        parse_oauth_callback(
+            "/auth/callback?code=abc_123&state=state-123&client_id=dynamic_agent_client",
+            "state-123"
+        ),
+        Err(OAuthError::InvalidCallback)
+    );
+    assert_eq!(
+        parse_oauth_callback(
+            "/auth/callback?code=abc_123&state=wrong&client_id=oaiapp_real_1",
+            "state-123"
+        ),
         Err(OAuthError::StateMismatch)
     );
     assert_eq!(
@@ -535,5 +557,14 @@ proptest! {
     fn oauth_rejeita_spoofing_por_prefixo_de_emissor(suffix in "[a-zA-Z0-9./:_-]{1,32}") {
         let spoofed = format!("{SIWC_ISSUER}{suffix}");
         prop_assert!(!is_valid_siwc_issuer(&spoofed));
+    }
+
+    /// Regressão SIWC OSS + Cofre Windows: payloads grandes (até 12 KB) dividem em fatias <= 2048 B e remontam intactos.
+    #[test]
+    fn vault_chunking_preserva_payload_e_respeita_limite(payload in proptest::collection::vec(any::<u8>(), 1..12_000)) {
+        let chunks = pauta_desktop::secrets::split_credential_chunks(&payload).unwrap();
+        prop_assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= pauta_desktop::secrets::CRED_CHUNK_SIZE));
+        let reassembled: Vec<u8> = chunks.into_iter().flat_map(|c| c.iter().copied()).collect();
+        prop_assert_eq!(reassembled, payload);
     }
 }

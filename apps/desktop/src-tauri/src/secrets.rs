@@ -177,6 +177,22 @@ impl Default for WindowsCredentialStore {
     }
 }
 
+/// Limite seguro por entrada no Windows Credential Manager (`CRED_MAX_CREDENTIAL_BLOB_SIZE = 2560`).
+pub const CRED_CHUNK_SIZE: usize = 2048;
+pub const CRED_MAX_CHUNKS: usize = 16;
+
+/// Divide um payload grande em fatias UTF-8/byte compatíveis com o limite de 2560 bytes do Credential Manager.
+pub fn split_credential_chunks(bytes: &[u8]) -> Result<Vec<&[u8]>, SecretError> {
+    if bytes.is_empty() {
+        return Err(SecretError::InvalidSecret);
+    }
+    let chunks: Vec<&[u8]> = bytes.chunks(CRED_CHUNK_SIZE).collect();
+    if chunks.len() > CRED_MAX_CHUNKS {
+        return Err(SecretError::InvalidSecret);
+    }
+    Ok(chunks)
+}
+
 #[cfg(windows)]
 impl WindowsCredentialStore {
     pub fn new(target_name: impl Into<String>) -> Self {
@@ -218,7 +234,7 @@ impl WindowsCredentialStore {
         result.map_err(|_| SecretError::VaultUnavailable)
     }
 
-    fn read_string(target_name: &str) -> Result<Option<String>, SecretError> {
+    fn read_bytes(target_name: &str) -> Result<Option<Vec<u8>>, SecretError> {
         use windows::Win32::Foundation::ERROR_NOT_FOUND;
         use windows::Win32::Security::Credentials::{
             CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
@@ -251,18 +267,30 @@ impl WindowsCredentialStore {
             } else {
                 let len = cred.CredentialBlobSize as usize;
                 let slice = std::slice::from_raw_parts(cred.CredentialBlob, len);
-                let parsed = match std::str::from_utf8(slice) {
-                    Ok(s) => Ok(Some(s.to_owned())),
-                    Err(_) => Err(SecretError::VaultUnavailable),
-                };
+                let out = slice.to_vec();
                 for i in 0..len {
                     std::ptr::write_volatile(cred.CredentialBlob.add(i), 0);
                 }
-                parsed
+                Ok(Some(out))
             };
             CredFree(cred_ptr.cast());
             res
         }
+    }
+
+    fn read_string(target_name: &str) -> Result<Option<String>, SecretError> {
+        let Some(mut bytes) = Self::read_bytes(target_name)? else {
+            return Ok(None);
+        };
+        let parsed = std::str::from_utf8(&bytes)
+            .map(str::to_owned)
+            .map_err(|_| SecretError::VaultUnavailable);
+        for b in &mut bytes {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        parsed.map(Some)
     }
 
     fn delete_target(target_name: &str) -> Result<(), SecretError> {
@@ -304,23 +332,86 @@ impl SecretStore for WindowsCredentialStore {
             return Err(SecretError::InvalidSecret);
         }
         let mut json = serde_json::to_string(creds).map_err(|_| SecretError::InvalidSecret)?;
-        let res = Self::write_blob(&self.codex_target_name, "pauta-codex", json.as_bytes());
+        let chunks = split_credential_chunks(json.as_bytes())?;
+        let count_str = chunks.len().to_string();
+        let mut write_res =
+            Self::write_blob(&self.codex_target_name, "pauta-codex", count_str.as_bytes());
+        if write_res.is_ok() {
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let target = format!("{}#{idx}", self.codex_target_name);
+                if let Err(err) = Self::write_blob(&target, "pauta-codex", chunk) {
+                    write_res = Err(err);
+                    break;
+                }
+            }
+        }
+        // Remove eventuais chunks sobressalentes de uma credencial anterior maior.
+        if write_res.is_ok() {
+            for idx in chunks.len()..CRED_MAX_CHUNKS {
+                let target = format!("{}#{idx}", self.codex_target_name);
+                let _ = Self::delete_target(&target);
+            }
+        }
         zero_string(&mut json);
-        res
+        write_res
     }
 
     fn get_codex_credentials(&self) -> Result<Option<CodexCredentials>, SecretError> {
-        let Some(mut json) = Self::read_string(&self.codex_target_name)? else {
+        let Some(mut header) = Self::read_string(&self.codex_target_name)? else {
             return Ok(None);
         };
-        let parsed = serde_json::from_str::<CodexCredentials>(&json)
-            .map_err(|_| SecretError::VaultUnavailable);
-        zero_string(&mut json);
-        parsed.map(Some)
+        let parsed = if let Ok(count) = header.trim().parse::<usize>()
+            && (1..=CRED_MAX_CHUNKS).contains(&count)
+        {
+            let mut combined: Vec<u8> = Vec::new();
+            let mut ok = true;
+            for idx in 0..count {
+                let target = format!("{}#{idx}", self.codex_target_name);
+                match Self::read_bytes(&target)? {
+                    Some(mut part) => {
+                        combined.extend_from_slice(&part);
+                        for b in &mut part {
+                            unsafe {
+                                std::ptr::write_volatile(b, 0);
+                            }
+                        }
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let res = if ok {
+                serde_json::from_slice::<CodexCredentials>(&combined)
+                    .map(Some)
+                    .map_err(|_| SecretError::VaultUnavailable)
+            } else {
+                Ok(None)
+            };
+            for b in &mut combined {
+                unsafe {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            res
+        } else {
+            // Compatibilidade com credencial salva em entrada única (< 2560 bytes).
+            serde_json::from_str::<CodexCredentials>(&header)
+                .map(Some)
+                .map_err(|_| SecretError::VaultUnavailable)
+        };
+        zero_string(&mut header);
+        parsed
     }
 
     fn delete_codex_credentials(&self) -> Result<(), SecretError> {
-        Self::delete_target(&self.codex_target_name)
+        Self::delete_target(&self.codex_target_name)?;
+        for idx in 0..CRED_MAX_CHUNKS {
+            let target = format!("{}#{idx}", self.codex_target_name);
+            let _ = Self::delete_target(&target);
+        }
+        Ok(())
     }
 }
 
