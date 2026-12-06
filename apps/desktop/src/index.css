@@ -1,0 +1,96 @@
+@import "tailwindcss";
+@import "@fontsource/geist-sans/400.css";
+@import "@fontsource/geist-sans/500.css";
+@import "@fontsource/geist-sans/600.css";
+@import "@fontsource/geist-mono/400.css";
+@import "@fontsource/geist-mono/500.css";
+
+:root {
+  --bg-canvas: #faf9f5;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f0eee7;
+  --border-subtle: #e5e2d9;
+  --border-strong: #928d80;
+
+  --text-primary: #1c1b18;
+  --text-secondary: #5c5950;
+  --text-muted: #68645b;
+
+  --action-primary: #1c1b18;
+  --action-primary-hover: #34322d;
+  --action-primary-fg: #faf9f5;
+
+  --danger: #b32d1e;
+  --danger-tint: #f8e6e3;
+  --warning: #8c4e07;
+  --warning-tint: #f6ead5;
+  --success: #1f5e43;
+  --success-tint: #e1efe8;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
+
+.dark {
+  --bg-canvas: #141311;
+  --bg-surface: #1c1b18;
+  --bg-subtle: #25241f;
+  --border-subtle: #2e2c27;
+  --border-strong: #706c62;
+
+  --text-primary: #f4f2ec;
+  --text-secondary: #b5b1a6;
+  --text-muted: #9e9a8f;
+
+  --action-primary: #f4f2ec;
+  --action-primary-hover: #dfdcd3;
+  --action-primary-fg: #141311;
+
+  --danger: #e56353;
+  --danger-tint: #3a1d19;
+  --warning: #e5a246;
+  --warning-tint: #35260f;
+  --success: #4fa882;
+  --success-tint: #14281f;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Geist", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-tabular {
+  font-family: "Geist Mono", "Cascadia Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.animate-rec-pulse {
+  animation: rec-pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rec-pulse {
+    animation: none;
+  }
+}

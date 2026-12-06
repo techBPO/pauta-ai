@@ -1,0 +1,168 @@
+import type {
+  AudioSource,
+  CaptureGap,
+  Meeting,
+  MeetingFailureStage,
+  MeetingStatus,
+  TranscriptSegment,
+} from "@pauta/shared";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type TranscriptionMode = "live" | "post_meeting";
+export type ModelStatus = "not_installed" | "unverified" | "ready";
+
+export interface ModelInfo {
+  name: string;
+  status: ModelStatus;
+  approxSizeBytes: number;
+  path: string;
+  downloading: boolean;
+  engineAvailable: boolean;
+}
+
+export interface AppStatus {
+  consentAccepted: boolean;
+  microphoneId: string | null;
+  transcriptionMode: TranscriptionMode;
+  model: ModelInfo;
+  activeMeetingId: string | null;
+}
+
+export interface AudioDevice {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface SignalLevel {
+  rmsDbfs: number;
+  peakDbfs: number;
+}
+
+export interface DownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
+
+export interface CommandError {
+  code: string;
+  message: string;
+}
+
+export interface MeetingDto extends Meeting {
+  status: MeetingStatus;
+  failedStage: MeetingFailureStage | null;
+  mode: TranscriptionMode;
+  interrupted: boolean;
+  segmentCount: number;
+}
+
+export interface MeetingDetailDto {
+  meeting: MeetingDto;
+  segments: TranscriptSegment[];
+  gaps: CaptureGap[];
+}
+
+export interface StartRecordingRequest {
+  title?: string;
+  microphoneId?: string;
+  mode?: TranscriptionMode;
+}
+
+export interface GapEventPayload {
+  meetingId: string;
+  gap: CaptureGap;
+}
+
+export interface SegmentsEventPayload {
+  meetingId: string;
+  segments: TranscriptSegment[];
+}
+
+export interface LevelEventPayload {
+  source: AudioSource;
+  level: SignalLevel;
+}
+
+export interface DesktopBackend {
+  getAppStatus(): Promise<AppStatus>;
+  acceptConsent(): Promise<void>;
+  listMicrophones(): Promise<AudioDevice[]>;
+  measureMicrophoneLevel(deviceId?: string | null, durationMs?: number): Promise<SignalLevel>;
+  setMicrophone(deviceId: string): Promise<void>;
+  setTranscriptionMode(mode: TranscriptionMode): Promise<void>;
+  getModelStatus(): Promise<ModelInfo>;
+  verifyModel(): Promise<ModelInfo>;
+  startModelDownload(): Promise<ModelInfo>;
+  cancelModelDownload(): Promise<void>;
+  startRecording(request: StartRecordingRequest): Promise<MeetingDto>;
+  pauseRecording(): Promise<MeetingDto>;
+  resumeRecording(): Promise<MeetingDto>;
+  recordingElapsedMs(): Promise<number | null>;
+  stopRecording(): Promise<MeetingDto>;
+  retryMeeting(id: string): Promise<MeetingDto>;
+  listMeetings(): Promise<MeetingDto[]>;
+  getMeeting(id: string): Promise<MeetingDetailDto>;
+  renameMeeting(id: string, title: string): Promise<MeetingDto>;
+  deleteMeeting(id: string): Promise<boolean>;
+  focusMain(): Promise<void>;
+  onMeetingStatus(cb: (meeting: MeetingDto) => void): Promise<UnlistenFn>;
+  onCaptureGap(cb: (payload: GapEventPayload) => void): Promise<UnlistenFn>;
+  onCaptureLevel(cb: (payload: LevelEventPayload) => void): Promise<UnlistenFn>;
+  onTranscriptSegments(cb: (payload: SegmentsEventPayload) => void): Promise<UnlistenFn>;
+  onModelProgress(cb: (progress: DownloadProgress) => void): Promise<UnlistenFn>;
+  onModelStatus(cb: (info: ModelInfo) => void): Promise<UnlistenFn>;
+  onModelError(cb: (err: CommandError) => void): Promise<UnlistenFn>;
+}
+
+export function extractErrorMessage(err: unknown): string {
+  if (typeof err === "object" && err !== null && "message" in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === "string" && msg.trim().length > 0) {
+      return msg;
+    }
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  return "Não foi possível concluir a operação.";
+}
+
+export function createTauriBackend(): DesktopBackend {
+  return {
+    getAppStatus: () => invoke<AppStatus>("get_app_status"),
+    acceptConsent: () => invoke<void>("accept_consent"),
+    listMicrophones: () => invoke<AudioDevice[]>("list_microphones"),
+    measureMicrophoneLevel: (deviceId, durationMs) =>
+      invoke<SignalLevel>("measure_microphone_level", {
+        deviceId: deviceId ?? null,
+        durationMs: durationMs ?? 250,
+      }),
+    setMicrophone: (deviceId) => invoke<void>("set_microphone", { deviceId }),
+    setTranscriptionMode: (mode) => invoke<void>("set_transcription_mode", { mode }),
+    getModelStatus: () => invoke<ModelInfo>("get_model_status"),
+    verifyModel: () => invoke<ModelInfo>("verify_model"),
+    startModelDownload: () => invoke<ModelInfo>("start_model_download"),
+    cancelModelDownload: () => invoke<void>("cancel_model_download"),
+    startRecording: (request) => invoke<MeetingDto>("start_recording", { request }),
+    pauseRecording: () => invoke<MeetingDto>("pause_recording"),
+    resumeRecording: () => invoke<MeetingDto>("resume_recording"),
+    recordingElapsedMs: () => invoke<number | null>("recording_elapsed_ms"),
+    stopRecording: () => invoke<MeetingDto>("stop_recording"),
+    retryMeeting: (id) => invoke<MeetingDto>("retry_meeting", { id }),
+    listMeetings: () => invoke<MeetingDto[]>("list_meetings"),
+    getMeeting: (id) => invoke<MeetingDetailDto>("get_meeting", { id }),
+    renameMeeting: (id, title) => invoke<MeetingDto>("rename_meeting", { id, title }),
+    deleteMeeting: (id) => invoke<boolean>("delete_meeting", { id }),
+    focusMain: () => invoke<void>("focus_main"),
+    onMeetingStatus: (cb) => listen<MeetingDto>("meeting://status", (e) => cb(e.payload)),
+    onCaptureGap: (cb) => listen<GapEventPayload>("capture://gap", (e) => cb(e.payload)),
+    onCaptureLevel: (cb) => listen<LevelEventPayload>("capture://level", (e) => cb(e.payload)),
+    onTranscriptSegments: (cb) =>
+      listen<SegmentsEventPayload>("transcript://segments", (e) => cb(e.payload)),
+    onModelProgress: (cb) => listen<DownloadProgress>("model://progress", (e) => cb(e.payload)),
+    onModelStatus: (cb) => listen<ModelInfo>("model://status", (e) => cb(e.payload)),
+    onModelError: (cb) => listen<CommandError>("model://error", (e) => cb(e.payload)),
+  };
+}
