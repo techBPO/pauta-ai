@@ -1,9 +1,13 @@
 import type { TranscriptSegment } from "@pauta/shared";
 
+function isValidRange(startMs: number, endMs: number): boolean {
+  return Number.isFinite(startMs) && Number.isFinite(endMs) && startMs >= 0 && endMs >= startMs;
+}
+
 export function isMonotonicStream(segments: readonly TranscriptSegment[]): boolean {
   let prevStartMs = -1;
   for (const segment of segments) {
-    if (segment.startMs < 0 || segment.endMs < segment.startMs) {
+    if (!isValidRange(segment.startMs, segment.endMs)) {
       return false;
     }
     if (segment.startMs < prevStartMs) {
@@ -17,9 +21,9 @@ export function isMonotonicStream(segments: readonly TranscriptSegment[]): boole
 export function validateMonotonicStream(segments: readonly TranscriptSegment[]): void {
   let prevStartMs = -1;
   for (const segment of segments) {
-    if (segment.startMs < 0 || segment.endMs < segment.startMs) {
+    if (!isValidRange(segment.startMs, segment.endMs)) {
       throw new Error(
-        `INV-02 violada no segmento ${segment.id}: startMs (${segment.startMs}) > endMs (${segment.endMs}) ou negativo`,
+        `INV-02 violada no segmento ${segment.id}: timestamps inválidos (${segment.startMs}..${segment.endMs})`,
       );
     }
     if (segment.startMs < prevStartMs) {

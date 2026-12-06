@@ -12,10 +12,24 @@ function normalizeToken(word: string): string {
     .toLowerCase();
 }
 
+function isSameOverlappingWord(prev: TimedWord, next: TimedWord, timeToleranceMs: number): boolean {
+  const prevToken = normalizeToken(prev.word);
+  const nextToken = normalizeToken(next.word);
+  if (prevToken.length === 0 || nextToken.length === 0 || prevToken !== nextToken) {
+    return false;
+  }
+
+  return (
+    Math.abs(prev.startMs - next.startMs) <= timeToleranceMs &&
+    Math.abs(prev.endMs - next.endMs) <= timeToleranceMs
+  );
+}
+
 function findBoundaryOverlap(
   committed: readonly TimedWord[],
   incoming: readonly TimedWord[],
   maxLookback: number,
+  timeToleranceMs: number,
 ): number {
   const maxOverlap = Math.min(committed.length, incoming.length, maxLookback);
   for (let overlap = maxOverlap; overlap >= 1; overlap--) {
@@ -23,7 +37,7 @@ function findBoundaryOverlap(
     for (let i = 0; i < overlap; i++) {
       const prev = committed[committed.length - overlap + i];
       const next = incoming[i];
-      if (!prev || !next || normalizeToken(prev.word) !== normalizeToken(next.word)) {
+      if (!prev || !next || !isSameOverlappingWord(prev, next, timeToleranceMs)) {
         matches = false;
         break;
       }
@@ -38,12 +52,19 @@ function findBoundaryOverlap(
 export function deduplicateWordWindows(
   windows: readonly (readonly TimedWord[])[],
   maxLookback = 12,
+  timeToleranceMs = 250,
 ): TimedWord[] {
   const committed: TimedWord[] = [];
 
   for (const windowWords of windows) {
     const ordered = windowWords
-      .filter((w) => w.endMs >= w.startMs && w.startMs >= 0)
+      .filter(
+        (w) =>
+          Number.isFinite(w.startMs) &&
+          Number.isFinite(w.endMs) &&
+          w.startMs >= 0 &&
+          w.endMs >= w.startMs,
+      )
       .slice()
       .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
 
@@ -61,7 +82,7 @@ export function deduplicateWordWindows(
       continue;
     }
 
-    const overlap = findBoundaryOverlap(committed, ordered, maxLookback);
+    const overlap = findBoundaryOverlap(committed, ordered, maxLookback, timeToleranceMs);
     const tail = ordered.slice(overlap);
 
     for (const word of tail) {

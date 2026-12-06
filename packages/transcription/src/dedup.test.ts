@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { deduplicateWordWindows, type TimedWord } from "./index.ts";
 
 describe("Word-level window deduplication (INV-01)", () => {
-  it("remove sobreposição exata de palavras na fronteira entre duas janelas", () => {
+  it("remove sobreposição exata de palavras na fronteira temporal entre duas janelas", () => {
     const window1: TimedWord[] = [
       { word: "vamos", startMs: 0, endMs: 400 },
       { word: "fechar", startMs: 420, endMs: 800 },
@@ -34,17 +34,45 @@ describe("Word-level window deduplication (INV-01)", () => {
     expect(merged.map((w) => w.word)).toEqual(["Certo,", "amanhã", "publicamos"]);
   });
 
-  it("propriedade INV-01: saída deduplicada nunca tem timestamps sobrepostos nem invertidos", () => {
+  it("preserva palavras repetidas legítimas quando estão separadas no tempo", () => {
+    const window1: TimedWord[] = [
+      { word: "sim", startMs: 0, endMs: 300 },
+      { word: "ok", startMs: 400, endMs: 700 },
+    ];
+    const window2: TimedWord[] = [
+      { word: "ok", startMs: 3000, endMs: 3400 },
+      { word: "fechado", startMs: 3500, endMs: 4000 },
+    ];
+
+    const merged = deduplicateWordWindows([window1, window2]);
+    expect(merged.map((w) => w.word)).toEqual(["sim", "ok", "ok", "fechado"]);
+  });
+
+  it("não considera tokens só de pontuação como sobreposição de palavras", () => {
+    const window1: TimedWord[] = [
+      { word: "pronto", startMs: 0, endMs: 400 },
+      { word: "...", startMs: 420, endMs: 500 },
+    ];
+    const window2: TimedWord[] = [
+      { word: "—", startMs: 520, endMs: 600 },
+      { word: "seguimos", startMs: 650, endMs: 1100 },
+    ];
+
+    const merged = deduplicateWordWindows([window1, window2]);
+    expect(merged.map((w) => w.word)).toEqual(["pronto", "...", "—", "seguimos"]);
+  });
+
+  it("propriedade INV-01: janelas sobrepostas de uma fala contínua preservam exatamente a sequência original sem sobreposição", () => {
     const wordPool = ["reunião", "pauta", "prazo", "modelo", "local", "teste", "ok", "amanhã"];
 
-    const windowArb = fc
+    const speechArb = fc
       .array(
         fc.record({
           word: fc.constantFrom(...wordPool),
-          gap: fc.nat({ max: 400 }),
-          duration: fc.integer({ min: 50, max: 600 }),
+          gap: fc.integer({ min: 40, max: 300 }),
+          duration: fc.integer({ min: 150, max: 400 }),
         }),
-        { minLength: 1, maxLength: 12 },
+        { minLength: 4, maxLength: 18 },
       )
       .map((items) => {
         let cursor = 0;
@@ -57,18 +85,14 @@ describe("Word-level window deduplication (INV-01)", () => {
       });
 
     fc.assert(
-      fc.property(fc.array(windowArb, { minLength: 1, maxLength: 6 }), (windows) => {
-        // Desloca cada janela simulando sobreposição parcial de janelas deslizantes
-        const shifted = windows.map((w, idx) => {
-          const offset = idx * 1200;
-          return w.map((item) => ({
-            ...item,
-            startMs: item.startMs + offset,
-            endMs: item.endMs + offset,
-          }));
-        });
+      fc.property(speechArb, fc.integer({ min: 1, max: 3 }), (speech, overlapWords) => {
+        const mid = Math.max(overlapWords, Math.floor(speech.length / 2));
+        const window1 = speech.slice(0, mid);
+        const window2 = speech.slice(Math.max(0, mid - overlapWords));
 
-        const result = deduplicateWordWindows(shifted);
+        const result = deduplicateWordWindows([window1, window2]);
+        expect(result.map((w) => w.word)).toEqual(speech.map((w) => w.word));
+
         for (let i = 0; i < result.length; i++) {
           const current = result[i];
           expect(current).toBeDefined();

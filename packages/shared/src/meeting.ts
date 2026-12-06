@@ -11,7 +11,7 @@ export type MeetingStatus = (typeof MEETING_STATUSES)[number];
 
 export type MeetingFailureStage = "capture" | "transcription" | "finalization" | "persistence";
 
-export type AudioSource = "microphone" | "system" | "mixed";
+export type AudioSource = "microphone" | "system";
 
 export type CaptureGapKind = "discontinuity" | "timestamp_error" | "device_change" | "stream_drop";
 
@@ -19,7 +19,7 @@ export interface CaptureGap {
   id: string;
   meetingId: string;
   kind: CaptureGapKind;
-  source: Exclude<AudioSource, "mixed">;
+  source: AudioSource;
   startMs: number;
   durationMs: number;
   reason: string;

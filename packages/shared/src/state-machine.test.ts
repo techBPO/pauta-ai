@@ -34,37 +34,53 @@ describe("Meeting state machine (INV-06)", () => {
     expect(next).toEqual({ status: "finalizing", failedStage: null });
   });
 
-  it("rejeita transições fora do grafo definido", () => {
+  it("rejeita transições fora do grafo, incluindo FAIL a partir de transcribed e failed", () => {
     expect(canTransitionMeetingStatus("draft", "transcribed")).toBe(false);
     expect(canTransitionMeetingStatus("draft", "paused")).toBe(false);
     expect(canTransitionMeetingStatus("transcribed", "recording")).toBe(false);
+    expect(canTransitionMeetingStatus("transcribed", "failed")).toBe(false);
+    expect(canTransitionMeetingStatus("failed", "failed")).toBe(false);
     expect(canTransitionMeetingStatus("finalizing", "paused")).toBe(false);
 
     expect(() =>
       transitionMeetingState({ status: "draft", failedStage: null }, { type: "FINISH" }),
     ).toThrow();
+    expect(() =>
+      transitionMeetingState(
+        { status: "transcribed", failedStage: null },
+        { type: "FAIL", stage: "persistence" },
+      ),
+    ).toThrow();
+    expect(() =>
+      transitionMeetingState(
+        { status: "failed", failedStage: "capture" },
+        { type: "FAIL", stage: "transcription" },
+      ),
+    ).toThrow();
   });
 
-  it("guarda a etapa ao falhar e permite retry para a etapa correspondente", () => {
-    const recording = { status: "recording" as const, failedStage: null };
-    const failed = transitionMeetingState(recording, { type: "FAIL", stage: "capture" });
-    expect(failed).toEqual({ status: "failed", failedStage: "capture" });
+  it("guarda a etapa ao falhar e permite retry para todas as etapas de falha", () => {
+    const expectedRetryStatus = {
+      capture: "recording",
+      transcription: "recording",
+      finalization: "finalizing",
+      persistence: "finalizing",
+    } as const;
 
-    const retried = transitionMeetingState(failed, { type: "RETRY" });
-    expect(retried).toEqual({ status: "recording", failedStage: null });
+    for (const [stage, expectedStatus] of Object.entries(expectedRetryStatus)) {
+      const typedStage = stage as keyof typeof expectedRetryStatus;
+      const failed = transitionMeetingState(
+        { status: "recording", failedStage: null },
+        { type: "FAIL", stage: typedStage },
+      );
+      expect(failed).toEqual({ status: "failed", failedStage: typedStage });
 
-    const failedFinalizing = transitionMeetingState(
-      { status: "finalizing", failedStage: null },
-      { type: "FAIL", stage: "finalization" },
-    );
-    expect(failedFinalizing).toEqual({ status: "failed", failedStage: "finalization" });
-    expect(transitionMeetingState(failedFinalizing, { type: "RETRY" })).toEqual({
-      status: "finalizing",
-      failedStage: null,
-    });
+      const retried = transitionMeetingState(failed, { type: "RETRY" });
+      expect(retried).toEqual({ status: expectedStatus, failedStage: null });
+    }
   });
 
-  it("propriedade INV-06: toda transição aceita respeita o grafo e todo estado failed preserva failedStage", () => {
+  it("propriedade INV-06: toda transição aceita respeita o grafo e todo estado failed preserva a etapa exata", () => {
     const allowedEdges = new Set([
       "draft->recording",
       "draft->failed",
@@ -103,22 +119,35 @@ describe("Meeting state machine (INV-06)", () => {
 
         for (const event of events) {
           const prevStatus = state.status;
-          try {
-            const next = transitionMeetingState(state, event);
-            expect(MEETING_STATUSES).toContain(next.status);
-            expect(allowedEdges.has(`${prevStatus}->${next.status}`)).toBe(true);
-            expect(canTransitionMeetingStatus(prevStatus, next.status)).toBe(true);
+          let next: typeof state | null = null;
+          let threw = false;
 
-            if (next.status === "failed") {
-              expect(next.failedStage).not.toBeNull();
-            } else {
-              expect(next.failedStage).toBeNull();
-            }
-            state = next;
+          try {
+            next = transitionMeetingState(state, event);
           } catch {
-            // Transição inválida rejeitada sem corromper o estado anterior.
-            expect(state.status).toBe(prevStatus);
+            threw = true;
           }
+
+          if (threw) {
+            expect(state.status).toBe(prevStatus);
+            continue;
+          }
+
+          expect(next).not.toBeNull();
+          if (!next) continue;
+
+          expect(MEETING_STATUSES).toContain(next.status);
+          expect(allowedEdges.has(`${prevStatus}->${next.status}`)).toBe(true);
+          expect(canTransitionMeetingStatus(prevStatus, next.status)).toBe(true);
+
+          if (event.type === "FAIL") {
+            expect(next.status).toBe("failed");
+            expect(next.failedStage).toBe(event.stage);
+          } else {
+            expect(next.failedStage).toBeNull();
+          }
+
+          state = next;
         }
       }),
       { numRuns: 200 },

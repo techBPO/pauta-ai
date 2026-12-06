@@ -1,7 +1,7 @@
 import type { AudioSource, TranscriptSegment } from "@pauta/shared";
 
 export interface AudioFrame {
-  source: Exclude<AudioSource, "mixed">;
+  source: AudioSource;
   sampleRate: 16000;
   channels: 1;
   timestampMs: number;

@@ -28,6 +28,7 @@ Divisão da [Spec 002](spec.md) em fatias verticais pequenas, cada uma em seu pr
 **Fronteira de arquivos:**
 - `packages/shared/**` (tipos `Meeting`, `MeetingStatus`, `TranscriptSegment`, `CaptureGap`, máquina de estados com transições validadas, IDs locais ULID/UUIDv7, logger seguro)
 - `packages/transcription/**` (interface `TranscriptionProvider`, contratos de configuração local e utilitários puros de deduplicação/validação de timestamps)
+- `pnpm-lock.yaml` (quando houver adição/atualização de dependências dos pacotes)
 
 **Testes obrigatórios (vermelho antes de verde):**
 - Property test (`fast-check`) da máquina de estados de `Meeting.status` (**INV-06**): nenhuma transição inválida aceita; `failed` sempre guarda a etapa.
