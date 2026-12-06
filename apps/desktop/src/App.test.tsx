@@ -531,4 +531,72 @@ describe("Pauta Desktop UI (Spec 002)", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(true);
     vi.unstubAllGlobals();
   });
+
+  it("não desvia a captura ativa se outra reunião concluir durante startRecording e exibe erro da pill", async () => {
+    const user = userEvent.setup();
+    const { backend, controls } = createMockBackend(READY_STATUS);
+
+    let resolveStart: ((m: MeetingDto) => void) | null = null;
+    backend.startRecording = vi.fn(
+      () =>
+        new Promise<MeetingDto>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByRole("button", { name: /Nova reunião/i }));
+    await user.click(screen.getByRole("button", { name: /Iniciar gravação/i }));
+
+    // Outra reunião finaliza em segundo plano enquanto startRecording ainda aguarda
+    act(() => {
+      controls.emitStatus({
+        id: "m-old-bg",
+        title: "Reunião antiga",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-06T10:00:00Z",
+        endedAt: "2026-12-06T10:30:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 3,
+      });
+    });
+
+    // Agora startRecording resolve com a nova reunião
+    const newMeeting: MeetingDto = {
+      id: "m-new-live",
+      title: "Nova gravação real",
+      status: "recording",
+      failedStage: null,
+      mode: "live",
+      startedAt: "2026-12-06T12:00:00Z",
+      endedAt: null,
+      durationMs: 0,
+      interrupted: false,
+      gapCount: 0,
+      segmentCount: 0,
+    };
+    backend.getMeeting = vi.fn(async () => ({ meeting: newMeeting, segments: [], gaps: [] }));
+
+    act(() => {
+      resolveStart?.(newMeeting);
+    });
+
+    // Continua na tela de captura da reunião nova, sem abrir detalhe da antiga
+    expect(await screen.findByRole("button", { name: /^Encerrar$/i })).toBeInTheDocument();
+    expect(screen.getByText("Nova gravação real")).toBeInTheDocument();
+
+    // Pill exibe alerta quando getMeeting falha na hidratação
+    cleanup();
+    window.location.hash = "#/pill";
+    const pillMock = createMockBackend({ ...READY_STATUS, activeMeetingId: "m-err-pill" });
+    pillMock.backend.getMeeting = vi.fn(async () => {
+      throw { code: "sqlite_error", message: "erro ao ler sessão" };
+    });
+    render(<App backend={pillMock.backend} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Erro/i);
+  });
 });

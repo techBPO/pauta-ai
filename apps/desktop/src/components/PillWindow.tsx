@@ -1,12 +1,13 @@
 import { AlertTriangle, Maximize2, Pause, Play, Square } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { DesktopBackend, MeetingDto } from "../lib/backend.ts";
+import { type DesktopBackend, extractErrorMessage, type MeetingDto } from "../lib/backend.ts";
 import { formatDurationMs } from "../lib/format.ts";
 
 export function PillWindow({ backend }: { backend: DesktopBackend }) {
   const [status, setStatus] = useState<MeetingDto["status"]>("recording");
   const [elapsedMs, setElapsedMs] = useState<number>(0);
   const [hasGap, setHasGap] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -29,8 +30,9 @@ export function PillWindow({ backend }: { backend: DesktopBackend }) {
             setHasGap(true);
           }
         }
-      } catch {
-        // mantém fallback seguro se ainda estiver inicializando
+        setSyncError(null);
+      } catch (err) {
+        if (active) setSyncError(extractErrorMessage(err));
       }
     };
 
@@ -87,6 +89,15 @@ export function PillWindow({ backend }: { backend: DesktopBackend }) {
         />
         <span className="font-mono-tabular font-medium">{formatDurationMs(elapsedMs)}</span>
         {isPaused && <span className="text-[var(--warning)]">Pausada</span>}
+        {syncError && (
+          <span
+            role="alert"
+            title={syncError}
+            className="inline-flex items-center gap-1 rounded-full bg-[var(--danger-tint)] px-2 py-0.5 text-[10px] font-medium text-[var(--danger)]"
+          >
+            Erro
+          </span>
+        )}
         {hasGap && (
           <button
             type="button"

@@ -83,6 +83,8 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   // Ref estável para evitar recriar listeners e perder lacunas/segmentos durante transições
   const activeMeetingIdRef = useRef<string | null>(null);
   const startingCaptureRef = useRef(false);
+  const pendingSegmentsRef = useRef<Map<string, TranscriptSegment[]>>(new Map());
+  const pendingGapsRef = useRef<Map<string, CaptureGap[]>>(new Map());
 
   useEffect(() => {
     activeMeetingIdRef.current = activeMeeting?.id ?? null;
@@ -169,11 +171,16 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
           const exists = prev.some((m) => m.id === meeting.id);
           return exists ? prev.map((m) => (m.id === meeting.id ? meeting : m)) : [meeting, ...prev];
         });
-        if (activeMeetingIdRef.current === meeting.id || startingCaptureRef.current) {
+        const isCurrent = activeMeetingIdRef.current === meeting.id;
+        const isNewRecording =
+          startingCaptureRef.current &&
+          activeMeetingIdRef.current === null &&
+          meeting.status === "recording";
+        if (isCurrent || isNewRecording) {
           activeMeetingIdRef.current = meeting.id;
           setActiveMeeting(meeting);
         }
-        if (meeting.status === "transcribed" && activeMeetingIdRef.current === meeting.id) {
+        if (meeting.status === "transcribed" && isCurrent) {
           void backend
             .getMeeting(meeting.id)
             .then((detail) => {
@@ -189,16 +196,26 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       backend.onTranscriptSegments(({ meetingId, segments }) => {
         if (!active) return;
         const currentId = activeMeetingIdRef.current;
-        if (currentId !== null && currentId !== meetingId) return;
-        if (currentId === null && !startingCaptureRef.current) return;
-        setLiveSegments((prev) => mergeSegments(prev, segments));
+        if (currentId === meetingId) {
+          setLiveSegments((prev) => mergeSegments(prev, segments));
+          return;
+        }
+        if (currentId === null && startingCaptureRef.current) {
+          const prev = pendingSegmentsRef.current.get(meetingId) ?? [];
+          pendingSegmentsRef.current.set(meetingId, mergeSegments(prev, segments));
+        }
       }),
       backend.onCaptureGap(({ meetingId, gap }) => {
         if (!active) return;
         const currentId = activeMeetingIdRef.current;
-        if (currentId !== null && currentId !== meetingId) return;
-        if (currentId === null && !startingCaptureRef.current) return;
-        setLiveGaps((prev) => mergeGaps(prev, [gap]));
+        if (currentId === meetingId) {
+          setLiveGaps((prev) => mergeGaps(prev, [gap]));
+          return;
+        }
+        if (currentId === null && startingCaptureRef.current) {
+          const prev = pendingGapsRef.current.get(meetingId) ?? [];
+          pendingGapsRef.current.set(meetingId, mergeGaps(prev, [gap]));
+        }
       }),
       backend.onCaptureLevel(({ source, level }) => {
         if (!active) return;
@@ -297,6 +314,8 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setLiveSegments([]);
     setLiveGaps([]);
     setElapsedMs(0);
+    pendingSegmentsRef.current.clear();
+    pendingGapsRef.current.clear();
     startingCaptureRef.current = true;
     try {
       const m = await backend.startRecording({
@@ -306,17 +325,27 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       });
       activeMeetingIdRef.current = m.id;
       setActiveMeeting(m);
+      const bufferedSegments = pendingSegmentsRef.current.get(m.id) ?? [];
+      const bufferedGaps = pendingGapsRef.current.get(m.id) ?? [];
+      if (bufferedSegments.length > 0) {
+        setLiveSegments((prev) => mergeSegments(prev, bufferedSegments));
+      }
+      if (bufferedGaps.length > 0) {
+        setLiveGaps((prev) => mergeGaps(prev, bufferedGaps));
+      }
       try {
         const detail = await backend.getMeeting(m.id);
         setLiveSegments((prev) => mergeSegments(prev, detail.segments));
         setLiveGaps((prev) => mergeGaps(prev, detail.gaps));
-      } catch {
-        // se ainda não houver detalhe adicional, segue com os eventos em tempo real
+      } catch (err) {
+        setCaptureError(extractErrorMessage(err));
       }
       await refreshMeetings();
     } catch (err) {
       setCaptureError(extractErrorMessage(err));
     } finally {
+      pendingSegmentsRef.current.clear();
+      pendingGapsRef.current.clear();
       startingCaptureRef.current = false;
       setBusy(false);
     }
