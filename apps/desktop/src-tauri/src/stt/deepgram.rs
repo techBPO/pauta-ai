@@ -815,6 +815,8 @@ async fn connect_ws(url: &str, api_key: &ApiKey) -> ConnectOutcome {
     header.set_sensitive(true);
     req.headers_mut().insert("authorization", header);
 
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match timeout(
         Duration::from_secs(10),
         tokio_tungstenite::connect_async(req),
