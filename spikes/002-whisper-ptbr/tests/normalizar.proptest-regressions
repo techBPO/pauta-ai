@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8bb7e7580f87f1b8992c5981f894e6d8944aa1038e26d39d6d5d0954da8ae3a4 # shrinks to antes = "âç", nome = "aa", depois = "aâ", com_virgula = true

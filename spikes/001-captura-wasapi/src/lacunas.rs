@@ -78,6 +78,21 @@ pub struct Decisao {
     pub qpc_referencia_100ns: Option<u64>,
 }
 
+/// Linha de `<stream>_lacunas.jsonl` para uma lacuna.
+pub fn registro_jsonl(l: &Lacuna, stream: &str, seq: u64, taxa_hz: u32) -> serde_json::Value {
+    serde_json::json!({
+        "stream": stream,
+        "seq": seq,
+        "causa": l.causa,
+        "duracao_ms": l.duracao_100ns as f64 / 1e4,
+        "quadros_zerados": l.quadros_zerados,
+        "inicio_saida_s": l.inicio_saida_quadros as f64 / taxa_hz as f64,
+        "qpc_esperado_100ns": l.qpc_esperado_100ns,
+        "qpc_real_100ns": l.qpc_real_100ns,
+        "fonte_duracao": l.fonte_duracao,
+    })
+}
+
 /// Compara o QPC de cada pacote com o esperado pela contagem de quadros do anterior.
 ///
 /// Com TIMESTAMP_ERROR o QPC do pacote é descartado: a lacuna sai da posição do
@@ -377,6 +392,27 @@ mod testes {
         assert!(c.lacuna.is_none());
         assert_eq!(c.desvio_100ns, Some(0));
         assert_eq!(c.inicio_saida_quadros, 960);
+    }
+
+    #[test]
+    fn registro_jsonl_traz_a_fonte_da_duracao() {
+        let l = Lacuna {
+            inicio_saida_quadros: 48_000,
+            qpc_esperado_100ns: 100_000,
+            qpc_real_100ns: 1_600_000,
+            duracao_100ns: 1_500_000,
+            quadros_zerados: 7_200,
+            causa: Causa::Descontinuidade,
+            fonte_duracao: FonteDuracao::PosicaoDispositivo,
+        };
+        let linha = registro_jsonl(&l, "mic", 7, 48_000).to_string();
+        let v: serde_json::Value = serde_json::from_str(&linha).unwrap();
+        assert_eq!(v["fonte_duracao"], "posicao_dispositivo");
+        assert_eq!(v["causa"], "descontinuidade");
+        assert_eq!(v["duracao_ms"], 150.0);
+        assert_eq!(v["inicio_saida_s"], 1.0);
+        assert_eq!(v["stream"], "mic");
+        assert_eq!(v["seq"], 7);
     }
 
     #[test]

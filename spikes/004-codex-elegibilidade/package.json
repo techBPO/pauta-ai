@@ -1,0 +1,19 @@
+{
+  "name": "pauta-spike-004-codex",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Spike S4 (R4.2/R4.3): Sign in with ChatGPT (OSS) + Codex App Server gerando o JSON da seção 5 do PRD.",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "login": "node --experimental-strip-types src/login.ts",
+    "resumir": "node --experimental-strip-types src/resumir.ts",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "dependencies": {
+    "ajv": "8.20.0"
+  }
+}

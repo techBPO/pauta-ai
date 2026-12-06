@@ -179,9 +179,9 @@ Nesta máquina o comportamento **não se reproduziu**. Com `--sem-manter-saida` 
 
 ### Testes automatizados
 
-`cargo test` roda 25 testes unitários e 2 property tests (`proptest`, 512 casos cada):
+`cargo test` roda 26 testes unitários e 2 property tests (`proptest`, 512 casos cada):
 
-- **Detector de lacunas:** pacotes contíguos a 48 kHz e a 44,1 kHz; atraso de 150 ms vira lacuna `sem_pacotes` com 7 200 zeros; flag de descontinuidade; jitter dentro da tolerância; timestamp que volta; reabertura; flag no primeiro pacote; desvio exposto. Com `TIMESTAMP_ERROR`: junto de `DATA_DISCONTINUITY` e com a posição pulando 7 200 quadros, vira lacuna `descontinuidade` de 150 ms pela posição; na reabertura, lacuna `troca_de_dispositivo` com duração desconhecida; um pacote válido depois de um com QPC lixo não vira lacuna falsa.
+- **Detector de lacunas:** pacotes contíguos a 48 kHz e a 44,1 kHz; atraso de 150 ms vira lacuna `sem_pacotes` com 7 200 zeros; flag de descontinuidade; jitter dentro da tolerância; timestamp que volta; reabertura; flag no primeiro pacote; desvio exposto. Com `TIMESTAMP_ERROR`: junto de `DATA_DISCONTINUITY` e com a posição pulando 7 200 quadros, vira lacuna `descontinuidade` de 150 ms pela posição; na reabertura, lacuna `troca_de_dispositivo` com duração desconhecida; um pacote válido depois de um com QPC lixo não vira lacuna falsa; a linha do JSONL de lacunas traz `fonte_duracao` (literal `"posicao_dispositivo"`).
 - **Deriva:** 10 ppm/6 ms em 600 s a 48 kHz; −33,3 ppm/−10 ms em 300 s a 44,1 kHz; seções combinadas; diferença entre streams; a sequência válido–inválido–válido encerra a seção (960 quadros em 20,001 ms dão −0,001 ms e −10⁶/20001 ppm).
 - **Timestamp por quadro:** quadro dentro do pacote (QPC + índice/taxa), quadro na lacuna (contado para trás) e quadro depois do fim.
 - **Normalização:** média dos canais, saturação em i16, 1 s a 48 kHz e a 44,1 kHz viram 16 000 amostras, e o seno de 1 kHz mantém RMS de 1/√2 e período de 16 amostras.
@@ -191,7 +191,7 @@ Nesta máquina o comportamento **não se reproduziu**. Com `--sem-manter-saida` 
 Todos os testes foram vistos falhando antes da implementação: primeiro com stubs (15 de 17 vermelhos, e o property test com contraexemplo mínimo), depois o teste de `desvio_100ns` falhando ao compilar antes de o campo existir. Na revisão, o property test de flags combinadas falhou no código antigo: em debug, overflow com QPC lixo; em release, "lacuna falsa no pacote 1". Os três testes unitários de `TIMESTAMP_ERROR`, o de deriva válido–inválido–válido (`duracao = 1.010001` em vez de 0,020001) e os de timestamp por quadro também falharam antes do conserto. Últimas linhas de `cargo test`:
 
 ```
-test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 test flags_combinadas_nunca_escondem_lacuna ... ok
 test toda_lacuna_injetada_e_registrada_e_a_saida_e_monotonica ... ok
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use captura_wasapi::audio::{self, TAXA_NORMALIZADA};
 use captura_wasapi::deriva::{Medida, MedidorDeDeriva, deriva_entre};
-use captura_wasapi::lacunas::{Causa, DetectorDeLacunas, Pacote};
+use captura_wasapi::lacunas::{Causa, DetectorDeLacunas, Pacote, registro_jsonl};
 use captura_wasapi::quadros::{PacoteNaSaida, QpcDoQuadro, qpc_do_quadro};
 use serde::Serialize;
 use serde_json::json;
@@ -489,20 +489,7 @@ fn thread_gravacao(
         }
         if let Some(l) = d.lacuna {
             let ms = l.duracao_100ns as f64 / 1e4;
-            writeln!(
-                lac,
-                "{}",
-                json!({
-                    "stream": nome,
-                    "seq": seq,
-                    "causa": l.causa,
-                    "duracao_ms": ms,
-                    "quadros_zerados": l.quadros_zerados,
-                    "inicio_saida_s": l.inicio_saida_quadros as f64 / TAXA as f64,
-                    "qpc_esperado_100ns": l.qpc_esperado_100ns,
-                    "qpc_real_100ns": l.qpc_real_100ns,
-                })
-            )?;
+            writeln!(lac, "{}", registro_jsonl(&l, nome, seq as u64, TAXA))?;
             let e = r.lacunas.entry(nome_causa(l.causa).into()).or_default();
             e.quantidade += 1;
             e.total_ms += ms;

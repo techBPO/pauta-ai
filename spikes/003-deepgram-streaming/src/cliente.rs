@@ -144,6 +144,17 @@ impl Latencias {
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EstatCanal {
+    pub finais_recebidos: u64,
+    pub finais_vazios: u64,
+    /// Maior avanço da fronteira num único final (ms de áudio).
+    pub maior_salto_fronteira_ms: i64,
+    /// Maior distância entre o relógio do áudio e a fronteira do canal (ms).
+    pub maior_atraso_fronteira_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Relatorio {
     pub audio_ms: f64,
     pub canais_resultado: usize,
@@ -155,6 +166,11 @@ pub struct Relatorio {
     pub violacoes_inv02: u64,
     /// Latência do final: relógio do áudio na chegada − `endMs` do segmento.
     pub latencia_final: Latencias,
+    /// Latência do parcial: relógio do áudio na chegada − `endMs` do parcial.
+    pub latencia_parcial: Latencias,
+    /// Por canal de resultado: finais recebidos (com e sem palavras) e quanto a fronteira de
+    /// confirmação ficou atrás do áudio (o que mostra um canal calado segurando o reenvio).
+    pub canais: Vec<EstatCanal>,
     /// Maior quantidade de áudio guardada para reenvio (não confirmada) ao mesmo tempo.
     pub maior_pendencia_ms: f64,
     pub palavras_por_falante: BTreeMap<String, u64>,
@@ -258,6 +274,38 @@ impl LinhaEvento {
     }
 }
 
+/// Linha do log de eventos para um evento do montador (`None` = não vai para o log). Só
+/// métricas: [`LinhaEvento`] não tem campo de texto, e as palavras viram contagem (INV-12).
+pub fn linha_evento(ev: &Evento, conexao: u32) -> Option<String> {
+    let l = match ev {
+        Evento::Final(s) => LinhaEvento::de("final", s),
+        Evento::Parcial(s) => LinhaEvento::de("parcial", s),
+        Evento::Duplicado { canal, start_ms, end_ms, palavras } => LinhaEvento {
+            tipo: "duplicado",
+            canal: *canal,
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+            final_: true,
+            speech_final: false,
+            conexao,
+            palavras: *palavras,
+        },
+        Evento::Ignorado(_) => return None,
+    };
+    serde_json::to_string(&l).ok()
+}
+
+fn gravar_texto(w: &mut Option<BufWriter<File>>, linha: Option<String>) -> anyhow::Result<()> {
+    if let (Some(w), Some(l)) = (w.as_mut(), linha) {
+        w.write_all(l.as_bytes())?;
+        w.write_all(
+            b"
+",
+        )?;
+    }
+    Ok(())
+}
+
 fn criar_saida(caminho: &Option<PathBuf>) -> anyhow::Result<Option<BufWriter<File>>> {
     match caminho {
         Some(p) => {
@@ -296,6 +344,8 @@ pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relato
     derrubar.reverse(); // pop() devolve o próximo
     let mut rng = Rng(cfg.semente_jitter | 1);
     let mut latencias: Vec<f64> = Vec::new();
+    let mut latencias_parcial: Vec<f64> = Vec::new();
+    rel.canais = vec![EstatCanal::default(); cfg.canais_resultado];
     let mut ultimo_fim_final: Vec<i64> = vec![i64::MIN; cfg.canais_resultado];
     let mut queda_aberta: Option<(Instant, Queda)> = None;
     let mut primeira = true;
@@ -426,7 +476,20 @@ pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relato
                         let agora_ms = relogio_ms(Instant::now());
                         match serde_json::from_str::<MensagemServidor>(&txt) {
                             Ok(MensagemServidor::Results(r)) => {
-                                let ev = m.processar(&r.para_resultado(conexao));
+                                let rr = r.para_resultado(conexao);
+                                let fronteira_antes = (rr.canal < cfg.canais_resultado).then(|| m.fronteira_ms(rr.canal));
+                                let ev = m.processar(&rr);
+                                if let Some(antes) = fronteira_antes {
+                                    let ec = &mut rel.canais[rr.canal];
+                                    if rr.is_final && rr.conexao == m.conexao() {
+                                        ec.finais_recebidos += 1;
+                                        if rr.palavras.is_empty() {
+                                            ec.finais_vazios += 1;
+                                        }
+                                        ec.maior_salto_fronteira_ms = ec.maior_salto_fronteira_ms.max(m.fronteira_ms(rr.canal) - antes);
+                                    }
+                                    ec.maior_atraso_fronteira_ms = ec.maior_atraso_fronteira_ms.max(agora_ms - m.fronteira_ms(rr.canal) as f64);
+                                }
                                 match &ev {
                                     Evento::Final(s) => {
                                         if s.start_ms > s.end_ms || s.start_ms < ultimo_fim_final[s.canal] {
@@ -443,25 +506,16 @@ pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relato
                                             let inicio_txt: String = s.texto.chars().take(n).collect();
                                             eprintln!("[final c{} {}–{} ms] {inicio_txt}…", s.canal, s.start_ms, s.end_ms);
                                         }
-                                        gravar_linha(&mut eventos, &LinhaEvento::de("final", s))?;
+                                        gravar_texto(&mut eventos, linha_evento(&ev, conexao))?;
                                         gravar_linha(&mut transcricao, s)?;
                                         rel.finais.push(s.clone());
                                     }
                                     Evento::Parcial(s) => {
-                                        gravar_linha(&mut eventos, &LinhaEvento::de("parcial", s))?;
+                                        latencias_parcial.push(agora_ms - s.end_ms as f64);
+                                        gravar_texto(&mut eventos, linha_evento(&ev, conexao))?;
                                     }
-                                    Evento::Duplicado { canal, start_ms, end_ms, palavras } => {
-                                        let l = LinhaEvento {
-                                            tipo: "duplicado",
-                                            canal: *canal,
-                                            start_ms: *start_ms,
-                                            end_ms: *end_ms,
-                                            final_: true,
-                                            speech_final: false,
-                                            conexao,
-                                            palavras: *palavras,
-                                        };
-                                        gravar_linha(&mut eventos, &l)?;
+                                    Evento::Duplicado { .. } => {
+                                        gravar_texto(&mut eventos, linha_evento(&ev, conexao))?;
                                     }
                                     Evento::Ignorado(_) => {}
                                 }
@@ -568,6 +622,7 @@ pub async fn executar(cfg: ConfigCliente, audio: Audio) -> anyhow::Result<Relato
     rel.contagem = m.contagem();
     rel.lacunas = m.lacunas().to_vec();
     rel.latencia_final = Latencias::de(&mut latencias);
+    rel.latencia_parcial = Latencias::de(&mut latencias_parcial);
     rel.maior_pendencia_ms = t.maior_pendencia_amostras() as f64 * 1000.0 / taxa;
     rel.duracao_parede_ms = parede.elapsed().as_millis() as u64;
     Ok(rel)

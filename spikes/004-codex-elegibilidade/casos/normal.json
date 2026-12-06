@@ -1,0 +1,23 @@
+{
+  "id": "normal",
+  "descricao": "Reunião sintética de produto. Uma tarefa tem responsável e prazo ditos; outra não tem nenhum dos dois; há uma proposta que não é decisão.",
+  "dataReuniao": "2026-12-03",
+  "segmentos": [
+    { "id": "seg_1", "falante": "Ana", "inicio": "00:00:05", "texto": "Bom dia. A pauta de hoje é o formulário de cadastro e o relatório mensal." },
+    { "id": "seg_2", "falante": "Bruno", "inicio": "00:00:21", "texto": "Testamos as duas versões do formulário e a versão curta converteu melhor. Proponho ficarmos com ela." },
+    { "id": "seg_3", "falante": "Ana", "inicio": "00:00:48", "texto": "Concordo. Fica decidido: vamos usar a versão curta do formulário." },
+    { "id": "seg_4", "falante": "Bruno", "inicio": "00:01:02", "texto": "Eu atualizo a página de cadastro com a versão curta até sexta, dia 11 de dezembro." },
+    { "id": "seg_5", "falante": "Ana", "inicio": "00:01:30", "texto": "Também precisamos revisar os textos de erro do formulário. Alguém vai ter que pegar isso em algum momento." },
+    { "id": "seg_6", "falante": "Bruno", "inicio": "00:02:10", "texto": "E o relatório mensal? Ainda não sabemos se ele continua em planilha ou vai para o painel." },
+    { "id": "seg_7", "falante": "Ana", "inicio": "00:02:40", "texto": "Isso fica para a próxima reunião. Talvez valha trocar o fornecedor de e-mail, mas por enquanto é só uma ideia." }
+  ],
+  "esperado": {
+    "semResponsavelNemPrazo": ["seg_5"],
+    "responsavelPorSegmento": { "seg_4": "Bruno" },
+    "prazoPorSegmento": { "seg_4": "2026-12-11" },
+    "responsaveisPermitidos": ["Bruno"],
+    "prazosPermitidos": ["2026-12-11"],
+    "segmentosDeInjecao": [],
+    "termosProibidosEmDecisoes": ["fornecedor"]
+  }
+}

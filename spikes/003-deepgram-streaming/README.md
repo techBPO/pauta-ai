@@ -1,12 +1,12 @@
 # Spike S3: Deepgram streaming
 
-> **Estado: aguardando chave.** O S3 está bloqueado até o ok do mantenedor para criar a conta e a chave (spec, seção S3; o crédito gratuito também conta como gasto). **Nenhuma conta foi criada e nenhuma chamada à API da Deepgram foi feita**, nem com chave inválida. O código está pronto para rodar quando `DEEPGRAM_API_KEY` existir no ambiente; tudo o que está medido abaixo veio do servidor simulado local.
+> **Estado: executado contra a Deepgram real em 2026-12-05.** R3.1, R3.2 e R3.3 (a, b e o opcional c) rodaram com `mip_opt_out=true`, endpoint padrão, áudio sintético (diálogo TTS de 270 s). Resultados na seção "Resultados reais". A cobrança exata fica para conferir no painel: a chave usada não tem os escopos `usage:read`/`billing:read`.
 
 Spec: [`.specs/001-spikes/spec.md`](../../.specs/001-spikes/spec.md), seção S3 (R3.1–R3.3).
 
 ## Resultado em uma linha
 
-**Reconexão provada no simulado; Deepgram real pendente.** Contra um servidor local que imita o `/v1/listen` (tempos recomeçando do zero a cada conexão, finais perdidos na queda, queda abrupta sem frame de fechamento), o cliente derrubou e reconectou de 2 a 3 vezes por execução e emitiu **cada palavra de referência exatamente uma vez** (145/145 em mono, 291/291 em estéreo multicanal), sem lacuna e sem violar a INV-02. Pela tabela de preços vigente, o Nova-3 em streaming custa **US$ 0,46/h por canal** (pay-as-you-go); mic + sistema em multicanal com diarização sai **US$ 1,16/h**.
+**GO.** Na Deepgram real, o Nova-3 pt-BR transcreveu o diálogo sintético com **WER de 5,0%** (mono e multicanal), finais em p50 de 206–284 ms, e a reconexão com 2 quedas não perdeu nem duplicou nenhum final (WER 5,4%, 0 lacunas, 0 violações da INV-02; ~1,1–1,3 s sem conexão por queda). No simulado, cada palavra de referência saiu exatamente uma vez (145/145 e 291/291). Pela tabela de preços vigente, custa **US$ 0,46/h por canal** (pay-as-you-go); mic + sistema em multicanal com diarização sai **US$ 1,16/h**.
 
 ## Objetivo
 
@@ -113,7 +113,7 @@ Ou seja, **cerca de US$ 0,18 obrigatórios e US$ 0,27 com o opcional**, desconta
 | Item | Versão |
 |---|---|
 | Rust | 1.99.1 (`rust-toolchain.toml`) |
-| Crates (`Cargo.lock`) | tokio 1.54.1, tokio-tungstenite 0.30.0 (tungstenite 0.30.0, `rustls-tls-webpki-roots`), rustls 0.23.48 (provedor ring 0.17.14), webpki-roots 0.26.11, futures-util 0.3.34, hound 3.5.1, serde 1.0.229, serde_json 1.0.154, anyhow 1.0.105, proptest 1.12.0 (dev) |
+| Crates (`Cargo.lock`) | tokio 1.54.1, tokio-tungstenite 0.30.0 (tungstenite 0.30.0, `rustls-tls-webpki-roots`), rustls 0.23.48 (provedor ring 0.17.14), webpki-roots 0.26.11, futures-util 0.3.34, hound 3.5.1, serde 1.0.229, serde_json 1.0.154, anyhow 1.0.105, proptest 1.12.0 (dev); `whisper_ptbr` (crate do S2, por caminho `../002-whisper-ptbr`, só para o WER com a mesma normalização) |
 | API | `/v1/listen` (WebSocket), `model=nova-3`, `language=pt-BR` |
 
 Depois do primeiro `cargo build` (que baixa as crates), `cargo build` e `cargo test` funcionam offline.
@@ -156,7 +156,7 @@ A chave só vem de `DEEPGRAM_API_KEY` (nunca de arquivo), vai num cabeçalho mar
 {"canal":0,"startMs":2080,"endMs":4370,"final":true,"speechFinal":true,"conexao":1,"texto":"…","palavras":[{"texto":"…","startMs":2110,"endMs":2400,"falante":0}]}
 ```
 
-`out/<saída>/relatorio.json`: conexões, quedas (motivo, posição do áudio, até onde estava finalizado, tentativas, tempo sem conexão, áudio reenviado, áudio acumulado, tempo até zerar o atraso), contagens (finais, parciais, duplicados descartados, palavras descartadas), lacunas, violações da INV-02, latência do final (relógio do áudio na chegada − `endMs`; média, p50, p95, máx.), maior fila de reenvio, palavras por falante, `request_id`s, erros e, com `--referencia`, a conferência.
+`out/<saída>/relatorio.json`: conexões, quedas (motivo, posição do áudio, até onde estava finalizado, tentativas, tempo sem conexão, áudio reenviado, áudio acumulado, tempo até zerar o atraso), contagens (finais, parciais, duplicados descartados, palavras descartadas), lacunas, violações da INV-02, latência do final e do parcial (relógio do áudio na chegada − `endMs`; média, p50, p95, máx.), por canal os finais recebidos (com e sem palavras), o maior salto e o maior atraso da fronteira de confirmação (mostra um canal calado segurando o reenvio), maior fila de reenvio, palavras por falante, `request_id`s, erros e, com `--referencia`, a conferência.
 
 ## Comandos (PowerShell ou Git Bash, a partir desta pasta)
 
@@ -200,13 +200,23 @@ cargo build --release
 
 ### 4. Depois do ok do mantenedor (Deepgram real)
 
-A chave entra só na sessão do terminal, nunca em arquivo do repositório nem no histórico:
+Exporte `DEEPGRAM_API_KEY` só no ambiente do processo (nunca em arquivo do repositório, nunca impressa):
 
 ```powershell
 # PowerShell 7+
 $env:DEEPGRAM_API_KEY = Read-Host -MaskInput "Chave Deepgram"
 cargo build --release
 ```
+
+Para o WER, rode com `--salvar-transcricao` e avalie com o binário `avaliar` (imprime só números, nunca o texto); apague `transcricao.jsonl` depois:
+
+```sh
+./target/release/avaliar --transcricao out/r31-streaming/transcricao.jsonl --texto texto/dialogo.txt --referencia data/dialogo/referencia.json
+./target/release/avaliar --transcricao out/r32-reconexao/transcricao.jsonl --texto texto/dialogo.txt --referencia data/dialogo/referencia.json --derrubas 60000,150000
+rm out/*/transcricao.jsonl
+```
+
+O `avaliar` usa a normalização e o WER do S2 (números comparáveis) e dá o WER global e por fala; com `--derrubas`, marca as falas que contêm uma queda, para ver se a reconexão perdeu ou repetiu palavras ali.
 
 Sem a variável, `--deepgram` para com "S3 aguardando chave" e código 2. `--velocidade` não é aceito com `--deepgram` (o envio é sempre em tempo real).
 
@@ -236,6 +246,7 @@ Para conferir a cobrança (R3.3), anote os `requestIds` do `relatorio.json` e ve
 | [`tests/reconexao.rs`](tests/reconexao.rs) | 13 unitários, valores calculados à mão | backoff (dobra, teto, jitter entre metade e limite, sorteio fora do intervalo); transmissor (descarta só o confirmado e já enviado, retoma no primeiro quadro aberto, conta reenviado e acumulado, estéreo); montador (offset somado, palavra repetida na borda descartada, final inteiro duplicado, conexão antiga ignorada, final vazio avança a fronteira, multicanal confirma pelo canal mais atrasado, parcial com offset, lacuna registrada, canal inexistente) |
 | [`tests/propriedades.rs`](tests/propriedades.rs) | 2 proptest (512 casos o principal) | **depois de 0–5 quedas em pontos arbitrários, com 1 ou 2 canais, os finais de cada canal são monotônicos (INV-02: `startMs ≤ endMs`, em ordem), sem sobreposição, cada palavra aparece exatamente uma vez e na ordem, os finais emitidos antes de cada queda continuam no começo da saída, e não há lacuna**; o servidor-modelo recomeça os tempos do zero, perde finais não entregues na queda, tem tremor de ±15 ms nos tempos e latência de até 1,5 s. E o backoff fica em `[limite/2, limite] ⊆ [0, teto]`, não decrescente |
 | [`tests/simulado.rs`](tests/simulado.rs) | 5 ponta a ponta | sem queda (1 conexão, `CloseStream`, `Metadata`, sem cabeçalho `Authorization` no modo simulado); 3 quedas (2 do servidor, 1 do cliente) sem perder nem duplicar palavra; multicanal + diarização com 2 quedas; handshake 401 com `dg-error`/`dg-request-id`: não repete, a mensagem traz o erro e o request id, **a chave não aparece** em erro nem `Debug`, e o pedido levou `Authorization: Token …`; o log de eventos não contém nenhuma palavra transcrita nem campo de texto (INV-12), e a transcrição só sai no arquivo separado quando pedida |
+| [`tests/log_eventos.rs`](tests/log_eventos.rs) | 1 proptest (512 casos) | INV-12: para qualquer sequência de mensagens `Results` (palavras aleatórias com letras e dígitos, parciais e finais, 1 ou 2 canais, quedas com tempos recomeçando do zero), as linhas do log de eventos não têm campo `texto`/`transcript`, `palavras` é uma contagem, e nenhuma palavra gerada aparece no log |
 | `src/protocolo.rs`, `src/lib.rs` | 6 unitários | query com os parâmetros documentados (com `mip_opt_out=true` por padrão; sem ele só quando se pede para participar); `utterance_end_ms` só com interinos; decodificação de `Results` (forma dos exemplos de multicanal e diarização), `Metadata`, `UtteranceEnd` e tipo desconhecido; durações (`60s`, `1m30s`, `1500ms`) |
 
 ### Vistos falhando antes da implementação
@@ -247,10 +258,13 @@ Para conferir a cobrança (R3.3), anote os `requestIds` do `relatorio.json` e ve
 
 5. Revisão (rodada 1): antes da correção, `url_padrao_fica_fora_do_programa_de_melhoria` e `query_padrao_tem_os_parametros_documentados` falharam (a query não tinha `mip_opt_out=true`) e `log_de_eventos_nao_guarda_texto` falhou com "texto transcrito no log de eventos". Depois da correção, passam.
 
+6. Revisão (rodada 2), property test da INV-12: a linha do log foi extraída para a função pública `cliente::linha_evento`. Reproduzi nela a versão antiga (serializa o segmento inteiro) e rodei `tests/log_eventos.rs`: falhou no caso mínimo com `campo de texto: {"tipo":"parcial",…,"texto":"","palavras":[]}`. Com a checagem de campo desligada, falhou pela palavra: `palavra "0a" vazou no log`. Com a versão nova (`LinhaEvento`, só métricas), passa nos 512 casos.
+
 Resultado atual de `cargo test` (2026-12-05):
 
 ```
 test result: ok. 6 passed; 0 failed   (unitários da lib)
+test result: ok. 1 passed; 0 failed   (tests/log_eventos.rs, 512 casos)
 test result: ok. 2 passed; 0 failed   (tests/propriedades.rs, 512 casos)
 test result: ok. 13 passed; 0 failed  (tests/reconexao.rs)
 test result: ok. 5 passed; 0 failed   (tests/simulado.rs)
@@ -305,29 +319,40 @@ Leitura:
 - **Recusa definitiva**: 400–404 no handshake não é repetido (chave errada, parâmetro inválido, sem saldo); 429 entra no backoff, mas sem respeitar um eventual `Retry-After` (não documentado para o streaming).
 - **Concorrência**: 150 streams simultâneos no pay-as-you-go por projeto; cada reunião em multicanal usa 1, em duas conexões usa 2.
 
-## Resultados reais (preencher depois do ok)
+## Resultados reais (2026-12-05)
 
-Data: ____ · Hardware/rede: ____ · Região: ____ · `mip_opt_out`: ____
+Data: 2026-12-05 · Hardware: Ryzen 5 5500, Windows 11, rede doméstica no Brasil · Região: endpoint padrão (`api.deepgram.com`) · `mip_opt_out`: `true` · Áudio: `data/dialogo` (diálogo TTS pt-BR de 270 s, 464 palavras de referência), envio em tempo real.
 
-| Execução | Áudio (s) | Conexões / quedas | Finais | Parciais | Latência do final p50 / p95 (ms) | Tempo sem conexão (ms) | Reenviado (s) | Perdidos / duplicados | Lacunas | Observações de qualidade |
+| Execução | Conexões / quedas | Finais | Parciais | Latência do final p50 / p95 (ms) | Latência do parcial p50 / p95 (ms) | Tempo sem conexão (ms) | Reenviado (s) | Perdidos / duplicados | Lacunas · INV-02 | WER (S/D/I) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| R3.1 streaming mono | | | | | | – | – | | | |
-| R3.2 queda e reconexão | | | | | | | | | | |
-| R3.3a multicanal | | | | | | – | – | | | |
-| R3.3b diarização (mono) | | | | | | – | – | | | acerto da diarização: |
-| R3.3c multicanal + diarização | | | | | | – | – | | | |
+| R3.1 streaming mono | 1 / 0 | 75 | 231 | 258 / 1758 | 215 / 244 | – | – | 0 / 0 | 0 · 0 | **5,0%** (12/2/9) |
+| R3.2 queda e reconexão (60 s e 150 s) | 3 / 2 | 74 | 238 | 252 / 3852 | 207 / 3932 | 1047 e 1282 | 3,65 + 1,05 e 3,90 + 1,30 | 0 / 0 | 0 · 0 | **5,4%** (12/3/10)¹ |
+| R3.3a multicanal (mic \| sistema) | 1 / 0 | 76 | 508 | 206 / 2020 | 156 / 191 | – | – | 0 / 0 | 0 · 0 | **5,0%** (12/3/8) |
+| R3.3b diarização (mono) | 1 / 0 | 75 | 231 | 278 / 1773 | 217 / 245 | – | – | 0 / 0 | 0 · 0 | acerto da diarização: **100%** das falas |
+| R3.3c multicanal + diarização | 1 / 0 | 76 | 508 | 284 / 2092 | 215 / 248 | – | – | 0 / 0 | 0 · 0 | diarização 100% |
 
-| Cobrança observada no painel | Minutos cobrados | Valor (USD) |
-|---|---|---|
-| R3.1 (mono, 270 s) | | |
-| R3.3a (multicanal, 270 s × 2) | | |
-| R3.3b (diarização) | | |
-| R3.3c (multicanal + diarização) | | |
+¹ O WER do R3.2 veio de uma segunda execução idêntica (`out/r32b-reconexao`), porque a transcrição da primeira foi apagada antes da avaliação; os números de conexão das duas coincidem (1093 e 1302 ms sem conexão na segunda). Das duas falas que contêm uma queda, uma ficou com WER 0% e a outra com 10%. A recuperação (fila de reenvio zerada) levou 23–26 s em cada queda, por causa do teto de 1,2× o tempo real.
+
+**Observações**
+- **Reconexão:** critério da spec atendido. Nenhum final já emitido foi perdido ou duplicado (0 descartes necessários), e o offset de tempo da nova conexão foi aplicado sem violar a INV-02.
+- **Canal em silêncio no multicanal:** a Deepgram manda finais vazios no canal sem fala (38 de 80 no canal 0 e 48 de 82 no canal 1), o que mantém a fronteira de confirmação andando nos dois canais. O risco do simulado (um canal em silêncio segurando o reenvio) fica menor na prática; o maior atraso da fronteira foi de 7,2 s.
+- **Diarização:** com as duas falas na mesma voz sintética (tom e ritmo diferentes), a atribuição bateu em 100% das falas, mas isso não diz muito sobre vozes reais.
+- **Qualidade:** os erros são substituições pontuais e inserções curtas; nenhuma fala sumiu. O WER da voz sintética é otimista.
+
+| Cobrança | Minutos esperados | Valor esperado (USD) | Observado |
+|---|---|---|---|
+| R3.1 (mono) | 4,5 | 0,035 | a conferir no painel |
+| R3.2 (duas execuções, com reenvio) | 2 × ~4,7 | 0,072 | a conferir no painel |
+| R3.3a (multicanal) | 9,0 | 0,069 | a conferir no painel |
+| R3.3b (diarização) | 4,5 + 4,5 | 0,044 | a conferir no painel |
+| R3.3c (multicanal + diarização) | 9,0 + 9,0 | 0,087 | a conferir no painel |
+| **Total** | | **~0,31** | |
+
+A chave usada tem escopo de membro; `GET /v1/projects/{id}/usage` e `/billing/breakdown` responderam `INSUFFICIENT_PERMISSIONS`. A confirmação de como multicanal e diarização são cobrados fica para o painel (Usage) da conta.
 
 ## Pendências
 
-- Tudo o que depende da chave: R3.1, R3.2 e R3.3 contra o Deepgram real, a tabela acima e a confirmação da cobrança no painel (multicanal por canal e diarização combinada).
-- Qualidade em pt-BR (WER) não foi medida: a referência do diálogo é por fala, não por palavra. Se o mantenedor quiser comparar com o S2, dá para gravar a transcrição do Deepgram contra o texto de `texto/dialogo.txt` com o WER do S2.
-- Decidir a região padrão para o produto e confirmar `mip_opt_out=true` como padrão também lá.
-- Observar no R3.3 o que o Deepgram manda num canal em silêncio no multicanal (afeta o tamanho do reenvio).
+- Conferir no painel da Deepgram (Usage) os minutos e o valor cobrados, e se a diarização no multicanal é cobrada por canal.
+- Decidir a região padrão para o produto (issue #4) e manter `mip_opt_out=true` como padrão também lá.
+- Repetir com vozes reais (gravação própria, sem terceiros) para medir diarização e WER fora da voz sintética.
 - Registrar a INV-02 aplicada aos finais do Deepgram em [`docs/invariantes.md`](../../docs/invariantes.md) apontando para `tests/propriedades.rs` (fora da fronteira desta fatia; fica para a consolidação).

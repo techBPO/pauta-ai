@@ -8,7 +8,8 @@
 //! 4. o gênero dos numerais é unificado no masculino ("duas" -> "dois", "duzentas" ->
 //!    "duzentos") e "quatorze" vira "catorze", para que "2 reuniões" e "duas reuniões"
 //!    não contem como erro. "uma" só vira "um" dentro de expressão numérica ("vinte e
-//!    uma", "uma mil", "uma vírgula"); como artigo ("uma reunião") fica como está.
+//!    uma", "uma mil", "uma vírgula cinco"); como artigo ("uma reunião", "uma vírgula
+//!    na frase") fica como está.
 
 /// Texto normalizado como sequência de palavras.
 pub fn palavras(texto: &str) -> Vec<String> {
@@ -57,7 +58,13 @@ pub fn palavras(texto: &str) -> Vec<String> {
     }
     for k in indices_uma {
         let depois_de_numero = k >= 2 && saida[k - 1] == "e" && eh_numeral(&saida[k - 2]);
-        let antes_de_escala = saida.get(k + 1).is_some_and(|p| matches!(p.as_str(), "mil" | "vírgula"));
+        // "uma mil" é numeral; "uma vírgula" só se vier número depois ("uma vírgula cinco"),
+        // senão é artigo ("uma vírgula na frase").
+        let antes_de_escala = match saida.get(k + 1).map(String::as_str) {
+            Some("mil") => true,
+            Some("vírgula") => saida.get(k + 2).is_some_and(|p| eh_numeral(p)),
+            _ => false,
+        };
         if depois_de_numero || antes_de_escala {
             saida[k] = "um".into();
         }
@@ -271,6 +278,9 @@ mod testes {
         assert_eq!(p("uma reunião"), "uma reunião");
         assert_eq!(p("vinte e uma pessoas"), p("21 pessoas"));
         assert_eq!(p("uma mil"), "um mil");
+        // "vírgula" só indica número se vier um número depois.
+        assert_eq!(p("uma vírgula na frase"), "uma vírgula na frase");
+        assert_eq!(p("uma vírgula cinco"), p("1,5"));
         assert_eq!(p("quatorze"), "catorze");
         assert_eq!(p("duzentas pessoas"), p("200 pessoas"));
     }

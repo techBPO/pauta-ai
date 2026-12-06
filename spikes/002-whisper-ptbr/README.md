@@ -12,7 +12,7 @@ Saber se o Whisper.cpp transcreve pt-BR localmente, no hardware alvo, rápido e 
 
 ## Resultado em uma linha
 
-**Recomendação provisória: GO para tempo real com o `small`** (o limite de WER aceitável é decisão do mantenedor; medições de uma execução cada): RTF 0,21 na CPU (0,09 na GPU) e WER de 5,3% no FLEURS. Em janelas incrementais de 30 s com 5 s de sobreposição e deduplicação por palavra, o WER fica em 6,9% (FLEURS) e 0,5% (TTS), processando cada janela em 25–30% do tempo real. O `turbo` só fica abaixo de 0,5 na GPU.
+**GO com `small`; medições de uma execução cada.** Critério fixado pelo mantenedor: RTF < 0,5 e WER de até 10% no FLEURS pt-BR. O `small` tem RTF 0,21 na CPU (0,09 na GPU) e WER de 5,3% no FLEURS. Em janelas incrementais de 30 s com 5 s de sobreposição e deduplicação por palavra, o WER fica em 6,9% (FLEURS) e 0,5% (TTS), processando cada janela em 25–30% do tempo real. O `turbo` só fica abaixo de 0,5 na GPU.
 
 ## Hardware e data das medições
 
@@ -50,9 +50,9 @@ Nenhum áudio de reunião com terceiros foi usado. Áudio, modelos e binários f
 
 ## WER
 
-Implementado em [`src/wer.rs`](src/wer.rs) (distância de edição entre palavras, S + D + I sobre N) e [`src/normalizar.rs`](src/normalizar.rs). A normalização vale igual para referência e hipótese: minúsculas; acentos mantidos; pontuação e hífen viram separadores; números em algarismos viram cardinais por extenso, com `.` de milhar e `,` decimal do pt-BR (`19` → `dezenove`, `1.500` → `mil e quinhentos`, `1.234,56` → `mil duzentos e trinta e quatro vírgula cinquenta e seis`, `80%` → `oitenta por cento`; um `.` que não forma grupos de milhar, como `3.14`, é decimal); gênero dos numerais unificado no masculino (`duas` → `dois`, `duzentas` → `duzentos`) e `quatorze` → `catorze`. `uma` só vira `um` dentro de expressão numérica (`vinte e uma`, `uma mil`, `uma vírgula`); como artigo (`uma reunião`) fica como está, então trocar o artigo conta como erro. Os testes unitários usam exemplos calculados à mão.
+Implementado em [`src/wer.rs`](src/wer.rs) (distância de edição entre palavras, S + D + I sobre N) e [`src/normalizar.rs`](src/normalizar.rs). A normalização vale igual para referência e hipótese: minúsculas; acentos mantidos; pontuação e hífen viram separadores; números em algarismos viram cardinais por extenso, com `.` de milhar e `,` decimal do pt-BR (`19` → `dezenove`, `1.500` → `mil e quinhentos`, `1.234,56` → `mil duzentos e trinta e quatro vírgula cinquenta e seis`, `80%` → `oitenta por cento`; um `.` que não forma grupos de milhar, como `3.14`, é decimal); gênero dos numerais unificado no masculino (`duas` → `dois`, `duzentas` → `duzentos`) e `quatorze` → `catorze`. `uma` só vira `um` dentro de expressão numérica (`vinte e uma`, `uma mil`, `uma vírgula cinco`); como artigo (`uma reunião`, `uma vírgula na frase`) fica como está, então trocar o artigo conta como erro. Os testes unitários usam exemplos calculados à mão; os property tests de [`tests/normalizar.rs`](tests/normalizar.rs) generalizam as correções: `artigo_uma_e_preservado` (qualquer frase com "uma" seguido de palavra não numérica, com ou sem "vírgula" no meio, preserva "uma") e `milhar_com_decimal_e_o_mesmo_numero` / `milhar_sem_decimal_e_o_mesmo_numero` (qualquer inteiro de 1.000 a 999.999.999.999, com ou sem decimal de dois dígitos, escrito com pontos de milhar tem a mesma forma por extenso que sem eles).
 
-Depois da revisão (normalização de `uma` e de `1.234,56`), o WER da transcrição completa foi recalculado a partir das hipóteses já gravadas em `out/bench/*.txt`, sem retranscrever (`./target/release/recalcular_wer`): nenhum valor mudou, porque as amostras não têm `uma` como artigo nos pontos de erro nem números com milhar e decimal juntos.
+Depois das revisões (normalização de `uma`, de `uma vírgula` e de `1.234,56`), o WER da transcrição completa foi recalculado a partir das hipóteses já gravadas em `out/bench/*.txt`, sem retranscrever (`./target/release/recalcular_wer`): nenhum valor mudou, porque as amostras não têm `uma` como artigo nos pontos de erro nem números com milhar e decimal juntos.
 
 ## Comandos (PowerShell ou Git Bash, a partir desta pasta)
 
@@ -67,7 +67,7 @@ python -I scripts/baixar.py
 python -I scripts/preparar_fleurs.py
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tts.ps1 -Texto texto/reuniao_sintetica.txt -Saida data/tts/reuniao_sintetica.wav
 
-# 3. Testes (unitários + property tests da INV-01)
+# 3. Testes (unitários + property tests da INV-01 e da normalização)
 cargo test
 
 # 4. Benchmark da transcrição completa (tabela em Markdown no stdout; detalhes em out/bench/)
@@ -161,12 +161,13 @@ Ciclo vermelho → verde registrado:
 1. Os testes da deduplicação foram escritos contra um esboço que só concatenava as janelas; os 2 property tests da INV-01 e 4 dos 5 unitários falharam (`início depois do fim` e `sobreposição: f2 e f2`).
 2. A primeira medição real (granularidade por segmento) mostrou um bug: o último segmento esticado até a borda virava final e escondia a fala seguinte (trecho "a migração do servidor e os próximos passos com o cliente" sumiu). O teste `segmento_cortado_no_fim_da_janela_nao_engole_o_seguinte` reproduz o caso real e falhou antes da correção; o property test `inv01_ultimo_segmento_esticado_…` generaliza o defeito e também falhou sem a regra de segmento cortado (`f4` perdido). Os contraexemplos encolhidos do proptest levaram aos ajustes de margem (guarda) da regra.
 3. Revisão (rodada 1): a deduplicação por texto descartava frase igual dentro da sobreposição e removia prefixos repetidos só pela sequência de palavras. Os testes `frase_identica_em_momentos_distintos_nao_some` e `prefixo_repetido_em_fala_seguinte_nao_e_removido` e os dois property tests com rótulos repetidos falharam antes da correção (saídas `["pode repetir"]` em vez de `["pode repetir", "pode repetir", "pode repetir"]` e `["vamos votar agora", "mesmo"]` em vez de `["vamos votar agora", "vamos votar agora mesmo"]`); depois da correção, tudo verde (também com 20 000 casos por property test). O teste antigo de emenda passou a exigir sobreposição temporal real (o segmento seguinte começa em 8400, antes do fim do anterior em 8900), e o de segmento cortado usa a continuação real do Whisper, sem palavras repetidas.
-4. Limitação conhecida, documentada no próprio property test: com granularidade por segmento, o pedaço de um segmento esticado que a janela seguinte ouve pode sobrar como fragmento parcial (texto repetido, sem sobreposição de tempo). Por isso a recomendação é granularidade por palavra.
+4. Revisão (rodadas 1 e 2) da normalização: os property tests de `tests/normalizar.rs` foram escritos antes das correções. Contra o código original, falharam `artigo_uma_e_preservado` (`["âç", "um", "aa", "aâ"]` em vez de `["âç", "uma", "aa", "aâ"]`) e `milhar_com_decimal_e_o_mesmo_numero` (`1.000,00` virava `um vírgula zero` em vez de `mil vírgula zero`); contra o código da rodada 1, `artigo_uma_e_preservado` ainda falhava no caso `uma vírgula aa` (o artigo virava `um`). O teste unitário `"uma vírgula na frase"` também falhou (`um vírgula na frase`). Depois da correção, tudo verde.
+5. Limitação conhecida, documentada no próprio property test: com granularidade por segmento, o pedaço de um segmento esticado que a janela seguinte ouve pode sobrar como fragmento parcial (texto repetido, sem sobreposição de tempo). Por isso a recomendação é granularidade por palavra.
 
 ## Critério da spec e recomendação
 
-**Recomendação provisória: GO para tempo real**, com ressalvas. O limite de WER aceitável é decisão do mantenedor; as medições são de uma execução cada.
-- O critério (RTF < 0,5 em pelo menos um modelo com WER aceitável) é atendido pelo **`small`**: RTF 0,21 na CPU e 0,09 na GPU, WER 5,3% no FLEURS (erros quase só em nomes próprios e grafia) e 0,9% no TTS. Na minha avaliação, esse WER é aceitável para notas e extração de decisões/tarefas; a decisão é do mantenedor. O `base` é mais rápido, mas o WER dobra (10,6%). O `turbo` só passa na GPU (f16 0,35; q5_0 0,20) e, nestas amostras, não ficou mais preciso que o `small` por causa de trechos pulados.
+**GO com `small`; medições de uma execução cada.** O mantenedor fixou o critério: RTF < 0,5 e WER de **até 10% no FLEURS pt-BR**.
+- O **`small`** atende: RTF 0,21 na CPU e 0,09 na GPU, WER 5,3% no FLEURS na transcrição completa e 6,9% no modo incremental recomendado (janelas de 30 s com 5 s de sobreposição, por palavra), os dois abaixo de 10%; no TTS, 0,9% e 0,5%. Os erros são quase só nomes próprios e grafia. O `base` é mais rápido, mas fica fora do limite (10,6% na CPU, 10,8% na GPU). O `turbo` só passa na GPU (f16 0,35; q5_0 0,20) e, nestas amostras, não ficou mais preciso que o `small` por causa de trechos pulados.
 - Configuração recomendada para o app: `small`, janelas de 30 s com 5 s de sobreposição, `-ml 1 -sow` (palavra) e o deduplicador deste spike; CUDA quando houver GPU NVIDIA, CPU como fallback.
 - **"Processar depois da reunião"** continua sendo a opção para máquinas mais fracas que esta ou quando a CPU estiver disputada: a transcrição completa do `small` em CPU leva ~1 min para 5 min de áudio (RTF 0,21), e o `turbo` em CPU (RTF ~0,7–0,9) só serve nesse modo.
 

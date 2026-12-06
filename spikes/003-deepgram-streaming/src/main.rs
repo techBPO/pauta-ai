@@ -280,6 +280,16 @@ async fn rodar() -> anyhow::Result<()> {
         rel.latencia_final.p95_ms,
         rel.duracao_parede_ms as f64 / 1000.0
     );
+    eprintln!(
+        "  latência do parcial p50 {:.0} ms / p95 {:.0} ms ({} parciais)",
+        rel.latencia_parcial.p50_ms, rel.latencia_parcial.p95_ms, rel.latencia_parcial.amostras
+    );
+    for (i, c) in rel.canais.iter().enumerate() {
+        eprintln!(
+            "  canal {i}: {} finais ({} vazios), maior salto da fronteira {} ms, maior atraso da fronteira {:.0} ms",
+            c.finais_recebidos, c.finais_vazios, c.maior_salto_fronteira_ms, c.maior_atraso_fronteira_ms
+        );
+    }
     for q in &rel.quedas {
         eprintln!(
             "  queda {}: {} | áudio {:.0} ms, finalizado até {:.0} ms | {} tentativa(s), {} ms sem conexão | \

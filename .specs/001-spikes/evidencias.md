@@ -7,8 +7,8 @@ A decisão GO/NO-GO é do mantenedor e fica registrada no PR. Abaixo, a recomend
 | Spike | Recomendação | Em uma frase |
 |---|---|---|
 | S1 captura WASAPI | **GO parcial** | 10 min sem lacuna acima de 0,07 ms; troca de saída tratada. Bluetooth e suspensão (critério da spec) dependem de teste manual. |
-| S2 Whisper.cpp pt-BR | **GO provisório para tempo real com `small`** | RTF 0,21 na CPU (0,09 na GPU) com WER de 5,3% no FLEURS pt-BR. O limite de WER aceitável é decisão do mantenedor; cada medição rodou uma vez. |
-| S3 Deepgram | **Aguardando chave** | Código e reconexão provados contra um servidor simulado; nenhuma chamada real sem o ok. |
+| S2 Whisper.cpp pt-BR | **GO para tempo real com `small`** | RTF 0,21 na CPU (0,09 na GPU) com WER de 5,3% no FLEURS pt-BR, dentro do limite de 10% fixado pelo mantenedor. Cada medição rodou uma vez. |
+| S3 Deepgram | **GO** | Na Deepgram real: WER de 5,0% em pt-BR, finais em p50 de ~260 ms, reconexão com 2 quedas sem perder nem duplicar finais. Custo de US$ 0,46/h (1 canal) a US$ 1,16/h (2 canais com diarização). |
 | S4 Codex | **Inconclusivo (decisão do mantenedor)** | Há um caminho oficial em preview para apps open source e locais, mas "requisição elegível" não está definida; só um login real (R4.2) confirma. Apps pagos ou hospedados vão para um formulário de interesse. |
 
 ## S1: captura WASAPI
@@ -53,7 +53,7 @@ Pasta: [`spikes/002-whisper-ptbr/`](../../spikes/002-whisper-ptbr/README.md). Bi
 
 **Janelas incrementais com sobreposição** (deduplicação por palavra): `small` na CPU com janelas de 30 s e 5 s de sobreposição ocupa 0,29 do tempo real, com WER de 6,9% (FLEURS). Sem deduplicação o WER sobe para 19–32%. A deduplicação por segmento inteiro falha (o Whisper estica o último segmento até a borda da janela); só a deduplicação por palavra funciona.
 
-- Critério "RTF < 0,5 com WER aceitável em pelo menos um modelo": **atendido** pelo `small` (CPU e GPU). Os erros restantes são quase só nomes próprios e grafia.
+- Critério "RTF < 0,5 com WER aceitável em pelo menos um modelo": **atendido** pelo `small` (CPU e GPU). O mantenedor fixou o WER aceitável em até 10% no FLEURS pt-BR; o `small` fica em 5,3% (completo) e 6,9% (incremental, janelas de 30 s/5 s). Os erros restantes são quase só nomes próprios e grafia.
 - Um bug real apareceu na primeira medição (a deduplicação perdia um trecho na borda da janela) e foi corrigido com um teste unitário do caso e um property test que generaliza a falha.
 - INV-01 (segmentos finais sem sobreposição nem duplicata) tem property tests e é conferida na saída real do harness.
 
@@ -67,7 +67,19 @@ Pasta: [`spikes/002-whisper-ptbr/`](../../spikes/002-whisper-ptbr/README.md). Bi
 ## S3: Deepgram streaming
 Pasta: [`spikes/003-deepgram-streaming/`](../../spikes/003-deepgram-streaming/README.md).
 
-**Estado: aguardando chave.** Nenhuma conta, chave ou chamada real à Deepgram. Cliente WebSocket em Rust pronto para rodar com `DEEPGRAM_API_KEY`; sem a variável, sai com "S3 aguardando chave". A reconexão foi provada contra um servidor local que imita o protocolo documentado.
+**Estado: executado contra a Deepgram real em 2026-12-05** (autorizado pelo mantenedor), com `mip_opt_out=true`, endpoint padrão e um diálogo sintético pt-BR de 270 s.
+
+| Execução | Quedas | Latência do final p50 / p95 | Perdidos / duplicados | WER |
+|---|---|---|---|---|
+| R3.1 mono | 0 | 258 / 1758 ms | 0 / 0 | 5,0% |
+| R3.2 queda e reconexão | 2 (~1,1–1,3 s sem conexão cada) | 252 / 3852 ms | 0 / 0 | 5,4% |
+| R3.3a multicanal | 0 | 206 / 2020 ms | 0 / 0 | 5,0% |
+| R3.3b diarização | 0 | 278 / 1773 ms | 0 / 0 | diarização 100% das falas |
+| R3.3c multicanal + diarização | 0 | 284 / 2092 ms | 0 / 0 | diarização 100% |
+
+Critério "reconexão sem perder os segmentos já finalizados": **atendido**. No multicanal, a Deepgram manda finais vazios no canal em silêncio, o que mantém o reenvio pequeno. A cobrança exata fica para conferir no painel (a chave não tem escopo de leitura de uso); o esperado é ~US$ 0,31 no total.
+
+Antes disso, o cliente foi provado contra um servidor local que imita o protocolo:
 
 **Documentação (consultada em 2026-12-05):** o Nova-3 aceita `pt`, `pt-BR` e `pt-PT` em streaming. `diarize=true` está obsoleto; o cliente usa `diarize_model=latest`.
 
@@ -82,16 +94,17 @@ Pasta: [`spikes/003-deepgram-streaming/`](../../spikes/003-deepgram-streaming/RE
 | 2 canais (mic + sistema) | 0,924 | 0,780 |
 | 2 canais com diarização | 1,164 | 0,984 |
 
-Base: Nova-3 streaming US$ 0,0077/min (Growth 0,0065), diarização +0,0020/min (Growth 0,0017), multicanal cobrado por canal. A cobrança da diarização por canal é suposição a confirmar no R3.3. Rodar os testes reais obrigatórios deve custar cerca de US$ 0,18 do crédito gratuito (US$ 0,27 com o opcional de multicanal com diarização); a conta está no README.
+Base: Nova-3 streaming US$ 0,0077/min (Growth 0,0065), diarização +0,0020/min (Growth 0,0017), multicanal cobrado por canal. A cobrança da diarização por canal é suposição a confirmar no R3.3. 
 
 **Riscos**
+- A voz sintética deixa o WER e a diarização otimistas; falta repetir com vozes reais (gravação própria).
 - Sem `mip_opt_out=true`, o áudio e as transcrições entram no programa de melhoria de modelos da Deepgram. Recomendação: ligado por padrão.
 - Não há endpoint no Brasil (existe o da UE): decisão de região e LGPD.
-- No multicanal, um canal em silêncio segura o ponto de retomada (o reenvio parte do canal mais atrasado): no simulado, 3,8–4,1 s reenviados por queda, sem perda nem duplicata. Falta ver o comportamento real.
+- No multicanal, um canal em silêncio poderia segurar o ponto de retomada; na prática a Deepgram manda finais vazios nesse canal e o maior atraso da fronteira foi de 7,2 s.
 - A amostra de diarização usa a mesma voz sintética nas duas falas; o acerto real tende a ser diferente.
 
 ## S4: elegibilidade do Codex
-Pasta: [`spikes/004-codex-elegibilidade/`](../../spikes/004-codex-elegibilidade/README.md). Só o R4.1 (leitura de documentação e termos) foi feito.
+Pasta: [`spikes/004-codex-elegibilidade/`](../../spikes/004-codex-elegibilidade/README.md). R4.1 (leitura de documentação e termos) feito. R4.2/R4.3 autorizados pelo mantenedor e implementados; a execução depende do consentimento dele no navegador.
 
 | Caso | Veredito |
 |---|---|
@@ -103,7 +116,7 @@ Pasta: [`spikes/004-codex-elegibilidade/`](../../spikes/004-codex-elegibilidade/
 - A UI precisa seguir as diretrizes da OpenAI (botão "Continue with ChatGPT", indicador de uso do plano, link "Manage usage").
 - O uso conta no limite do plano do usuário (no Plus, cinco horas compartilhadas com outros apps).
 
-**Por que parou:** o R4.2 registra um agente "Pauta" na conta ChatGPT de quem testa e exige consentimento no navegador, e o fluxo está em preview. A spec manda levar ao mantenedor quando a resposta não for um sim claro. Pergunta registrada na issue #2.
+**R4.2/R4.3 (implementados, aguardando o login):** cliente Node 24 com o OAuth OSS (PKCE, `dynamic_agent_client`, host id `urn:uuid:` fora do repo) e o `codex app-server` 0.173.0 com `CODEX_HOME` isolado e vazio, provedor `openai_chatgpt_plan`, sandbox somente leitura sem rede e `approvalPolicy: never`; o `thread/start` confirmou essa configuração sem carregar nada da config do usuário. Schema da seção 5 do PRD em `schema/resumo.schema.json`; casos sintéticos normal e com injeção. 29 testes da parte pura (schema, responsável/prazo inventado, PKCE com o vetor do RFC 7636), vistos falhando antes. A primeira tentativa de login esgotou os 15 minutos sem consentimento; o servidor não recusou nada. Falta repetir `npm run login` com o mantenedor na tela e rodar `npm run resumir`.
 
 **Riscos:** preview pode mudar; SaaS sem caminho documentado; erro 429 de limite não pode perder a transcrição.
 
@@ -114,6 +127,6 @@ Pasta: [`spikes/004-codex-elegibilidade/`](../../spikes/004-codex-elegibilidade/
 
 ## Decisões pedidas ao mantenedor
 1. GO/NO-GO de cada spike (registrar no PR).
-2. S3: autorizar a conta e a chave na Deepgram (o crédito gratuito também conta) para rodar os comandos do README; decidir `mip_opt_out` e a região.
-3. S4: autorizar o R4.2 com o fluxo oficial para apps OSS (registro de um agente "Pauta" na conta ChatGPT de teste), e confirmar que o marco 004 assume só o desktop local.
+2. S3: conferir no painel da Deepgram a cobrança dos testes (~US$ 0,31) e decidir a região do produto (issue #4).
+3. S4: aprovar no navegador o login do agente "Pauta (spike)" para rodar R4.2/R4.3 (autorizado; marco 004 só no desktop local).
 4. S1: rodar o teste manual de Bluetooth e suspensão.
