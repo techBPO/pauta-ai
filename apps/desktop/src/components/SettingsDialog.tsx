@@ -10,10 +10,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AudioDevice, ModelInfo, TranscriptionMode } from "../lib/backend.ts";
 import type { ThemePreference } from "../lib/theme.ts";
-import { Button } from "./ui/Primitives.tsx";
+import { Button, useModalFocus } from "./ui/Primitives.tsx";
 
 const CHATGPT_MANAGE_USAGE_URL = "https://chatgpt.com/#settings/Account";
 const FIRST_LOGIN_NOTICE_KEY = "pauta.codex_first_login_notice_dismissed";
@@ -97,15 +97,22 @@ export function SettingsDialog({
   const [firstLoginNoticeDismissed, setFirstLoginNoticeDismissed] = useState<boolean>(() =>
     isFirstLoginNoticeDismissed(),
   );
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const busy = savingKey || codexBusy || verifying;
+
+  useModalFocus(panelRef, open);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || busy) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, open]);
+  }, [busy, onClose, open]);
 
   if (!open) return null;
 
@@ -161,7 +168,11 @@ export function SettingsDialog({
       aria-labelledby="settings-dialog-title"
       className="animate-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[3px]"
     >
-      <div className="animate-dialog-panel max-h-[90vh] w-full max-w-[520px] overflow-y-auto rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-dialog)]">
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className="animate-dialog-panel max-h-[90vh] w-full max-w-[520px] overflow-y-auto rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-dialog)] focus:outline-none"
+      >
         <div className="flex items-center justify-between">
           <h2
             id="settings-dialog-title"
@@ -172,8 +183,11 @@ export function SettingsDialog({
           <button
             type="button"
             aria-label="Fechar ajustes"
-            onClick={onClose}
-            className="rounded-[6px] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onClose();
+            }}
+            className="rounded-[6px] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <X className="h-4 w-4" />
           </button>
@@ -508,7 +522,13 @@ export function SettingsDialog({
         </div>
 
         <div className="mt-6 flex justify-end">
-          <Button variant="primary" onClick={onClose}>
+          <Button
+            variant="primary"
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onClose();
+            }}
+          >
             Fechar
           </Button>
         </div>

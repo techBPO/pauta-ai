@@ -182,10 +182,10 @@ body,
 
 @keyframes highlight-flash {
   0% {
-    background-color: var(--accent-highlight);
+    opacity: 0.75;
   }
   100% {
-    background-color: var(--warning-tint);
+    opacity: 0;
   }
 }
 

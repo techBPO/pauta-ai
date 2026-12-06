@@ -16,6 +16,7 @@ interface TranscriptFeedProps {
   autoScroll?: boolean;
   highlightedSegmentIds?: readonly string[];
   scrollToSegmentId?: string | null;
+  highlightNonce?: number;
   searchQuery?: string;
   compact?: boolean;
 }
@@ -29,6 +30,7 @@ export function TranscriptFeed({
   autoScroll = false,
   highlightedSegmentIds = [],
   scrollToSegmentId = null,
+  highlightNonce = 0,
   searchQuery = "",
   compact = false,
 }: TranscriptFeedProps) {
@@ -78,6 +80,8 @@ export function TranscriptFeed({
 
   useEffect(() => {
     if (!scrollToSegmentId || !containerRef.current) return;
+    // highlightNonce garante que clicar novamente na mesma evidência repita o scroll.
+    void highlightNonce;
     const escaped =
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(scrollToSegmentId)
@@ -88,7 +92,7 @@ export function TranscriptFeed({
     if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [scrollToSegmentId]);
+  }, [highlightNonce, scrollToSegmentId]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -144,14 +148,23 @@ export function TranscriptFeed({
                     data-highlighted={isHighlighted ? "true" : "false"}
                     className={`animate-segment-in relative grid grid-cols-[46px_1fr] gap-2.5 rounded-[10px] px-2.5 py-2 transition-[background-color,box-shadow] duration-200 ${
                       isHighlighted
-                        ? "animate-highlight-flash bg-[var(--warning-tint)] ring-1 ring-[var(--border-focus)]"
+                        ? "bg-[var(--warning-tint)] ring-1 ring-[var(--border-focus)]"
                         : "hover:bg-[var(--bg-subtle)]/55"
                     }`}
                   >
-                    <span className="font-mono-tabular pt-0.5 text-[11px] text-[var(--text-muted)]">
+                    {isHighlighted && highlightNonce > 0 && (
+                      <span
+                        key={highlightNonce}
+                        aria-hidden="true"
+                        data-testid={`highlight-flash-${segment.id}`}
+                        data-highlight-nonce={highlightNonce}
+                        className="animate-highlight-flash pointer-events-none absolute inset-0 rounded-[10px] bg-[var(--accent-highlight)]"
+                      />
+                    )}
+                    <span className="font-mono-tabular relative pt-0.5 text-[11px] text-[var(--text-muted)]">
                       {formatDurationMs(segment.startMs)}
                     </span>
-                    <div className="min-w-0">
+                    <div className="relative min-w-0">
                       <span
                         className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                           isYou

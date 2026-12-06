@@ -1,6 +1,6 @@
 import type { SttProvider } from "@pauta/shared";
 import { AlertTriangle, Check, Plus, Search, Settings, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { MeetingDto, ModelInfo } from "../lib/backend.ts";
 import { formatDurationMs, formatMeetingDate, formatStatusLabel } from "../lib/format.ts";
 import { Button, PautaLogo } from "./ui/Primitives.tsx";
@@ -31,7 +31,15 @@ export function Sidebar({
   onOpenSettings,
 }: SidebarProps) {
   const [query, setQuery] = useState("");
-  const normalizedQuery = query.trim().toLowerCase();
+  const showFilter = meetings.length > 3;
+
+  useEffect(() => {
+    if (!showFilter && query !== "") {
+      setQuery("");
+    }
+  }, [query, showFilter]);
+
+  const normalizedQuery = showFilter ? query.trim().toLowerCase() : "";
 
   const filteredMeetings = useMemo(() => {
     if (!normalizedQuery) return meetings;
@@ -61,7 +69,7 @@ export function Sidebar({
         </Button>
       </div>
 
-      {meetings.length > 3 && (
+      {showFilter && (
         <div className="px-3 pb-2.5">
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />

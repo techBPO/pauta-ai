@@ -1,4 +1,82 @@
-import { type ButtonHTMLAttributes, type ReactNode, useEffect } from "react";
+import {
+  type ButtonHTMLAttributes,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useId,
+  useRef,
+} from "react";
+
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+/**
+ * Gerencia foco inicial, contenção de Tab/Shift+Tab dentro do modal e
+ * restauração do foco ao elemento anterior quando o diálogo fecha.
+ */
+export function useModalFocus(containerRef: RefObject<HTMLElement | null>, active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    const container = containerRef.current;
+    if (!container) return;
+
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const getFocusable = () =>
+      Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-hidden") !== "true",
+      );
+
+    if (!container.contains(document.activeElement)) {
+      const initialFocusable = getFocusable();
+      (initialFocusable[0] ?? container).focus();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const focusable = getFocusable();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+      const activeEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+      if (event.shiftKey) {
+        if (!activeEl || !container.contains(activeEl) || activeEl === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!activeEl || !container.contains(activeEl) || activeEl === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (previouslyFocused?.isConnected) {
+        previouslyFocused.focus();
+      }
+    };
+  }, [active, containerRef]);
+}
 
 export function PautaLogo({
   recording = false,
@@ -138,10 +216,19 @@ export function ConfirmDialog({
   onCancel: () => void;
   busy?: boolean;
 }) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  const descriptionId = useId();
+
+  useModalFocus(panelRef, open);
+
   useEffect(() => {
     if (!open || busy) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -152,17 +239,24 @@ export function ConfirmDialog({
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
+      aria-labelledby={titleId}
+      aria-describedby={descriptionId}
       className="animate-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[3px]"
     >
-      <div className="animate-dialog-panel w-full max-w-md rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-dialog)]">
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className="animate-dialog-panel w-full max-w-md rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-dialog)] focus:outline-none"
+      >
         <h2
-          id="confirm-dialog-title"
+          id={titleId}
           className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]"
         >
           {title}
         </h2>
-        <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">{description}</p>
+        <p id={descriptionId} className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+          {description}
+        </p>
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="secondary" onClick={onCancel} disabled={busy}>
             Cancelar

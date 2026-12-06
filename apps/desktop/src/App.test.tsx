@@ -1179,13 +1179,33 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
     expect(firstEvidence).toHaveTextContent("00:05");
     expect(firstEvidence).not.toHaveTextContent("seg-ev-1");
 
-    // Recolher a coluna de transcrição e clicar na evidência deve reabrir e destacar o segmento
-    await user.click(screen.getByRole("button", { name: /^Transcrição/i }));
-    expect(screen.queryByLabelText(/Buscar na transcrição/i)).not.toBeInTheDocument();
-    await user.click(firstEvidence);
-    expect(screen.getByLabelText(/Buscar na transcrição/i)).toBeInTheDocument();
-    const segNode = document.querySelector('[data-segment-id="seg-ev-1"]');
-    expect(segNode).toHaveAttribute("data-highlighted", "true");
+    // Recolher a coluna de transcrição e clicar na evidência deve reabrir, destacar e rolar até o segmento
+    const scrollIntoViewMock = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+    try {
+      await user.click(screen.getByRole("button", { name: /^Transcrição/i }));
+      expect(screen.queryByLabelText(/Buscar na transcrição/i)).not.toBeInTheDocument();
+      await user.click(firstEvidence);
+      expect(screen.getByLabelText(/Buscar na transcrição/i)).toBeInTheDocument();
+      const segNode = document.querySelector('[data-segment-id="seg-ev-1"]');
+      expect(segNode).toHaveAttribute("data-highlighted", "true");
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("highlight-flash-seg-ev-1")).toHaveAttribute(
+        "data-highlight-nonce",
+        "1",
+      );
+
+      // Clicar novamente na mesma evidência deve repetir o scroll e reiniciar o flash
+      await user.click(firstEvidence);
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("highlight-flash-seg-ev-1")).toHaveAttribute(
+        "data-highlight-nonce",
+        "2",
+      );
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
 
     // Confirmar tarefa e descartar decisão
     const confirmButtons = screen.getAllByRole("button", { name: /^Confirmar$/i });
@@ -1416,5 +1436,164 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
       expect(screen.queryByText(/falha temporária ao salvar nota/i)).not.toBeInTheDocument(),
     );
     expect(screen.getByText(/falha ao pausar gravação/i)).toBeInTheDocument();
+  });
+
+  it("não deixa reuniões presas no filtro da sidebar quando a quantidade cai para 3 ou menos", async () => {
+    const user = userEvent.setup();
+    const makeMeeting = (id: string, title: string): MeetingDetailDto => ({
+      meeting: {
+        id,
+        title,
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T14:00:00Z",
+        endedAt: "2026-12-06T14:10:00Z",
+        durationMs: 600_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 0,
+      },
+      segments: [],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    });
+
+    const { backend } = createMockBackend(READY_STATUS, [
+      makeMeeting("m-f1", "Alpha Sync"),
+      makeMeeting("m-f2", "Beta Review"),
+      makeMeeting("m-f3", "Gamma Demo"),
+      makeMeeting("m-f4", "Delta Retro"),
+    ]);
+
+    render(<App backend={backend} />);
+    const filterInput = await screen.findByLabelText(/Filtrar reuniões/i);
+    await user.type(filterInput, "Alpha");
+    expect(screen.getByText("Alpha Sync")).toBeInTheDocument();
+    expect(screen.queryByText("Beta Review")).not.toBeInTheDocument();
+
+    // Seleciona Alpha Sync e exclui -> restam 3 reuniões, campo de filtro some e todas voltam a aparecer
+    await user.click(screen.getByText("Alpha Sync"));
+    await user.click(await screen.findByRole("button", { name: /^Excluir$/i }));
+    await user.click(await screen.findByRole("button", { name: /Confirmar exclusão/i }));
+
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/Filtrar reuniões/i)).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByText("Beta Review")).toBeInTheDocument();
+    expect(screen.getByText("Gamma Demo")).toBeInTheDocument();
+    expect(screen.getByText("Delta Retro")).toBeInTheDocument();
+  });
+
+  it("bloqueia fechamento dos Ajustes durante operação ativa e gerencia foco/trap modal", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(READY_STATUS);
+    let resolveLogin:
+      | ((value: {
+          connected: boolean;
+          accountLabel: string | null;
+          codexAvailable: boolean;
+        }) => void)
+      | null = null;
+    backend.startCodexLogin = vi.fn(
+      () =>
+        new Promise<{
+          connected: boolean;
+          accountLabel: string | null;
+          codexAvailable: boolean;
+        }>((resolve) => {
+          resolveLogin = resolve;
+        }),
+    );
+
+    render(<App backend={backend} />);
+    const settingsTrigger = await screen.findByRole("button", { name: /Ajustes/i });
+    await user.click(settingsTrigger);
+
+    const dialog = await screen.findByRole("dialog");
+    // Foco inicial deve ir para dentro do modal
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Tab e Shift+Tab mantêm o foco preso dentro do diálogo
+    await user.keyboard("{Shift>}{Tab}{/Shift}");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Tab}");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Inicia login Codex (assíncrono) -> Escape e botões de fechar ficam bloqueados
+    await user.click(screen.getByRole("button", { name: /Continue with ChatGPT/i }));
+    expect(screen.getByRole("button", { name: /Fechar ajustes/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^Fechar$/i })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    // Após concluir operação, Escape fecha e restaura foco para o botão Ajustes
+    await act(async () => {
+      resolveLogin?.({
+        connected: true,
+        accountLabel: "dev@example.com",
+        codexAvailable: true,
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Fechar ajustes/i })).not.toBeDisabled(),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(settingsTrigger);
+  });
+
+  it("ConfirmDialog expõe aria-describedby, contém foco e restaura foco ao cancelar", async () => {
+    const user = userEvent.setup();
+    const savedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-confirm-a11y",
+        title: "Reunião A11y",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T14:00:00Z",
+        endedAt: "2026-12-06T14:10:00Z",
+        durationMs: 600_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 0,
+      },
+      segments: [],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    };
+
+    const { backend } = createMockBackend(READY_STATUS, [savedMeeting]);
+    render(<App backend={backend} />);
+    await user.click(await screen.findByText("Reunião A11y"));
+
+    const deleteTrigger = await screen.findByRole("button", { name: /^Excluir$/i });
+    await user.click(deleteTrigger);
+
+    const dialog = await screen.findByRole("dialog");
+    const describedById = dialog.getAttribute("aria-describedby");
+    expect(describedById).toBeTruthy();
+    expect(document.getElementById(describedById ?? "")).toHaveTextContent(
+      /Esta ação não pode ser desfeita/i,
+    );
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Tab e Shift+Tab ficam contidos nos botões do diálogo
+    await user.keyboard("{Tab}");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Tab}");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Escape fecha e devolve foco ao botão Excluir
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(deleteTrigger);
   });
 });

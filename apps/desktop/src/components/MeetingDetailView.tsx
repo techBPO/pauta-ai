@@ -87,6 +87,7 @@ export function MeetingDetailView({
   const [generatingSummary, setGeneratingSummary] = useState(false);
   const [highlightedSegmentIds, setHighlightedSegmentIds] = useState<string[]>([]);
   const [scrollToSegmentId, setScrollToSegmentId] = useState<string | null>(null);
+  const [highlightNonce, setHighlightNonce] = useState(0);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -181,6 +182,7 @@ export function MeetingDetailView({
     setTranscriptSearch("");
     setHighlightedSegmentIds(segmentIds);
     setScrollToSegmentId(segmentIds[0] ?? null);
+    setHighlightNonce((n) => n + 1);
   };
 
   const handleTitleBlur = async () => {
@@ -489,6 +491,7 @@ export function MeetingDetailView({
               searchQuery={transcriptSearch}
               highlightedSegmentIds={highlightedSegmentIds}
               scrollToSegmentId={scrollToSegmentId}
+              highlightNonce={highlightNonce}
               emptyMessage="Nenhuma fala foi detectada nesta reunião."
             />
           </aside>
