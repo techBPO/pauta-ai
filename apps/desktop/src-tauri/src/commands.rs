@@ -956,7 +956,7 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
             .spawn();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(300);
-        let code = loop {
+        let cb = loop {
             if std::time::Instant::now() >= deadline {
                 return Err(OAuthError::Timeout);
             }
@@ -996,7 +996,7 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
             }
         };
 
-        let creds = exchange_code_for_tokens(&code, &verifier, &nonce, &ext_host_id)?;
+        let creds = exchange_code_for_tokens(&cb.client_id, &cb.code, &verifier, &nonce, &ext_host_id)?;
         secrets
             .set_codex_credentials(&creds)
             .map_err(|_| OAuthError::TokenExchangeFailed)?;
@@ -1179,7 +1179,14 @@ fn focus_main(app: AppHandle) {
 }
 
 pub fn run() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
+        })
         .setup(|app| {
             let state = AppState::init(app.handle())?;
             app.manage(state);

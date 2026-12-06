@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use pauta_desktop::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary};
 use pauta_desktop::ai::oauth::{
-    JwksDocument, OAuthError, SIWC_CLIENT_ID, SIWC_ISSUER, base64url_encode,
+    JwksDocument, OAuthCallback, OAuthError, SIWC_CLIENT_ID, SIWC_ISSUER, base64url_encode,
     build_siwc_authorize_url, compute_s256_challenge, generate_pkce_verifier, is_token_expired,
     is_valid_siwc_issuer, parse_oauth_callback, validate_id_token,
 };
@@ -125,13 +125,35 @@ fn oauth_pkce_url_e_callback_validam_state() {
     assert!(url.contains("client_id=dynamic_agent_client"));
     assert!(url.contains("code_challenge_method=S256"));
     assert!(url.contains("chatgpt.tokens.use.direct"));
+    assert!(url.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1"));
+    assert!(url.starts_with("https://auth.openai.com/api/accounts/authorize?"));
 
     assert_eq!(
-        parse_oauth_callback("/auth/callback?code=abc_123&state=state-123", "state-123"),
-        Ok("abc_123".into())
+        parse_oauth_callback(
+            "/auth/callback?code=abc_123&state=state-123&client_id=oaiapp_real_1",
+            "state-123"
+        ),
+        Ok(OAuthCallback {
+            code: "abc_123".into(),
+            client_id: "oaiapp_real_1".into(),
+        })
     );
     assert_eq!(
-        parse_oauth_callback("/auth/callback?code=abc_123&state=wrong", "state-123"),
+        parse_oauth_callback("/auth/callback?code=abc_123&state=state-123", "state-123"),
+        Err(OAuthError::InvalidCallback)
+    );
+    assert_eq!(
+        parse_oauth_callback(
+            "/auth/callback?code=abc_123&state=state-123&client_id=dynamic_agent_client",
+            "state-123"
+        ),
+        Err(OAuthError::InvalidCallback)
+    );
+    assert_eq!(
+        parse_oauth_callback(
+            "/auth/callback?code=abc_123&state=wrong&client_id=oaiapp_real_1",
+            "state-123"
+        ),
         Err(OAuthError::StateMismatch)
     );
     assert_eq!(
@@ -535,5 +557,94 @@ proptest! {
     fn oauth_rejeita_spoofing_por_prefixo_de_emissor(suffix in "[a-zA-Z0-9./:_-]{1,32}") {
         let spoofed = format!("{SIWC_ISSUER}{suffix}");
         prop_assert!(!is_valid_siwc_issuer(&spoofed));
+    }
+
+    /// Regressão SIWC OSS + Cofre Windows: payloads grandes (até 12 KB) dividem em fatias <= 2048 B e remontam intactos.
+    #[test]
+    fn vault_chunking_preserva_payload_e_respeita_limite(payload in proptest::collection::vec(any::<u8>(), 1..12_000)) {
+        let chunks = pauta_desktop::secrets::split_credential_chunks(&payload).unwrap();
+        prop_assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= pauta_desktop::secrets::CRED_CHUNK_SIZE));
+        let reassembled: Vec<u8> = chunks.into_iter().flat_map(|c| c.iter().copied()).collect();
+        prop_assert_eq!(reassembled, payload);
+    }
+
+    /// Propriedade de atomicidade e rollback dos slots alternados `s0`/`s1`:
+    /// qualquer falha de gravação (em chunk ou cabeçalho) preserva a credencial anterior intacta
+    /// e não deixa chunks parciais no slot inativo; `delete` remove todas as entradas sem órfãos.
+    #[test]
+    fn vault_slots_preservam_credencial_anterior_em_falha_e_limpam_no_delete(
+        len1 in 10usize..6_000,
+        len2 in 10usize..6_000,
+        fail_write_at in 0usize..6,
+    ) {
+        use std::collections::BTreeMap;
+        use pauta_desktop::secrets::{BlobBackend, ChunkedSlotStore, SecretError};
+
+        #[derive(Default)]
+        struct FaultyMapBackend {
+            map: BTreeMap<String, Vec<u8>>,
+            writes_seen: usize,
+            fail_on_write: Option<usize>,
+            fail_delete: bool,
+        }
+        impl BlobBackend for FaultyMapBackend {
+            fn write_blob(&mut self, target_name: &str, bytes: &[u8]) -> Result<(), SecretError> {
+                if self.fail_on_write == Some(self.writes_seen) {
+                    return Err(SecretError::VaultUnavailable);
+                }
+                self.writes_seen += 1;
+                self.map.insert(target_name.to_owned(), bytes.to_vec());
+                Ok(())
+            }
+            fn read_bytes(&self, target_name: &str) -> Result<Option<Vec<u8>>, SecretError> {
+                Ok(self.map.get(target_name).cloned())
+            }
+            fn delete_target(&mut self, target_name: &str) -> Result<(), SecretError> {
+                if self.fail_delete {
+                    return Err(SecretError::VaultUnavailable);
+                }
+                self.map.remove(target_name);
+                Ok(())
+            }
+        }
+
+        let store = ChunkedSlotStore::new("Pauta/codex_test", FaultyMapBackend::default());
+        let c1 = test_creds(&"a".repeat(len1));
+        let c2 = test_creds(&"b".repeat(len2));
+
+        // 1) Gravação inicial bem-sucedida
+        store.set(&c1).unwrap();
+        prop_assert_eq!(store.get().unwrap(), Some(c1.clone()));
+
+        // 2) Segunda gravação com falha injetada em um chunk ou no cabeçalho
+        store.mutate_backend(|b| {
+            b.writes_seen = 0;
+            b.fail_on_write = Some(fail_write_at);
+        });
+        let res = store.set(&c2);
+        if res.is_err() {
+            // Credencial anterior DEVE permanecer 100% íntegra e legível
+            prop_assert_eq!(store.get().unwrap(), Some(c1.clone()));
+            // Nenhum chunk parcial do slot inativo (slot 1) deve sobrar
+            store.inspect_backend(|b| {
+                assert!(b.map.keys().all(|k| !k.contains("#s1#")));
+            });
+        } else {
+            // Se fail_write_at foi além do total de escritas, c2 foi gravado com sucesso
+            prop_assert_eq!(store.get().unwrap(), Some(c2.clone()));
+        }
+
+        // 3) Falha de delete deve propagar erro
+        store.mutate_backend(|b| {
+            b.fail_on_write = None;
+            b.fail_delete = true;
+        });
+        prop_assert_eq!(store.delete(), Err(SecretError::VaultUnavailable));
+
+        // 4) Delete bem-sucedido limpa todas as entradas sem órfãos
+        store.mutate_backend(|b| b.fail_delete = false);
+        store.delete().unwrap();
+        prop_assert_eq!(store.get().unwrap(), None);
+        store.inspect_backend(|b| assert!(b.map.is_empty()));
     }
 }

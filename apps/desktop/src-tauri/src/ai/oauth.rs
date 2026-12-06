@@ -10,13 +10,14 @@ use crate::secrets::CodexCredentials;
 
 pub const SIWC_CLIENT_ID: &str = "dynamic_agent_client";
 pub const SIWC_ISSUER: &str = "https://auth.openai.com";
-pub const SIWC_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
-pub const SIWC_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const SIWC_AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
+pub const SIWC_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
 pub const SIWC_JWKS_URL: &str = "https://auth.openai.com/.well-known/jwks.json";
+pub const SIWC_RESOURCE: &str = "https://api.openai.com/v1";
 pub const SIWC_REDIRECT_URI: &str = "http://127.0.0.1:1455/auth/callback";
 pub const SIWC_MANAGE_USAGE_URL: &str = "https://chatgpt.com/#settings/Account";
 pub const SIWC_SCOPE: &str =
-    "openid profile email offline_access chatgpt.tokens.use.direct resource.invoke";
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OAuthError {
@@ -125,6 +126,7 @@ pub fn build_siwc_authorize_url(
         ("client_id", SIWC_CLIENT_ID),
         ("redirect_uri", SIWC_REDIRECT_URI),
         ("scope", SIWC_SCOPE),
+        ("resource", SIWC_RESOURCE),
         ("state", state),
         ("nonce", nonce),
         ("code_challenge", code_challenge),
@@ -165,11 +167,17 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Extrai o `code` da query string do callback loopback validando `state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthCallback {
+    pub code: String,
+    pub client_id: String,
+}
+
+/// Extrai `code` e o `client_id` dinâmico emitido (`oaiapp_...`) do callback loopback validando `state`.
 pub fn parse_oauth_callback(
     request_target: &str,
     expected_state: &str,
-) -> Result<String, OAuthError> {
+) -> Result<OAuthCallback, OAuthError> {
     let Some((path, query)) = request_target.split_once('?') else {
         return Err(OAuthError::InvalidCallback);
     };
@@ -177,6 +185,7 @@ pub fn parse_oauth_callback(
         return Err(OAuthError::InvalidCallback);
     }
     let mut code: Option<String> = None;
+    let mut client_id: Option<String> = None;
     let mut state: Option<String> = None;
     let mut err: Option<String> = None;
     for pair in query.split('&') {
@@ -184,6 +193,7 @@ pub fn parse_oauth_callback(
             let val = percent_decode(v);
             match k {
                 "code" => code = Some(val),
+                "client_id" => client_id = Some(val),
                 "state" => state = Some(val),
                 "error" => err = Some(val),
                 _ => {}
@@ -199,7 +209,10 @@ pub fn parse_oauth_callback(
     let code = code
         .filter(|c| !c.trim().is_empty())
         .ok_or(OAuthError::InvalidCallback)?;
-    Ok(code)
+    let client_id = client_id
+        .filter(|cid| !cid.trim().is_empty() && cid != SIWC_CLIENT_ID)
+        .ok_or(OAuthError::InvalidCallback)?;
+    Ok(OAuthCallback { code, client_id })
 }
 
 /// Decodifica Base64URL sem padding (header, payload, assinatura e JWK de JWT).
@@ -457,8 +470,6 @@ struct TokenEndpointResponse {
     id_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
-    #[serde(default)]
-    client_id: Option<String>,
 }
 
 #[cfg(windows)]
@@ -475,6 +486,7 @@ fn fetch_siwc_jwks() -> Result<JwksDocument, OAuthError> {
 
 #[cfg(windows)]
 pub fn exchange_code_for_tokens(
+    client_id: &str,
     code: &str,
     code_verifier: &str,
     expected_nonce: &str,
@@ -482,12 +494,14 @@ pub fn exchange_code_for_tokens(
 ) -> Result<CodexCredentials, OAuthError> {
     let form = [
         ("grant_type", "authorization_code"),
-        ("client_id", SIWC_CLIENT_ID),
+        ("client_id", client_id),
         ("redirect_uri", SIWC_REDIRECT_URI),
         ("code", code),
         ("code_verifier", code_verifier),
+        ("resource", SIWC_RESOURCE),
     ];
     let resp = ureq::post(SIWC_TOKEN_URL)
+        .header("accept", "application/json")
         .send_form(form)
         .map_err(|_| OAuthError::TokenExchangeFailed)?;
     let mut raw = resp
@@ -501,21 +515,14 @@ pub fn exchange_code_for_tokens(
     let id_token = body.id_token.as_deref().ok_or(OAuthError::InvalidIdToken)?;
     let jwks = fetch_siwc_jwks()?;
     let now_secs = crate::storage::now_ms() / 1000;
-    let email_label = validate_id_token(
-        id_token,
-        expected_nonce,
-        SIWC_CLIENT_ID,
-        &[],
-        now_secs,
-        &jwks,
-    )?;
+    let email_label = validate_id_token(id_token, expected_nonce, client_id, &[], now_secs, &jwks)?;
 
     let expires_in_ms = body.expires_in.unwrap_or(3600).saturating_mul(1000);
     Ok(CodexCredentials {
         access_token: body.access_token,
         refresh_token: body.refresh_token,
         expires_at_ms: crate::storage::now_ms().saturating_add(expires_in_ms),
-        client_id: body.client_id.unwrap_or_else(|| SIWC_CLIENT_ID.to_owned()),
+        client_id: client_id.to_owned(),
         ext_agent_host_id: ext_agent_host_id.to_owned(),
         account_label: email_label.or_else(|| Some("ChatGPT plan".to_owned())),
     })
@@ -530,8 +537,10 @@ pub fn refresh_codex_token(creds: &CodexCredentials) -> Result<CodexCredentials,
         ("grant_type", "refresh_token"),
         ("client_id", creds.client_id.as_str()),
         ("refresh_token", rt.as_str()),
+        ("resource", SIWC_RESOURCE),
     ];
     let resp = ureq::post(SIWC_TOKEN_URL)
+        .header("accept", "application/json")
         .send_form(form)
         .map_err(|_| OAuthError::TokenExchangeFailed)?;
     let mut raw = resp
