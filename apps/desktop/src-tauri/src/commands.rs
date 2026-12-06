@@ -23,18 +23,23 @@ use crate::capture::temp;
 use crate::capture::windows_wasapi::{self, AudioDevice, WasapiBackend};
 use crate::capture::{AudioSource, CaptureGap};
 use crate::logging::{LogValue, Logger};
+use crate::secrets::{SecretError, SecretStore, WindowsCredentialStore};
 use crate::session::{RecordingSession, SessionConfig, SessionError, SessionObserver};
 use crate::state::{FailureStage, MeetingEvent, MeetingStatus, TranscriptionMode};
 use crate::storage::{Meeting, MeetingDetailDto, MeetingDto, Storage, StorageError};
-use crate::stt::TranscriptSegment;
+use crate::stt::deepgram::DeepgramConfig;
 use crate::stt::live::WindowConfig;
 use crate::stt::model::{DownloadProgress, ModelError, ModelStatus, ModelStore, SMALL_MODEL};
 use crate::stt::whisper::WhisperCli;
+use crate::stt::{DeepgramRegion, SttProvider, TranscriptSegment};
 
 const SETTING_CONSENT: &str = "consent_accepted";
 const SETTING_MICROPHONE: &str = "microphone_id";
 const SETTING_MODE: &str = "transcription_mode";
 const SETTING_WHISPER_CLI: &str = "whisper_cli_path";
+const SETTING_STT_PROVIDER: &str = "stt_provider";
+const SETTING_DEEPGRAM_REGION: &str = "deepgram_region";
+const SETTING_DEEPGRAM_DIARIZE: &str = "deepgram_diarize";
 
 /// Erro devolvido à UI: código estável + mensagem genérica em pt-BR (nunca conteúdo).
 #[derive(Debug, Clone, Serialize)]
@@ -76,11 +81,18 @@ impl From<crate::session::BackendError> for CommandError {
     }
 }
 
+impl From<SecretError> for CommandError {
+    fn from(e: SecretError) -> Self {
+        Self::new(e.code(), &e.to_string())
+    }
+}
+
 type CmdResult<T> = Result<T, CommandError>;
 
 pub struct AppState {
     storage: Arc<Mutex<Storage>>,
     models: Arc<ModelStore>,
+    secrets: Arc<dyn SecretStore>,
     data_dir: PathBuf,
     resource_dir: Option<PathBuf>,
     temp_root: PathBuf,
@@ -110,6 +122,7 @@ impl AppState {
         Ok(Self {
             storage: Arc::new(Mutex::new(storage)),
             models: Arc::new(ModelStore::new(&data_dir.join("models"), SMALL_MODEL)),
+            secrets: Arc::new(WindowsCredentialStore::default()),
             resource_dir: app.path().resource_dir().ok(),
             data_dir,
             temp_root,
@@ -179,6 +192,10 @@ pub struct AppStatus {
     pub consent_accepted: bool,
     pub microphone_id: Option<String>,
     pub transcription_mode: TranscriptionMode,
+    pub stt_provider: SttProvider,
+    pub deepgram_region: DeepgramRegion,
+    pub deepgram_diarize: bool,
+    pub has_deepgram_api_key: bool,
     pub model: ModelInfo,
     pub active_meeting_id: Option<String>,
 }
@@ -195,6 +212,20 @@ struct GapEvent<'a> {
 struct SegmentsEvent<'a> {
     meeting_id: &'a str,
     segments: &'a [TranscriptSegment],
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialEvent<'a> {
+    meeting_id: &'a str,
+    segment: &'a TranscriptSegment,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconnectingEvent<'a> {
+    meeting_id: &'a str,
+    reconnecting: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -238,6 +269,24 @@ impl SessionObserver for TauriObserver {
             },
         );
     }
+    fn on_partial(&self, meeting_id: &str, segment: &TranscriptSegment) {
+        let _ = self.app.emit(
+            "transcript://partial",
+            PartialEvent {
+                meeting_id,
+                segment,
+            },
+        );
+    }
+    fn on_reconnecting(&self, meeting_id: &str, reconnecting: bool) {
+        let _ = self.app.emit(
+            "stt://reconnecting",
+            ReconnectingEvent {
+                meeting_id,
+                reconnecting,
+            },
+        );
+    }
     fn on_level(&self, source: AudioSource, level: SignalLevel) {
         let _ = self
             .app
@@ -257,7 +306,17 @@ fn get_app_status(state: State<'_, AppState>) -> CmdResult<AppStatus> {
         .get_setting(SETTING_MODE)?
         .and_then(|m| TranscriptionMode::parse(&m))
         .unwrap_or(TranscriptionMode::Live);
+    let stt_provider = s
+        .get_setting(SETTING_STT_PROVIDER)?
+        .and_then(|p| SttProvider::parse(&p))
+        .unwrap_or(SttProvider::LocalWhisper);
+    let deepgram_region = s
+        .get_setting(SETTING_DEEPGRAM_REGION)?
+        .and_then(|r| DeepgramRegion::parse(&r))
+        .unwrap_or(DeepgramRegion::Us);
+    let deepgram_diarize = s.get_setting(SETTING_DEEPGRAM_DIARIZE)?.as_deref() == Some("true");
     drop(s);
+    let has_deepgram_api_key = state.secrets.has_deepgram_api_key().unwrap_or(false);
     let active = state
         .recording()
         .as_ref()
@@ -266,6 +325,10 @@ fn get_app_status(state: State<'_, AppState>) -> CmdResult<AppStatus> {
         consent_accepted: consent,
         microphone_id,
         transcription_mode: mode,
+        stt_provider,
+        deepgram_region,
+        deepgram_diarize,
+        has_deepgram_api_key,
         model: state.model_info(),
         active_meeting_id: active,
     })
@@ -314,6 +377,49 @@ fn set_microphone(state: State<'_, AppState>, device_id: String) -> CmdResult<()
 #[tauri::command]
 fn set_transcription_mode(state: State<'_, AppState>, mode: TranscriptionMode) -> CmdResult<()> {
     state.storage().set_setting(SETTING_MODE, mode.as_str())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_stt_provider(state: State<'_, AppState>, provider: SttProvider) -> CmdResult<()> {
+    state
+        .storage()
+        .set_setting(SETTING_STT_PROVIDER, provider.as_str())?;
+    state.logger.info(
+        "settings.stt_provider_changed",
+        &[("provider", LogValue::Code(provider.as_str()))],
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn set_deepgram_region(state: State<'_, AppState>, region: DeepgramRegion) -> CmdResult<()> {
+    state
+        .storage()
+        .set_setting(SETTING_DEEPGRAM_REGION, region.as_str())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_deepgram_diarize(state: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
+    state.storage().set_setting(
+        SETTING_DEEPGRAM_DIARIZE,
+        if enabled { "true" } else { "false" },
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_deepgram_api_key(state: State<'_, AppState>, api_key: String) -> CmdResult<()> {
+    state.secrets.set_deepgram_api_key(&api_key)?;
+    state.logger.info("settings.deepgram_key_saved", &[]);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_deepgram_api_key(state: State<'_, AppState>) -> CmdResult<()> {
+    state.secrets.delete_deepgram_api_key()?;
+    state.logger.info("settings.deepgram_key_deleted", &[]);
     Ok(())
 }
 
@@ -398,6 +504,7 @@ fn start_session(
     state: &AppState,
     meeting_id: String,
     mode: TranscriptionMode,
+    provider: SttProvider,
     mic: Option<String>,
 ) -> CmdResult<MeetingDto> {
     let mut slot = state.recording();
@@ -407,19 +514,6 @@ fn start_session(
             "já existe uma gravação em andamento",
         ));
     }
-    // O guard fica com o motor durante a sessão inteira (sem TOCTOU no modelo).
-    let model = Arc::new(state.models.open_verified()?);
-    let cli = state.whisper_cli().ok_or_else(|| {
-        CommandError::new(
-            "engine_not_found",
-            "o executável whisper-cli não foi encontrado",
-        )
-    })?;
-    let engine = WhisperCli::new(
-        cli,
-        model,
-        state.temp_root.join(&meeting_id).join("whisper"),
-    );
     let cfg = SessionConfig {
         meeting_id: meeting_id.clone(),
         mode,
@@ -427,14 +521,63 @@ fn start_session(
         window: WindowConfig::default(),
         gap_tolerance_100ns: 20_000,
     };
-    let session = RecordingSession::start(
-        cfg,
-        Box::new(WasapiBackend::new(mic)),
-        Box::new(engine),
-        state.storage.clone(),
-        Arc::new(TauriObserver { app: app.clone() }),
-        state.logger.clone(),
-    )?;
+    let session = match provider {
+        SttProvider::LocalWhisper => {
+            // O guard fica com o motor durante a sessão inteira (sem TOCTOU no modelo).
+            // INV-04: caminho local nunca instancia nem aciona o cliente Deepgram.
+            let model = Arc::new(state.models.open_verified()?);
+            let cli = state.whisper_cli().ok_or_else(|| {
+                CommandError::new(
+                    "engine_not_found",
+                    "o executável whisper-cli não foi encontrado",
+                )
+            })?;
+            let engine = WhisperCli::new(
+                cli,
+                model,
+                state.temp_root.join(&meeting_id).join("whisper"),
+            );
+            RecordingSession::start(
+                cfg,
+                Box::new(WasapiBackend::new(mic)),
+                Box::new(engine),
+                state.storage.clone(),
+                Arc::new(TauriObserver { app: app.clone() }),
+                state.logger.clone(),
+            )?
+        }
+        SttProvider::Deepgram => {
+            let api_key = state.secrets.get_deepgram_api_key()?.ok_or_else(|| {
+                CommandError::new(
+                    "api_key_required",
+                    "cadastre uma chave da Deepgram nos Ajustes antes de gravar na nuvem",
+                )
+            })?;
+            let (region, diarize) = {
+                let s = state.storage();
+                let r = s
+                    .get_setting(SETTING_DEEPGRAM_REGION)?
+                    .and_then(|v| DeepgramRegion::parse(&v))
+                    .unwrap_or(DeepgramRegion::Us);
+                let d = s.get_setting(SETTING_DEEPGRAM_DIARIZE)?.as_deref() == Some("true");
+                (r, d)
+            };
+            let dg_cfg = DeepgramConfig {
+                region,
+                diarize,
+                ..DeepgramConfig::default()
+            };
+            RecordingSession::start_deepgram(
+                cfg,
+                Box::new(WasapiBackend::new(mic)),
+                dg_cfg,
+                api_key,
+                state.storage.clone(),
+                Arc::new(TauriObserver { app: app.clone() }),
+                state.logger.clone(),
+            )?
+        }
+    };
     *slot = Some(session);
     drop(slot);
     let m = state
@@ -450,21 +593,25 @@ pub struct StartRecordingRequest {
     pub title: Option<String>,
     pub microphone_id: Option<String>,
     pub mode: Option<TranscriptionMode>,
+    pub stt_provider: Option<SttProvider>,
 }
 
-/// Cria a reunião e começa a gravar (exige consentimento, modelo verificado e o
-/// executável do Whisper).
+/// Cria a reunião e começa a gravar (exige consentimento e, conforme o provedor
+/// escolhido, modelo Whisper verificado ou chave da Deepgram no cofre).
 #[tauri::command]
 fn start_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     request: StartRecordingRequest,
 ) -> CmdResult<MeetingDto> {
-    let (consent, saved_mic) = {
+    let (consent, saved_mic, saved_provider) = {
         let s = state.storage();
         (
             s.get_setting(SETTING_CONSENT)?.as_deref() == Some("true"),
             s.get_setting(SETTING_MICROPHONE)?,
+            s.get_setting(SETTING_STT_PROVIDER)?
+                .and_then(|p| SttProvider::parse(&p))
+                .unwrap_or(SttProvider::LocalWhisper),
         )
     };
     if !consent {
@@ -473,12 +620,18 @@ fn start_recording(
             "aceite o aviso de captura antes de gravar",
         ));
     }
-    let mode = request.mode.unwrap_or(TranscriptionMode::Live);
-    let meeting = state
-        .storage()
-        .create_meeting(request.title.as_deref().unwrap_or(""), mode)?;
+    let provider = request.stt_provider.unwrap_or(saved_provider);
+    let mode = match provider {
+        SttProvider::Deepgram => TranscriptionMode::Live,
+        SttProvider::LocalWhisper => request.mode.unwrap_or(TranscriptionMode::Live),
+    };
+    let meeting = state.storage().create_meeting_with_provider(
+        request.title.as_deref().unwrap_or(""),
+        mode,
+        provider,
+    )?;
     let mic = request.microphone_id.or(saved_mic);
-    match start_session(&app, &state, meeting.id.clone(), mode, mic) {
+    match start_session(&app, &state, meeting.id.clone(), mode, provider, mic) {
         Ok(m) => Ok(m),
         Err(e) => {
             // Sem sessão, a reunião em rascunho não tem conteúdo: não deixa lixo.
@@ -604,7 +757,7 @@ fn retry_meeting(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdR
         }
         _ => {
             let mic = state.storage().get_setting(SETTING_MICROPHONE)?;
-            start_session(&app, &state, id, m.mode, mic)
+            start_session(&app, &state, id, m.mode, m.stt_provider, mic)
         }
     }
 }
@@ -715,6 +868,11 @@ pub fn run() {
             measure_microphone_level,
             set_microphone,
             set_transcription_mode,
+            set_stt_provider,
+            set_deepgram_region,
+            set_deepgram_diarize,
+            set_deepgram_api_key,
+            delete_deepgram_api_key,
             get_model_status,
             verify_model,
             start_model_download,

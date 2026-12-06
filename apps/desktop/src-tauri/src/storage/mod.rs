@@ -19,7 +19,7 @@ use crate::capture::{AudioSource, CaptureGap, CaptureGapKind};
 use crate::state::{
     FailureStage, InvalidTransition, MeetingEvent, MeetingState, MeetingStatus, TranscriptionMode,
 };
-use crate::stt::TranscriptSegment;
+use crate::stt::{SttProvider, TranscriptSegment};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -56,6 +56,8 @@ pub struct Meeting {
     pub status: MeetingStatus,
     pub failed_stage: Option<FailureStage>,
     pub mode: TranscriptionMode,
+    pub stt_provider: SttProvider,
+    pub billable_duration_ms: u64,
     pub started_at_ms: u64,
     pub ended_at_ms: Option<u64>,
     pub duration_ms: u64,
@@ -74,6 +76,8 @@ pub struct MeetingDto {
     pub status: MeetingStatus,
     pub failed_stage: Option<FailureStage>,
     pub mode: TranscriptionMode,
+    pub stt_provider: SttProvider,
+    pub billable_duration_ms: u64,
     pub started_at: String,
     pub ended_at: Option<String>,
     pub duration_ms: u64,
@@ -90,6 +94,8 @@ impl From<&Meeting> for MeetingDto {
             status: m.status,
             failed_stage: m.failed_stage,
             mode: m.mode,
+            stt_provider: m.stt_provider,
+            billable_duration_ms: m.billable_duration_ms,
             started_at: iso8601_utc(m.started_at_ms),
             ended_at: m.ended_at_ms.map(iso8601_utc),
             duration_ms: m.duration_ms,
@@ -158,7 +164,8 @@ pub fn iso8601_utc(ms: u64) -> String {
 }
 
 /// Cada item é uma migration; a posição + 1 é a versão. Nunca editar uma já publicada.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE meetings (
     id            TEXT PRIMARY KEY NOT NULL,
     title         TEXT NOT NULL DEFAULT '',
@@ -200,10 +207,33 @@ CREATE TABLE app_settings (
     key   TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL
 );
-"#];
+"#,
+    r#"
+ALTER TABLE meetings ADD COLUMN stt_provider TEXT NOT NULL DEFAULT 'local_whisper'
+    CHECK (stt_provider IN ('local_whisper','deepgram'));
+ALTER TABLE meetings ADD COLUMN billable_duration_ms INTEGER NOT NULL DEFAULT 0
+    CHECK (billable_duration_ms >= 0);
+ALTER TABLE transcript_segments ADD COLUMN speaker_id TEXT;
 
-const MEETING_COLUMNS: &str = "m.id, m.title, m.status, m.failed_stage, m.mode, m.started_at_ms, m.ended_at_ms, \
-     m.duration_ms, m.interrupted, \
+CREATE TABLE capture_gaps_v2 (
+    id          TEXT PRIMARY KEY NOT NULL,
+    meeting_id  TEXT NOT NULL REFERENCES meetings (id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('discontinuity','timestamp_error','device_change','stream_drop','network_drop')),
+    source      TEXT NOT NULL CHECK (source IN ('microphone','system')),
+    start_ms    INTEGER NOT NULL CHECK (start_ms >= 0),
+    duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+    reason      TEXT NOT NULL
+);
+INSERT INTO capture_gaps_v2 (id, meeting_id, kind, source, start_ms, duration_ms, reason)
+    SELECT id, meeting_id, kind, source, start_ms, duration_ms, reason FROM capture_gaps;
+DROP TABLE capture_gaps;
+ALTER TABLE capture_gaps_v2 RENAME TO capture_gaps;
+CREATE INDEX capture_gaps_meeting ON capture_gaps (meeting_id, start_ms);
+"#,
+];
+
+const MEETING_COLUMNS: &str = "m.id, m.title, m.status, m.failed_stage, m.mode, m.stt_provider, m.billable_duration_ms, \
+     m.started_at_ms, m.ended_at_ms, m.duration_ms, m.interrupted, \
      (SELECT COUNT(*) FROM capture_gaps g WHERE g.meeting_id = m.id), \
      (SELECT COUNT(*) FROM transcript_segments s WHERE s.meeting_id = m.id)";
 
@@ -211,6 +241,7 @@ fn meeting_from_row(r: &Row<'_>) -> rusqlite::Result<std::result::Result<Meeting
     let status: String = r.get(2)?;
     let stage: Option<String> = r.get(3)?;
     let mode: String = r.get(4)?;
+    let provider: String = r.get(5)?;
     let parsed = (|| {
         Some(Meeting {
             id: r.get(0).ok()?,
@@ -221,12 +252,14 @@ fn meeting_from_row(r: &Row<'_>) -> rusqlite::Result<std::result::Result<Meeting
                 None => None,
             },
             mode: TranscriptionMode::parse(&mode)?,
-            started_at_ms: r.get::<_, i64>(5).ok()? as u64,
-            ended_at_ms: r.get::<_, Option<i64>>(6).ok()?.map(|v| v as u64),
-            duration_ms: r.get::<_, i64>(7).ok()? as u64,
-            interrupted: r.get::<_, i64>(8).ok()? != 0,
-            gap_count: r.get::<_, i64>(9).ok()? as u64,
-            segment_count: r.get::<_, i64>(10).ok()? as u64,
+            stt_provider: SttProvider::parse(&provider)?,
+            billable_duration_ms: r.get::<_, i64>(6).ok()? as u64,
+            started_at_ms: r.get::<_, i64>(7).ok()? as u64,
+            ended_at_ms: r.get::<_, Option<i64>>(8).ok()?.map(|v| v as u64),
+            duration_ms: r.get::<_, i64>(9).ok()? as u64,
+            interrupted: r.get::<_, i64>(10).ok()? != 0,
+            gap_count: r.get::<_, i64>(11).ok()? as u64,
+            segment_count: r.get::<_, i64>(12).ok()? as u64,
         })
     })();
     Ok(parsed.ok_or(StorageError::Corrupt))
@@ -281,11 +314,21 @@ impl Storage {
     }
 
     pub fn create_meeting(&mut self, title: &str, mode: TranscriptionMode) -> Result<Meeting> {
+        self.create_meeting_with_provider(title, mode, SttProvider::LocalWhisper)
+    }
+
+    pub fn create_meeting_with_provider(
+        &mut self,
+        title: &str,
+        mode: TranscriptionMode,
+        stt_provider: SttProvider,
+    ) -> Result<Meeting> {
         let id = uuid::Uuid::now_v7().to_string();
         let now = now_ms() as i64;
         self.conn.execute(
-            "INSERT INTO meetings (id, title, status, mode, started_at_ms, updated_at_ms) VALUES (?1, ?2, 'draft', ?3, ?4, ?4)",
-            params![id, title.trim(), mode.as_str(), now],
+            "INSERT INTO meetings (id, title, status, mode, stt_provider, started_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?5)",
+            params![id, title.trim(), mode.as_str(), stt_provider.as_str(), now],
         )?;
         self.meeting(&id)?.ok_or(StorageError::NotFound)
     }
@@ -312,12 +355,13 @@ impl Storage {
             return Ok(None);
         };
         let mut stmt = self.conn.prepare(
-            "SELECT id, start_ms, end_ms, text, source FROM transcript_segments \
+            "SELECT id, start_ms, end_ms, text, source, speaker_id FROM transcript_segments \
              WHERE meeting_id = ?1 ORDER BY start_ms, source, id",
         )?;
         let segments = stmt
             .query_map([id], |r| {
                 let source: String = r.get(4)?;
+                let speaker_id: Option<String> = r.get(5)?;
                 Ok(AudioSource::parse(&source).map(|source| TranscriptSegment {
                     id: r.get(0).unwrap_or_default(),
                     start_ms: r.get::<_, i64>(1).unwrap_or(0) as u64,
@@ -325,6 +369,7 @@ impl Storage {
                     text: r.get(3).unwrap_or_default(),
                     source,
                     is_final: true,
+                    speaker_id,
                 }))
             })?
             .map(|r| r?.ok_or(StorageError::Corrupt))
@@ -403,6 +448,18 @@ impl Storage {
         }
     }
 
+    pub fn set_billable_duration(&mut self, id: &str, billable_duration_ms: u64) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE meetings SET billable_duration_ms = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, billable_duration_ms as i64, now_ms() as i64],
+        )?;
+        if n == 0 {
+            Err(StorageError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Grava segmentos finais numa transação; o mesmo `id` não duplica (idempotente).
     pub fn save_segments(
         &mut self,
@@ -415,8 +472,8 @@ impl Storage {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO transcript_segments (id, meeting_id, source, start_ms, end_ms, text) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR IGNORE INTO transcript_segments (id, meeting_id, source, start_ms, end_ms, text, speaker_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             for s in segments {
                 stmt.execute(params![
@@ -425,7 +482,8 @@ impl Storage {
                     s.source.as_str(),
                     s.start_ms as i64,
                     s.end_ms as i64,
-                    s.text
+                    s.text,
+                    s.speaker_id
                 ])?;
             }
         }

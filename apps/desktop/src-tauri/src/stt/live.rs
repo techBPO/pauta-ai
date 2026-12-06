@@ -201,6 +201,7 @@ impl LiveTranscriber {
                 text: p.text,
                 source: self.source,
                 is_final: true,
+                speaker_id: None,
             })
             .collect())
     }

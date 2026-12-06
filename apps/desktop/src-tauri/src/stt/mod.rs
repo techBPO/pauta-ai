@@ -1,7 +1,9 @@
-//! Transcrição local (Whisper.cpp): contrato do motor, segmentos, deduplicação,
-//! VAD, transcritor incremental, catálogo e verificação do modelo.
+//! Transcrição (local com Whisper.cpp e nuvem com Deepgram Nova-3): contrato do
+//! motor, segmentos, deduplicação, VAD, transcritor incremental, catálogo/verificação
+//! do modelo e streaming WebSocket.
 
 pub mod dedup;
+pub mod deepgram;
 pub mod live;
 pub mod model;
 pub mod vad;
@@ -10,6 +12,54 @@ pub mod whisper;
 use serde::{Deserialize, Serialize};
 
 use crate::capture::AudioSource;
+
+/// Provedor de transcrição (`SttProvider` em `@pauta/shared`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttProvider {
+    #[default]
+    LocalWhisper,
+    Deepgram,
+}
+
+impl SttProvider {
+    pub const ALL: [SttProvider; 2] = [SttProvider::LocalWhisper, SttProvider::Deepgram];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SttProvider::LocalWhisper => "local_whisper",
+            SttProvider::Deepgram => "deepgram",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+}
+
+/// Região de endpoint da Deepgram (`DeepgramRegion` em `@pauta/shared`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepgramRegion {
+    #[default]
+    Us,
+    Eu,
+}
+
+impl DeepgramRegion {
+    pub const ALL: [DeepgramRegion; 2] = [DeepgramRegion::Us, DeepgramRegion::Eu];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeepgramRegion::Us => "us",
+            DeepgramRegion::Eu => "eu",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+}
 
 /// Segmento devolvido pelo motor, em ms relativos ao áudio entregue a ele (ou
 /// absolutos, depois de deslocados pelo transcritor).
@@ -20,7 +70,7 @@ pub struct Segment {
     pub text: String,
 }
 
-/// `TranscriptSegment` de `@pauta/shared`: segmento final de uma fonte.
+/// `TranscriptSegment` de `@pauta/shared`: segmento final (ou parcial em streaming).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptSegment {
@@ -31,6 +81,8 @@ pub struct TranscriptSegment {
     pub source: AudioSource,
     #[serde(rename = "final")]
     pub is_final: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
 }
 
 /// Erros do motor. As mensagens nunca carregam saída do processo (que pode conter

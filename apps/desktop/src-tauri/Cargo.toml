@@ -16,18 +16,22 @@ name = "pauta-desktop"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1.28.0", features = ["v7"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2.12.4", features = [] }
 ureq = "3"
 wasapi = "0.28.0"
-windows = { version = "0.62.2", features = ["Win32_System_Performance"] }
+windows = { version = "0.62.2", features = ["Win32_Security_Credentials", "Win32_System_Performance"] }
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-build = { version = "2.7.3", features = [] }

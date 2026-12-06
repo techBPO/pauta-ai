@@ -4,7 +4,7 @@
 use pauta_desktop::capture::{AudioSource, CaptureGap, CaptureGapKind};
 use pauta_desktop::state::{FailureStage, MeetingEvent, MeetingStatus, TranscriptionMode};
 use pauta_desktop::storage::{Storage, StorageError, iso8601_utc};
-use pauta_desktop::stt::TranscriptSegment;
+use pauta_desktop::stt::{SttProvider, TranscriptSegment};
 
 fn segmento(
     id: &str,
@@ -20,6 +20,7 @@ fn segmento(
         text: text.into(),
         source,
         is_final: true,
+        speaker_id: None,
     }
 }
 
@@ -322,4 +323,42 @@ fn configuracoes_do_app() {
         s.get_setting("consent_accepted").unwrap().as_deref(),
         Some("false")
     );
+}
+
+#[test]
+fn migration_v2_persiste_provedor_duracao_faturavel_speaker_e_network_drop() {
+    let mut s = Storage::open_in_memory().unwrap();
+    assert_eq!(s.schema_version().unwrap(), 2);
+
+    let local = s.create_meeting("Local", TranscriptionMode::Live).unwrap();
+    assert_eq!(local.stt_provider, SttProvider::LocalWhisper);
+    assert_eq!(local.billable_duration_ms, 0);
+
+    let dg = s
+        .create_meeting_with_provider("Nuvem", TranscriptionMode::Live, SttProvider::Deepgram)
+        .unwrap();
+    assert_eq!(dg.stt_provider, SttProvider::Deepgram);
+    s.set_billable_duration(&dg.id, 120_500).unwrap();
+
+    let mut seg = segmento("seg-dg-1", 100, 900, "Olá time", AudioSource::System);
+    seg.speaker_id = Some("Falante 1".into());
+    s.save_segments(&dg.id, &[seg]).unwrap();
+
+    let gap = CaptureGap {
+        id: "gap-net-1".into(),
+        kind: CaptureGapKind::NetworkDrop,
+        source: AudioSource::System,
+        start_ms: 2_000,
+        duration_ms: 1_500,
+        reason: "reconnect_buffer_overflow".into(),
+    };
+    s.save_gap(&dg.id, &gap).unwrap();
+
+    let detail = s.meeting_detail(&dg.id).unwrap().unwrap();
+    assert_eq!(detail.meeting.stt_provider, SttProvider::Deepgram);
+    assert_eq!(detail.meeting.billable_duration_ms, 120_500);
+    assert_eq!(detail.segments.len(), 1);
+    assert_eq!(detail.segments[0].speaker_id.as_deref(), Some("Falante 1"));
+    assert_eq!(detail.gaps.len(), 1);
+    assert_eq!(detail.gaps[0].kind, CaptureGapKind::NetworkDrop);
 }

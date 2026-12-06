@@ -23,8 +23,12 @@ use crate::capture::temp::TempAudio;
 use crate::capture::timeline::{MeetingClock, Packet, ReopenCause, StreamProcessor};
 use crate::capture::{AudioSource, CaptureGap};
 use crate::logging::{LogValue, Logger};
+use crate::secrets::ApiKey;
 use crate::state::{FailureStage, MeetingEvent, TranscriptionMode};
 use crate::storage::{Meeting, Storage, StorageError};
+use crate::stt::deepgram::{
+    DeepgramCallbacks, DeepgramConfig, StreamAudioChunk, run_deepgram_stream,
+};
 use crate::stt::live::{LiveTranscriber, WindowConfig};
 use crate::stt::{SttEngine, TranscriptSegment};
 
@@ -97,6 +101,8 @@ pub trait SessionObserver: Send + Sync {
     fn on_status(&self, _meeting: &Meeting) {}
     fn on_gap(&self, _meeting_id: &str, _gap: &CaptureGap) {}
     fn on_segments(&self, _meeting_id: &str, _segments: &[TranscriptSegment]) {}
+    fn on_partial(&self, _meeting_id: &str, _segment: &TranscriptSegment) {}
+    fn on_reconnecting(&self, _meeting_id: &str, _reconnecting: bool) {}
     fn on_level(&self, _source: AudioSource, _level: SignalLevel) {}
 }
 
@@ -238,6 +244,121 @@ impl RecordingSession {
             thread::Builder::new()
                 .name("pauta-stt".into())
                 .spawn(move || ctx.run(work_rx))
+                .map_err(|e| SessionError::Io(e.kind()))?
+        };
+
+        Ok(Self {
+            meeting_id: cfg.meeting_id,
+            storage,
+            observer,
+            logger,
+            backend,
+            clock,
+            mux_tx,
+            mux: Some(mux),
+            worker: Some(worker),
+            stopped: false,
+            stopping,
+            capture_lost,
+        })
+    }
+
+    /// Inicia uma sessão em nuvem com Deepgram Nova-3 (Spec 003 — R2.2–R2.5).
+    /// Só é chamada quando o usuário escolheu explicitamente `deepgram` (INV-04).
+    pub fn start_deepgram(
+        cfg: SessionConfig,
+        mut backend: Box<dyn AudioBackend>,
+        deepgram_cfg: DeepgramConfig,
+        api_key: ApiKey,
+        storage: Arc<Mutex<Storage>>,
+        observer: Arc<dyn SessionObserver>,
+        logger: Logger,
+    ) -> Result<Self, SessionError> {
+        let (mux_tx, mux_rx) = mpsc::channel();
+        let (work_tx, work_rx) = mpsc::channel();
+        let clock = Arc::new(Mutex::new(MeetingClock::default()));
+
+        let current = lock(&storage)
+            .meeting(&cfg.meeting_id)?
+            .ok_or(StorageError::NotFound)?;
+        let event = if current.status == crate::state::MeetingStatus::Failed {
+            MeetingEvent::Retry
+        } else {
+            MeetingEvent::Start
+        };
+        let meeting = lock(&storage).apply_event(&cfg.meeting_id, event)?;
+        clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start(backend.now_qpc_100ns());
+        let stopping = Arc::new(AtomicBool::new(false));
+        let capture_lost = Arc::new(AtomicBool::new(false));
+        let sender = CaptureSender {
+            tx: mux_tx.clone(),
+            stopping: stopping.clone(),
+            lost: capture_lost.clone(),
+        };
+        if let Err(e) = backend.start(sender) {
+            let failed = lock(&storage)
+                .apply_event(&cfg.meeting_id, MeetingEvent::Fail(FailureStage::Capture))?;
+            observer.on_status(&failed);
+            logger.error(
+                "session.capture_failed",
+                &[("code", LogValue::Code(e.code))],
+            );
+            return Err(e.into());
+        }
+        observer.on_status(&meeting);
+        logger.info(
+            "session.started",
+            &[
+                ("mode", LogValue::Code(cfg.mode.as_str())),
+                ("provider", LogValue::Code("deepgram")),
+            ],
+        );
+
+        let mux = {
+            let ctx = MuxContext {
+                meeting_id: cfg.meeting_id.clone(),
+                tolerance: cfg.gap_tolerance_100ns,
+                clock: clock.clone(),
+                storage: storage.clone(),
+                observer: observer.clone(),
+                logger: logger.clone(),
+            };
+            thread::Builder::new()
+                .name("pauta-mux".into())
+                .spawn(move || ctx.run(mux_rx, work_tx))
+                .map_err(|e| SessionError::Io(e.kind()))?
+        };
+        let worker = {
+            let meeting_id = cfg.meeting_id.clone();
+            let st = storage.clone();
+            let obs = observer.clone();
+            let log = logger.clone();
+            thread::Builder::new()
+                .name("pauta-deepgram".into())
+                .spawn(move || {
+                    let mut cb = DeepgramSessionCallbacks {
+                        meeting_id: meeting_id.clone(),
+                        storage: st.clone(),
+                        observer: obs,
+                        logger: log.clone(),
+                    };
+                    let outcome =
+                        run_deepgram_stream(&deepgram_cfg, &api_key, work_rx, &mut cb, &log);
+                    let mut failure = outcome.failure;
+                    if let Err(e) =
+                        lock(&st).set_billable_duration(&meeting_id, outcome.billable_duration_ms)
+                    {
+                        log.error(
+                            "deepgram.billable_not_saved",
+                            &[("code", LogValue::Code(e.code()))],
+                        );
+                        failure.get_or_insert(FailureStage::Persistence);
+                    }
+                    failure
+                })
                 .map_err(|e| SessionError::Io(e.kind()))?
         };
 
@@ -421,12 +542,51 @@ fn settle(
     mux.or(worker)
 }
 
-enum WorkerMsg {
-    Audio {
-        source: AudioSource,
-        start_sample: u64,
-        samples: Vec<f32>,
-    },
+struct DeepgramSessionCallbacks {
+    meeting_id: String,
+    storage: Arc<Mutex<Storage>>,
+    observer: Arc<dyn SessionObserver>,
+    logger: Logger,
+}
+
+impl DeepgramCallbacks for DeepgramSessionCallbacks {
+    fn on_final(&mut self, segment: TranscriptSegment) -> Result<(), FailureStage> {
+        let slice = [segment];
+        lock(&self.storage)
+            .save_segments(&self.meeting_id, &slice)
+            .map_err(|e| {
+                self.logger.error(
+                    "stt.segments_not_saved",
+                    &[("code", LogValue::Code(e.code()))],
+                );
+                FailureStage::Persistence
+            })?;
+        self.observer.on_segments(&self.meeting_id, &slice);
+        Ok(())
+    }
+
+    fn on_partial(&mut self, segment: TranscriptSegment) {
+        self.observer.on_partial(&self.meeting_id, &segment);
+    }
+
+    fn on_gap(&mut self, gap: CaptureGap) -> Result<(), FailureStage> {
+        lock(&self.storage)
+            .save_gap(&self.meeting_id, &gap)
+            .map_err(|e| {
+                self.logger.error(
+                    "capture.gap_not_saved",
+                    &[("code", LogValue::Code(e.code()))],
+                );
+                FailureStage::Persistence
+            })?;
+        self.observer.on_gap(&self.meeting_id, &gap);
+        Ok(())
+    }
+
+    fn on_reconnecting(&mut self, reconnecting: bool) {
+        self.observer
+            .on_reconnecting(&self.meeting_id, reconnecting);
+    }
 }
 
 struct MuxContext {
@@ -463,7 +623,7 @@ impl MuxContext {
         }
     }
 
-    fn run(self, rx: Receiver<MuxMsg>, work_tx: Sender<WorkerMsg>) -> Option<FailureStage> {
+    fn run(self, rx: Receiver<MuxMsg>, work_tx: Sender<StreamAudioChunk>) -> Option<FailureStage> {
         let mut failure: Option<FailureStage> = None;
         let mut worker_alive = true;
         let mut processors: HashMap<AudioSource, StreamProcessor> = HashMap::new();
@@ -532,7 +692,7 @@ impl MuxContext {
                     }
                     if worker_alive
                         && work_tx
-                            .send(WorkerMsg::Audio {
+                            .send(StreamAudioChunk {
                                 source,
                                 start_sample: chunk.start_sample,
                                 samples: chunk.samples,
@@ -605,7 +765,7 @@ impl WorkerContext {
         }
     }
 
-    fn run(mut self, rx: Receiver<WorkerMsg>) -> Option<FailureStage> {
+    fn run(mut self, rx: Receiver<StreamAudioChunk>) -> Option<FailureStage> {
         let mut trs: HashMap<AudioSource, LiveTranscriber> = AudioSource::ALL
             .into_iter()
             .map(|s| (s, LiveTranscriber::new(s, self.window)))
@@ -613,7 +773,7 @@ impl WorkerContext {
         let mut failure: Option<FailureStage> = None;
         let mut stored: HashMap<AudioSource, u64> = HashMap::new();
 
-        while let Ok(WorkerMsg::Audio {
+        while let Ok(StreamAudioChunk {
             source,
             start_sample,
             samples,
