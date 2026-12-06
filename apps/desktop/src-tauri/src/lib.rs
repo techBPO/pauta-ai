@@ -7,6 +7,7 @@
 
 pub mod capture;
 pub mod logging;
+pub mod secrets;
 pub mod session;
 pub mod state;
 pub mod storage;

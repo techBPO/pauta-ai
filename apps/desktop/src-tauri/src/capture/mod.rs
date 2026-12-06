@@ -46,14 +46,16 @@ pub enum CaptureGapKind {
     TimestampError,
     DeviceChange,
     StreamDrop,
+    NetworkDrop,
 }
 
 impl CaptureGapKind {
-    pub const ALL: [CaptureGapKind; 4] = [
+    pub const ALL: [CaptureGapKind; 5] = [
         CaptureGapKind::Discontinuity,
         CaptureGapKind::TimestampError,
         CaptureGapKind::DeviceChange,
         CaptureGapKind::StreamDrop,
+        CaptureGapKind::NetworkDrop,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -62,6 +64,7 @@ impl CaptureGapKind {
             CaptureGapKind::TimestampError => "timestamp_error",
             CaptureGapKind::DeviceChange => "device_change",
             CaptureGapKind::StreamDrop => "stream_drop",
+            CaptureGapKind::NetworkDrop => "network_drop",
         }
     }
 
