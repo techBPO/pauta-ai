@@ -13,7 +13,18 @@ export type MeetingFailureStage = "capture" | "transcription" | "finalization" |
 
 export type AudioSource = "microphone" | "system";
 
-export type CaptureGapKind = "discontinuity" | "timestamp_error" | "device_change" | "stream_drop";
+export const STT_PROVIDERS = ["local_whisper", "deepgram"] as const;
+export type SttProvider = (typeof STT_PROVIDERS)[number];
+
+export const DEEPGRAM_REGIONS = ["us", "eu"] as const;
+export type DeepgramRegion = (typeof DEEPGRAM_REGIONS)[number];
+
+export type CaptureGapKind =
+  | "discontinuity"
+  | "timestamp_error"
+  | "device_change"
+  | "stream_drop"
+  | "network_drop";
 
 export interface CaptureGap {
   id: string;
@@ -44,4 +55,6 @@ export interface Meeting {
   endedAt: string | null;
   durationMs: number;
   gapCount: number;
+  sttProvider?: SttProvider;
+  billableDurationMs?: number;
 }
