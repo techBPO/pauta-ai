@@ -234,10 +234,32 @@ pub fn validate_summary_json(
     raw_json: &str,
     allowed_segment_ids: &HashSet<String>,
 ) -> Result<MeetingSummaryOutput, codex::CodexError> {
-    let parsed: MeetingSummaryOutput =
+    // Valida presença explícita das chaves obrigatórias (incluindo `assignee` e `dueDate`,
+    // para que chaves omitidas não sejam aceitas silenciosamente como `None`).
+    let raw_val: serde_json::Value =
         serde_json::from_str(raw_json).map_err(|_| codex::CodexError::InvalidOutput)?;
+    let root = raw_val
+        .as_object()
+        .ok_or(codex::CodexError::InvalidOutput)?;
+    if let Some(items) = root
+        .get("actionItems")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in items {
+            let obj = item.as_object().ok_or(codex::CodexError::InvalidOutput)?;
+            if !obj.contains_key("assignee") || !obj.contains_key("dueDate") {
+                return Err(codex::CodexError::InvalidOutput);
+            }
+        }
+    }
+
+    let parsed: MeetingSummaryOutput =
+        serde_json::from_value(raw_val).map_err(|_| codex::CodexError::InvalidOutput)?;
 
     for d in &parsed.decisions {
+        if d.segment_ids.is_empty() {
+            return Err(codex::CodexError::InvalidOutput);
+        }
         for seg_id in &d.segment_ids {
             if seg_id.trim().is_empty() || !allowed_segment_ids.contains(seg_id) {
                 return Err(codex::CodexError::InvalidOutput);
@@ -246,7 +268,7 @@ pub fn validate_summary_json(
     }
 
     for item in &parsed.action_items {
-        if item.status != "pending_review" {
+        if item.status != "pending_review" || item.segment_ids.is_empty() {
             return Err(codex::CodexError::InvalidOutput);
         }
         if let Some(ref assignee) = item.assignee

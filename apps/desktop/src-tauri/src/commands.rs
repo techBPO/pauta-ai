@@ -950,9 +950,9 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
         let listener = TcpListener::bind("127.0.0.1:1455").map_err(|_| OAuthError::InvalidCallback)?;
         let _ = listener.set_nonblocking(true);
 
-        // Abre o navegador padrão do Windows com a URL oficial de autorização.
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &authorize_url])
+        // Abre o navegador padrão do Windows sem passar por `cmd.exe` (evita quebra nos `&` da URL).
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &authorize_url])
             .spawn();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(300);
@@ -971,6 +971,10 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("");
+                    if !target.starts_with("/auth/callback?") {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
                     let parsed = parse_oauth_callback(target, &oauth_state);
                     let html = if parsed.is_ok() {
                         "<html><body><h2>Conectado ao Pauta</h2><p>Você já pode fechar esta aba.</p></body></html>"
@@ -992,7 +996,7 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
             }
         };
 
-        let creds = exchange_code_for_tokens(&code, &verifier, &ext_host_id)?;
+        let creds = exchange_code_for_tokens(&code, &verifier, &nonce, &ext_host_id)?;
         secrets
             .set_codex_credentials(&creds)
             .map_err(|_| OAuthError::TokenExchangeFailed)?;

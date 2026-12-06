@@ -20,6 +20,8 @@ pub const SIWC_SCOPE: &str =
 pub enum OAuthError {
     #[error("parâmetro state inválido no retorno do login")]
     StateMismatch,
+    #[error("claim nonce do id_token inválida no retorno do login")]
+    NonceMismatch,
     #[error("login recusado ou cancelado pelo usuário")]
     AccessDenied,
     #[error("retorno do login inválido")]
@@ -34,6 +36,7 @@ impl OAuthError {
     pub fn code(&self) -> &'static str {
         match self {
             OAuthError::StateMismatch => "oauth_state_mismatch",
+            OAuthError::NonceMismatch => "oauth_nonce_mismatch",
             OAuthError::AccessDenied => "oauth_access_denied",
             OAuthError::InvalidCallback => "oauth_invalid_callback",
             OAuthError::TokenExchangeFailed => "oauth_token_exchange_failed",
@@ -194,9 +197,85 @@ pub fn parse_oauth_callback(
     Ok(code)
 }
 
+/// Decodifica Base64URL sem padding (payload de JWT).
+pub fn base64url_decode(input: &str) -> Result<Vec<u8>, OAuthError> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return Err(OAuthError::NonceMismatch),
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return Err(OAuthError::NonceMismatch);
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() > 2 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() > 3 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(serde::Deserialize)]
+struct IdTokenClaims {
+    #[serde(default)]
+    iss: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// Valida o `nonce` e o emissor (`iss`) no `id_token` retornado pelo endpoint OAuth (R2.1).
+pub fn validate_id_token_nonce(
+    id_token: &str,
+    expected_nonce: &str,
+) -> Result<Option<String>, OAuthError> {
+    let mut parts = id_token.split('.');
+    let _header = parts.next().ok_or(OAuthError::NonceMismatch)?;
+    let payload_b64 = parts.next().ok_or(OAuthError::NonceMismatch)?;
+    let _sig = parts.next().ok_or(OAuthError::NonceMismatch)?;
+    if parts.next().is_some() {
+        return Err(OAuthError::NonceMismatch);
+    }
+    let payload_bytes = base64url_decode(payload_b64)?;
+    let claims: IdTokenClaims =
+        serde_json::from_slice(&payload_bytes).map_err(|_| OAuthError::NonceMismatch)?;
+    let valid_iss = claims
+        .iss
+        .as_deref()
+        .is_some_and(|iss| iss.starts_with("https://auth.openai.com"));
+    if !valid_iss || claims.nonce.as_deref() != Some(expected_nonce) {
+        return Err(OAuthError::NonceMismatch);
+    }
+    Ok(claims.email)
+}
+
 /// Margem de segurança de 60 s antes da expiração real do token.
 pub fn is_token_expired(creds: &CodexCredentials, now_ms: u64) -> bool {
     now_ms.saturating_add(60_000) >= creds.expires_at_ms
+}
+
+#[cfg(windows)]
+fn zero_string_volatile(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
 }
 
 #[cfg(windows)]
@@ -205,6 +284,8 @@ struct TokenEndpointResponse {
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
     #[serde(default)]
@@ -215,6 +296,7 @@ struct TokenEndpointResponse {
 pub fn exchange_code_for_tokens(
     code: &str,
     code_verifier: &str,
+    expected_nonce: &str,
     ext_agent_host_id: &str,
 ) -> Result<CodexCredentials, OAuthError> {
     let form = [
@@ -231,14 +313,13 @@ pub fn exchange_code_for_tokens(
         .into_body()
         .read_to_string()
         .map_err(|_| OAuthError::TokenExchangeFailed)?;
-    let body: TokenEndpointResponse =
-        serde_json::from_str(&raw).map_err(|_| OAuthError::TokenExchangeFailed)?;
-    unsafe {
-        for b in raw.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    raw.clear();
+    let parsed = serde_json::from_str::<TokenEndpointResponse>(&raw);
+    zero_string_volatile(&mut raw);
+    let body = parsed.map_err(|_| OAuthError::TokenExchangeFailed)?;
+
+    let id_token = body.id_token.as_deref().ok_or(OAuthError::NonceMismatch)?;
+    let email_label = validate_id_token_nonce(id_token, expected_nonce)?;
+
     let expires_in_ms = body.expires_in.unwrap_or(3600).saturating_mul(1000);
     Ok(CodexCredentials {
         access_token: body.access_token,
@@ -246,7 +327,7 @@ pub fn exchange_code_for_tokens(
         expires_at_ms: crate::storage::now_ms().saturating_add(expires_in_ms),
         client_id: body.client_id.unwrap_or_else(|| SIWC_CLIENT_ID.to_owned()),
         ext_agent_host_id: ext_agent_host_id.to_owned(),
-        account_label: Some("ChatGPT plan".to_owned()),
+        account_label: email_label.or_else(|| Some("ChatGPT plan".to_owned())),
     })
 }
 
@@ -267,14 +348,9 @@ pub fn refresh_codex_token(creds: &CodexCredentials) -> Result<CodexCredentials,
         .into_body()
         .read_to_string()
         .map_err(|_| OAuthError::TokenExchangeFailed)?;
-    let body: TokenEndpointResponse =
-        serde_json::from_str(&raw).map_err(|_| OAuthError::TokenExchangeFailed)?;
-    unsafe {
-        for b in raw.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    raw.clear();
+    let parsed = serde_json::from_str::<TokenEndpointResponse>(&raw);
+    zero_string_volatile(&mut raw);
+    let body = parsed.map_err(|_| OAuthError::TokenExchangeFailed)?;
     let expires_in_ms = body.expires_in.unwrap_or(3600).saturating_mul(1000);
     Ok(CodexCredentials {
         access_token: body.access_token,

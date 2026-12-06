@@ -607,12 +607,12 @@ impl Storage {
         Ok(())
     }
 
-    /// Inicialização: reunião que ficou gravando, pausada ou finalizando (o app caiu)
-    /// vira `failed` com a etapa e a marca `interrupted`, sem perder segmentos.
+    /// Inicialização: reunião que ficou gravando, pausada, finalizando ou processando IA
+    /// (o app caiu) vira `failed` com a etapa e a marca `interrupted`, sem perder segmentos.
     pub fn recover_interrupted(&mut self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM meetings WHERE status IN ('recording','paused','finalizing') ORDER BY started_at_ms")?;
+            .prepare("SELECT id FROM meetings WHERE status IN ('recording','paused','finalizing','processing') ORDER BY started_at_ms")?;
         let ids: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -621,6 +621,7 @@ impl Storage {
             let m = self.meeting(id)?.ok_or(StorageError::NotFound)?;
             let stage = match m.status {
                 MeetingStatus::Finalizing => FailureStage::Finalization,
+                MeetingStatus::Processing => FailureStage::AiProcessing,
                 _ => FailureStage::Capture,
             };
             self.apply_event(id, MeetingEvent::Fail(stage))?;

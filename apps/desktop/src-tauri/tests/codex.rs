@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use pauta_desktop::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary};
 use pauta_desktop::ai::oauth::{
-    OAuthError, SIWC_CLIENT_ID, build_siwc_authorize_url, compute_s256_challenge,
-    generate_pkce_verifier, is_token_expired, parse_oauth_callback,
+    OAuthError, SIWC_CLIENT_ID, base64url_encode, build_siwc_authorize_url, compute_s256_challenge,
+    generate_pkce_verifier, is_token_expired, parse_oauth_callback, validate_id_token_nonce,
 };
 use pauta_desktop::ai::{
     SummaryTemplate, SummaryTemplateKind, build_summary_prompt, is_valid_iso_date,
@@ -144,6 +144,73 @@ fn oauth_pkce_url_e_callback_validam_state() {
     let creds = test_creds("tok");
     assert!(!is_token_expired(&creds, 1_000));
     assert!(is_token_expired(&creds, creds.expires_at_ms - 30_000));
+
+    // Regressão: validação de nonce e emissor no id_token (R2.1)
+    let hdr = base64url_encode(br#"{"alg":"RS256"}"#);
+    let ok_payload = base64url_encode(
+        br#"{"iss":"https://auth.openai.com","nonce":"nonce-456","email":"dev@example.com"}"#,
+    );
+    let ok_jwt = format!("{hdr}.{ok_payload}.sig");
+    assert_eq!(
+        validate_id_token_nonce(&ok_jwt, "nonce-456"),
+        Ok(Some("dev@example.com".into()))
+    );
+    assert_eq!(
+        validate_id_token_nonce(&ok_jwt, "wrong-nonce"),
+        Err(OAuthError::NonceMismatch)
+    );
+    let bad_iss = base64url_encode(br#"{"iss":"https://evil.example","nonce":"nonce-456"}"#);
+    assert_eq!(
+        validate_id_token_nonce(&format!("{hdr}.{bad_iss}.sig"), "nonce-456"),
+        Err(OAuthError::NonceMismatch)
+    );
+}
+
+#[test]
+fn inv05_rejeita_evidencia_vazia_e_chaves_obrigatorias_ausentes() {
+    let allowed: HashSet<String> = ["seg-1".into()].into_iter().collect();
+
+    // Decisão com segmentIds vazio deve ser rejeitada
+    let empty_dec = serde_json::json!({
+        "summary": "Resumo",
+        "decisions": [{ "text": "Decisão sem evidência", "segmentIds": [] }],
+        "actionItems": [],
+        "openQuestions": [],
+        "topics": []
+    })
+    .to_string();
+    assert_eq!(
+        validate_summary_json(&empty_dec, &allowed),
+        Err(CodexError::InvalidOutput)
+    );
+
+    // Tarefa com segmentIds vazio deve ser rejeitada
+    let empty_item = serde_json::json!({
+        "summary": "Resumo",
+        "decisions": [],
+        "actionItems": [{ "title": "Sem evidência", "assignee": null, "dueDate": null, "segmentIds": [], "status": "pending_review" }],
+        "openQuestions": [],
+        "topics": []
+    })
+    .to_string();
+    assert_eq!(
+        validate_summary_json(&empty_item, &allowed),
+        Err(CodexError::InvalidOutput)
+    );
+
+    // Tarefa omitindo chave obrigatória `assignee` ou `dueDate` deve ser rejeitada
+    let missing_keys = serde_json::json!({
+        "summary": "Resumo",
+        "decisions": [],
+        "actionItems": [{ "title": "Sem chaves", "segmentIds": ["seg-1"], "status": "pending_review" }],
+        "openQuestions": [],
+        "topics": []
+    })
+    .to_string();
+    assert_eq!(
+        validate_summary_json(&missing_keys, &allowed),
+        Err(CodexError::InvalidOutput)
+    );
 }
 
 #[test]

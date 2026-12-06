@@ -541,3 +541,41 @@ fn migration_v3_persiste_notas_templates_resumos_revisao_e_exclui_em_cascata() {
     assert!(s.latest_summary_version(&m.id).unwrap().is_none());
     assert_eq!(s.get_meeting_notes(&m.id).unwrap(), "");
 }
+
+#[test]
+fn recover_interrupted_recupera_reuniao_travada_em_processing() {
+    let mut s = Storage::open_in_memory().unwrap();
+    let m = s
+        .create_meeting("Resumo interrompido", TranscriptionMode::Live)
+        .unwrap();
+    s.apply_event(&m.id, MeetingEvent::Start).unwrap();
+    s.apply_event(&m.id, MeetingEvent::Finish).unwrap();
+    s.apply_event(&m.id, MeetingEvent::CompleteTranscription)
+        .unwrap();
+    s.save_segments(
+        &m.id,
+        &[segmento(
+            "seg-p1",
+            0,
+            1000,
+            "Texto preservado",
+            AudioSource::Microphone,
+        )],
+    )
+    .unwrap();
+    s.apply_event(&m.id, MeetingEvent::StartAiProcessing)
+        .unwrap();
+
+    let recovered = s.recover_interrupted().unwrap();
+    assert_eq!(recovered, vec![m.id.clone()]);
+
+    let after = s.meeting(&m.id).unwrap().unwrap();
+    assert_eq!(after.status, MeetingStatus::Failed);
+    assert_eq!(after.failed_stage, Some(FailureStage::AiProcessing));
+    assert!(after.interrupted);
+
+    // Pode tentar novamente voltando para `processing` sem perder segmentos.
+    let retried = s.apply_event(&m.id, MeetingEvent::Retry).unwrap();
+    assert_eq!(retried.status, MeetingStatus::Processing);
+    assert_eq!(s.meeting_detail(&m.id).unwrap().unwrap().segments.len(), 1);
+}
