@@ -406,6 +406,15 @@ export function ActiveCaptureView({
         </div>
       )}
 
+      {errorMessage && status !== "failed" && (
+        <div
+          role="alert"
+          className="border-b border-[var(--danger)] bg-[var(--danger-tint)] px-6 py-2.5 text-xs text-[var(--danger)]"
+        >
+          {errorMessage}
+        </div>
+      )}
+
       {(status === "recording" || status === "paused" || status === "finalizing") && (
         <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3">
           <div className="mx-auto max-w-[680px]">

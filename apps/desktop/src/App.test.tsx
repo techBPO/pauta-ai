@@ -1369,4 +1369,33 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
     expect(screen.getByText("Fala da reunião B.")).toBeInTheDocument();
     expect(screen.getByLabelText(/Anotações manuais/i)).toHaveValue("Nota B preservada");
   });
+
+  it("exibe erro ao falhar salvamento de notas durante a captura e permite nova tentativa com o mesmo texto", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(READY_STATUS);
+    let failOnce = true;
+    backend.saveMeetingNotes = vi.fn(async () => {
+      if (failOnce) {
+        failOnce = false;
+        throw { code: "sqlite_error", message: "falha temporária ao salvar nota" };
+      }
+    });
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByRole("button", { name: /Iniciar primeira reunião/i }));
+    await user.click(await screen.findByRole("button", { name: /Iniciar gravação/i }));
+
+    const notesInput = await screen.findByLabelText(/Anotações manuais/i);
+    await user.type(notesInput, "Nota importante ao vivo");
+    await user.tab();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/falha temporária ao salvar nota/i);
+    expect(backend.saveMeetingNotes).toHaveBeenCalledTimes(1);
+
+    // Novo foco e blur com o MESMO texto deve tentar salvar novamente e limpar o alerta
+    await user.click(notesInput);
+    await user.tab();
+    await waitFor(() => expect(backend.saveMeetingNotes).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
 });
