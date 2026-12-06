@@ -5,6 +5,7 @@
 //! gravação) compila e é testado em qualquer sistema. O WASAPI e o runtime do Tauri
 //! ficam atrás de `cfg(windows)`.
 
+pub mod ai;
 pub mod capture;
 pub mod logging;
 pub mod secrets;

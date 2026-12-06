@@ -1,0 +1,287 @@
+//! Fluxo OAuth "Sign in with ChatGPT" para apps open source (SIWC OSS, Spec 004 — R2.1).
+//!
+//! - PKCE S256 (`client_id=dynamic_agent_client`), `state`, `nonce`, callback em loopback
+//!   `http://127.0.0.1:1455/auth/callback`.
+//! - Nunca lê `~/.codex/auth.json` nem credenciais de outros aplicativos.
+
+use sha2::{Digest, Sha256};
+
+use crate::secrets::CodexCredentials;
+
+pub const SIWC_CLIENT_ID: &str = "dynamic_agent_client";
+pub const SIWC_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+pub const SIWC_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const SIWC_REDIRECT_URI: &str = "http://127.0.0.1:1455/auth/callback";
+pub const SIWC_MANAGE_USAGE_URL: &str = "https://chatgpt.com/#settings/Account";
+pub const SIWC_SCOPE: &str =
+    "openid profile email offline_access chatgpt.tokens.use.direct resource.invoke";
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OAuthError {
+    #[error("parâmetro state inválido no retorno do login")]
+    StateMismatch,
+    #[error("login recusado ou cancelado pelo usuário")]
+    AccessDenied,
+    #[error("retorno do login inválido")]
+    InvalidCallback,
+    #[error("falha ao trocar ou renovar o token OAuth")]
+    TokenExchangeFailed,
+    #[error("tempo esgotado aguardando o login no navegador")]
+    Timeout,
+}
+
+impl OAuthError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            OAuthError::StateMismatch => "oauth_state_mismatch",
+            OAuthError::AccessDenied => "oauth_access_denied",
+            OAuthError::InvalidCallback => "oauth_invalid_callback",
+            OAuthError::TokenExchangeFailed => "oauth_token_exchange_failed",
+            OAuthError::Timeout => "oauth_timeout",
+        }
+    }
+}
+
+/// Base64URL sem padding (RFC 7636 / PKCE).
+pub fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn generate_pkce_verifier() -> String {
+    let mut bytes = [0u8; 32];
+    let u1 = uuid::Uuid::now_v7();
+    let u2 = uuid::Uuid::now_v7();
+    bytes[..16].copy_from_slice(u1.as_bytes());
+    bytes[16..].copy_from_slice(u2.as_bytes());
+    // Mistura com SHA-256 + timestamp para evitar previsibilidade de UUIDv7.
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.update(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().to_le_bytes())
+            .unwrap_or([0; 16]),
+    );
+    let digest = hasher.finalize();
+    base64url_encode(&digest)
+}
+
+pub fn compute_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64url_encode(&digest)
+}
+
+fn percent_encode(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+pub fn build_siwc_authorize_url(
+    state: &str,
+    nonce: &str,
+    code_challenge: &str,
+    ext_agent_host_id: &str,
+) -> String {
+    let params = [
+        ("response_type", "code"),
+        ("client_id", SIWC_CLIENT_ID),
+        ("redirect_uri", SIWC_REDIRECT_URI),
+        ("scope", SIWC_SCOPE),
+        ("state", state),
+        ("nonce", nonce),
+        ("code_challenge", code_challenge),
+        ("code_challenge_method", "S256"),
+        ("agent_name_hint", "Pauta"),
+        ("ext_agent_host_id", ext_agent_host_id),
+    ];
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{SIWC_AUTHORIZE_URL}?{query}")
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extrai o `code` da query string do callback loopback validando `state`.
+pub fn parse_oauth_callback(
+    request_target: &str,
+    expected_state: &str,
+) -> Result<String, OAuthError> {
+    let Some((path, query)) = request_target.split_once('?') else {
+        return Err(OAuthError::InvalidCallback);
+    };
+    if path != "/auth/callback" {
+        return Err(OAuthError::InvalidCallback);
+    }
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut err: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let val = percent_decode(v);
+            match k {
+                "code" => code = Some(val),
+                "state" => state = Some(val),
+                "error" => err = Some(val),
+                _ => {}
+            }
+        }
+    }
+    if err.is_some() {
+        return Err(OAuthError::AccessDenied);
+    }
+    if state.as_deref() != Some(expected_state) {
+        return Err(OAuthError::StateMismatch);
+    }
+    let code = code
+        .filter(|c| !c.trim().is_empty())
+        .ok_or(OAuthError::InvalidCallback)?;
+    Ok(code)
+}
+
+/// Margem de segurança de 60 s antes da expiração real do token.
+pub fn is_token_expired(creds: &CodexCredentials, now_ms: u64) -> bool {
+    now_ms.saturating_add(60_000) >= creds.expires_at_ms
+}
+
+#[cfg(windows)]
+#[derive(serde::Deserialize)]
+struct TokenEndpointResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+#[cfg(windows)]
+pub fn exchange_code_for_tokens(
+    code: &str,
+    code_verifier: &str,
+    ext_agent_host_id: &str,
+) -> Result<CodexCredentials, OAuthError> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", SIWC_CLIENT_ID),
+        ("redirect_uri", SIWC_REDIRECT_URI),
+        ("code", code),
+        ("code_verifier", code_verifier),
+    ];
+    let resp = ureq::post(SIWC_TOKEN_URL)
+        .send_form(form)
+        .map_err(|_| OAuthError::TokenExchangeFailed)?;
+    let mut raw = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|_| OAuthError::TokenExchangeFailed)?;
+    let body: TokenEndpointResponse =
+        serde_json::from_str(&raw).map_err(|_| OAuthError::TokenExchangeFailed)?;
+    unsafe {
+        for b in raw.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    raw.clear();
+    let expires_in_ms = body.expires_in.unwrap_or(3600).saturating_mul(1000);
+    Ok(CodexCredentials {
+        access_token: body.access_token,
+        refresh_token: body.refresh_token,
+        expires_at_ms: crate::storage::now_ms().saturating_add(expires_in_ms),
+        client_id: body.client_id.unwrap_or_else(|| SIWC_CLIENT_ID.to_owned()),
+        ext_agent_host_id: ext_agent_host_id.to_owned(),
+        account_label: Some("ChatGPT plan".to_owned()),
+    })
+}
+
+#[cfg(windows)]
+pub fn refresh_codex_token(creds: &CodexCredentials) -> Result<CodexCredentials, OAuthError> {
+    let Some(ref rt) = creds.refresh_token else {
+        return Err(OAuthError::TokenExchangeFailed);
+    };
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", creds.client_id.as_str()),
+        ("refresh_token", rt.as_str()),
+    ];
+    let resp = ureq::post(SIWC_TOKEN_URL)
+        .send_form(form)
+        .map_err(|_| OAuthError::TokenExchangeFailed)?;
+    let mut raw = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|_| OAuthError::TokenExchangeFailed)?;
+    let body: TokenEndpointResponse =
+        serde_json::from_str(&raw).map_err(|_| OAuthError::TokenExchangeFailed)?;
+    unsafe {
+        for b in raw.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    raw.clear();
+    let expires_in_ms = body.expires_in.unwrap_or(3600).saturating_mul(1000);
+    Ok(CodexCredentials {
+        access_token: body.access_token,
+        refresh_token: body.refresh_token.or_else(|| creds.refresh_token.clone()),
+        expires_at_ms: crate::storage::now_ms().saturating_add(expires_in_ms),
+        client_id: creds.client_id.clone(),
+        ext_agent_host_id: creds.ext_agent_host_id.clone(),
+        account_label: creds.account_label.clone(),
+    })
+}
