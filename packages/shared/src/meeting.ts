@@ -4,12 +4,19 @@ export const MEETING_STATUSES = [
   "paused",
   "finalizing",
   "transcribed",
+  "processing",
+  "ready",
   "failed",
 ] as const;
 
 export type MeetingStatus = (typeof MEETING_STATUSES)[number];
 
-export type MeetingFailureStage = "capture" | "transcription" | "finalization" | "persistence";
+export type MeetingFailureStage =
+  | "capture"
+  | "transcription"
+  | "finalization"
+  | "persistence"
+  | "ai_processing";
 
 export type AudioSource = "microphone" | "system";
 

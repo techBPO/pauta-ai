@@ -46,6 +46,10 @@ export function formatStatusLabel(status: MeetingStatus, interrupted: boolean): 
       return "Finalizando";
     case "transcribed":
       return "Transcrita";
+    case "processing":
+      return "Processando IA";
+    case "ready":
+      return "Pronta";
     case "failed":
       return "Falha";
   }
