@@ -24,7 +24,7 @@ Resultado consolidado na `main` (e nos 3 jobs do GitHub Actions: `verify (ubuntu
 - **Biome:** 50 arquivos verificados, 0 erros, 0 avisos.
 - **Typecheck (`turbo run typecheck`):** 3/3 pacotes (`@pauta/shared`, `@pauta/transcription`, `@pauta/desktop`).
 - **Vitest (TS + UI):** 7 suítes, 31 testes passando (`fast-check` para INV-01, INV-02, INV-06, INV-12; Testing Library para onboarding/SHA-256, INV-03 banner/inline/pill, restauração de sessão ativa, tema do sistema e erros de ação).
-- **Cargo test (`apps/desktop/src-tauri`):** 107 testes passando (0 falhas; 1 ignorado por exigir microfone físico), incluindo `proptest` para INV-01, INV-02, INV-03, INV-06, INV-13 e INV-14.
+- **Cargo test (`apps/desktop/src-tauri`):** 113 testes passando no Windows (0 falhas; 1 ignorado por exigir microfone físico), incluindo `proptest` para INV-01, INV-02, INV-03, INV-06, INV-13 e INV-14.
 - **Build desktop (`pnpm --filter @pauta/desktop build` + `cargo check`):** verde no Windows, com fontes Geist empacotadas localmente (sem CDN externo).
 
 ## 3. Invariantes promovidas
@@ -38,7 +38,7 @@ Atualizado em [`docs/invariantes.md`](../../docs/invariantes.md):
 Os itens abaixo exigem execução interativa no Windows com periféricos reais e `whisper-cli.exe` presente em `%LOCALAPPDATA%\app.pauta.desktop\whisper\whisper-cli.exe` (ou caminho configurado):
 
 1. **Fluxo ponta a ponta 100% offline (critérios 2, 3 e 5 da spec):**
-   - Rodar `pnpm --filter @pauta/desktop dev` e abrir `apps/desktop/src-tauri/target/debug/pauta-desktop.exe`.
+   - Compilar o binário desktop com `cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml`, iniciar o front-end com `pnpm --filter @pauta/desktop dev` e abrir `apps/desktop/src-tauri/target/debug/pauta-desktop.exe`.
    - Concluir o onboarding (consentimento → microfone físico com medidor reagindo → download + verificação SHA-256 do `small`).
    - Desconectar a internet, gravar falando no microfone e tocando áudio no sistema, pausar, retomar e encerrar.
    - Fechar completamente o app, reabrir e confirmar reunião + segmentos + timestamps intactos e `%LOCALAPPDATA%\app.pauta.desktop\tmp-audio\` vazio.
