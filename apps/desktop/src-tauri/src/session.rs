@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -48,14 +49,32 @@ enum MuxMsg {
     Stop,
 }
 
+/// O mux não recebe mais áudio (sessão encerrada ou thread do mux morta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("o canal de captura foi fechado")]
+pub struct CaptureClosed;
+
 /// Canal do backend para a sessão.
 #[derive(Clone)]
-pub struct CaptureSender(Sender<MuxMsg>);
+pub struct CaptureSender {
+    tx: Sender<MuxMsg>,
+    /// `begin_stop` já pediu o fim: envio recusado depois disso é esperado.
+    stopping: Arc<AtomicBool>,
+    /// Um envio foi recusado com a sessão ainda gravando: áudio perdido.
+    lost: Arc<AtomicBool>,
+}
 
 impl CaptureSender {
-    /// Envia ao mux; depois de encerrada a sessão, o envio é ignorado.
-    pub fn send(&self, msg: RawCaptureMsg) {
-        let _ = self.0.send(MuxMsg::Raw(msg));
+    /// Envia ao mux. Se o mux não existe mais, devolve `CaptureClosed`; quando isso
+    /// acontece antes de a sessão pedir o fim, a captura é marcada como falha e a
+    /// reunião termina em `failed(capture)`.
+    pub fn send(&self, msg: RawCaptureMsg) -> Result<(), CaptureClosed> {
+        self.tx.send(MuxMsg::Raw(msg)).map_err(|_| {
+            if !self.stopping.load(Ordering::SeqCst) {
+                self.lost.store(true, Ordering::SeqCst);
+            }
+            CaptureClosed
+        })
     }
 }
 
@@ -131,9 +150,11 @@ pub struct RecordingSession {
     backend: Box<dyn AudioBackend>,
     clock: Arc<Mutex<MeetingClock>>,
     mux_tx: Sender<MuxMsg>,
-    mux: Option<JoinHandle<()>>,
+    mux: Option<JoinHandle<Option<FailureStage>>>,
     worker: Option<JoinHandle<Option<FailureStage>>>,
     stopped: bool,
+    stopping: Arc<AtomicBool>,
+    capture_lost: Arc<AtomicBool>,
 }
 
 impl RecordingSession {
@@ -166,7 +187,14 @@ impl RecordingSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .start(backend.now_qpc_100ns());
-        if let Err(e) = backend.start(CaptureSender(mux_tx.clone())) {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let capture_lost = Arc::new(AtomicBool::new(false));
+        let sender = CaptureSender {
+            tx: mux_tx.clone(),
+            stopping: stopping.clone(),
+            lost: capture_lost.clone(),
+        };
+        if let Err(e) = backend.start(sender) {
             let failed = lock(&storage)
                 .apply_event(&cfg.meeting_id, MeetingEvent::Fail(FailureStage::Capture))?;
             observer.on_status(&failed);
@@ -224,6 +252,8 @@ impl RecordingSession {
             mux: Some(mux),
             worker: Some(worker),
             stopped: false,
+            stopping,
+            capture_lost,
         })
     }
 
@@ -294,13 +324,17 @@ impl RecordingSession {
             return Err(SessionError::AlreadyStopped);
         }
         self.stopped = true;
+        self.stopping.store(true, Ordering::SeqCst);
         self.backend.stop();
         let now = self.backend.now_qpc_100ns();
         self.clock
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pause(now);
-        let _ = self.mux_tx.send(MuxMsg::Stop);
+        if self.mux_tx.send(MuxMsg::Stop).is_err() {
+            // O mux só sai depois do `Stop`: canal fechado aqui é mux morto.
+            self.capture_lost.store(true, Ordering::SeqCst);
+        }
         let m = self.transition(MeetingEvent::Finish)?;
         self.logger.info(
             "session.finalizing",
@@ -314,13 +348,22 @@ impl RecordingSession {
         if !self.stopped {
             self.begin_stop()?;
         }
-        if let Some(h) = self.mux.take() {
-            let _ = h.join();
-        }
-        let failure = match self.worker.take().map(|h| h.join()) {
-            Some(Ok(f)) => f,
-            _ => Some(FailureStage::Transcription),
+        let mux = match self.mux.take().map(|h| h.join()) {
+            Some(Ok(f)) => Ok(f),
+            _ => Err(ThreadDied),
         };
+        let capture_lost = self.capture_lost.load(Ordering::SeqCst);
+        if mux.is_err() || capture_lost {
+            self.logger.error(
+                "capture.mux_failed",
+                &[("panicked", LogValue::Bool(mux.is_err()))],
+            );
+        }
+        let worker = match self.worker.take().map(|h| h.join()) {
+            Some(Ok(f)) => Ok(f),
+            _ => Err(ThreadDied),
+        };
+        let failure = settle(mux, capture_lost, worker);
         let event = match failure {
             None => MeetingEvent::CompleteTranscription,
             Some(stage) => MeetingEvent::Fail(stage),
@@ -347,10 +390,35 @@ impl RecordingSession {
 impl Drop for RecordingSession {
     fn drop(&mut self) {
         if !self.stopped {
+            self.stopping.store(true, Ordering::SeqCst);
             self.backend.stop();
+            // Sessão abandonada sem `wait`: não há a quem reportar; o mux morto já
+            // fechou o canal e não há o que parar.
             let _ = self.mux_tx.send(MuxMsg::Stop);
         }
     }
+}
+
+/// Uma thread da sessão entrou em panic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThreadDied;
+
+/// Etapa da falha final da sessão. Só devolve `None` (→ `transcribed`) quando o mux e
+/// a transcrição terminaram sem erro e nenhum áudio foi recusado pelo canal: mux
+/// morto ou envio recusado é falha de captura; panic na transcrição é falha de
+/// transcrição. A captura tem precedência porque ela invalida tudo o que vem depois.
+fn settle(
+    mux: Result<Option<FailureStage>, ThreadDied>,
+    capture_lost: bool,
+    worker: Result<Option<FailureStage>, ThreadDied>,
+) -> Option<FailureStage> {
+    let mux = match mux {
+        Err(ThreadDied) => Some(FailureStage::Capture),
+        Ok(_) if capture_lost => Some(FailureStage::Capture),
+        Ok(f) => f,
+    };
+    let worker = worker.unwrap_or(Some(FailureStage::Transcription));
+    mux.or(worker)
 }
 
 enum WorkerMsg {
@@ -371,13 +439,16 @@ struct MuxContext {
 }
 
 impl MuxContext {
-    fn record_gaps(&self, gaps: &[CaptureGap]) {
+    /// Persiste e emite as lacunas (INV-03). Lacuna não gravada é falha de
+    /// persistência: a reunião não pode terminar `transcribed` sem ela.
+    fn record_gaps(&self, gaps: &[CaptureGap], failure: &mut Option<FailureStage>) {
         for g in gaps {
             if let Err(e) = lock(&self.storage).save_gap(&self.meeting_id, g) {
                 self.logger.error(
                     "capture.gap_not_saved",
                     &[("code", LogValue::Code(e.code()))],
                 );
+                failure.get_or_insert(FailureStage::Persistence);
             }
             self.observer.on_gap(&self.meeting_id, g);
             self.logger.warn(
@@ -392,7 +463,9 @@ impl MuxContext {
         }
     }
 
-    fn run(self, rx: Receiver<MuxMsg>, work_tx: Sender<WorkerMsg>) {
+    fn run(self, rx: Receiver<MuxMsg>, work_tx: Sender<WorkerMsg>) -> Option<FailureStage> {
+        let mut failure: Option<FailureStage> = None;
+        let mut worker_alive = true;
         let mut processors: HashMap<AudioSource, StreamProcessor> = HashMap::new();
         let mut level_due: HashMap<AudioSource, u64> = HashMap::new();
         let mut lost: HashMap<AudioSource, ReopenCause> = HashMap::new();
@@ -450,26 +523,35 @@ impl MuxContext {
                         p.process(&packet, &samples, channels, &clock)
                     };
                     let Some(chunk) = chunk else { continue };
-                    self.record_gaps(&chunk.gaps);
+                    self.record_gaps(&chunk.gaps, &mut failure);
                     let end = chunk.start_sample + chunk.samples.len() as u64;
                     let due = level_due.entry(source).or_insert(0);
                     if end >= *due {
                         self.observer.on_level(source, chunk.level);
                         *due = end + LEVEL_EVERY_SAMPLES;
                     }
-                    let _ = work_tx.send(WorkerMsg::Audio {
-                        source,
-                        start_sample: chunk.start_sample,
-                        samples: chunk.samples,
-                    });
+                    if worker_alive
+                        && work_tx
+                            .send(WorkerMsg::Audio {
+                                source,
+                                start_sample: chunk.start_sample,
+                                samples: chunk.samples,
+                            })
+                            .is_err()
+                    {
+                        // A transcrição morreu; o `join` dela vira a falha da sessão.
+                        worker_alive = false;
+                        self.logger.error("capture.worker_gone", &[]);
+                    }
                 }
             }
         }
         for p in processors.values_mut() {
             let gaps = p.finish();
-            self.record_gaps(&gaps);
+            self.record_gaps(&gaps, &mut failure);
         }
         // Fechar `work_tx` avisa a transcrição de que o áudio acabou.
+        failure
     }
 }
 
@@ -593,19 +675,72 @@ impl WorkerContext {
             }
         }
 
-        let WorkerContext { temp, logger, .. } = self;
-        if temp.discard().is_err() {
-            logger.error("session.temp_not_discarded", &[]);
+        let WorkerContext {
+            mut temp, logger, ..
+        } = self;
+        if let Err(e) = temp.discard() {
+            // O áudio continua no disco: a reunião não pode terminar `transcribed`.
+            // O `Drop` tenta de novo e `cleanup_orphans` apaga a sobra na próxima
+            // inicialização.
+            logger.error(
+                "session.temp_not_discarded",
+                &[("io", LogValue::Code(io_code(e.kind())))],
+            );
+            failure.get_or_insert(FailureStage::Finalization);
         }
         failure
     }
 }
 
-fn io_code(kind: std::io::ErrorKind) -> &'static str {
+pub(crate) fn io_code(kind: std::io::ErrorKind) -> &'static str {
     match kind {
         std::io::ErrorKind::NotFound => "not_found",
         std::io::ErrorKind::PermissionDenied => "permission_denied",
         std::io::ErrorKind::StorageFull => "storage_full",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn stage() -> impl Strategy<Value = FailureStage> {
+        prop::sample::select(FailureStage::ALL.to_vec())
+    }
+
+    fn outcome() -> impl Strategy<Value = Result<Option<FailureStage>, ThreadDied>> {
+        prop_oneof![
+            Just(Err(ThreadDied)),
+            Just(Ok(None)),
+            stage().prop_map(|s| Ok(Some(s))),
+        ]
+    }
+
+    proptest! {
+        /// Invariante dos achados do PR #18: a reunião só termina `transcribed`
+        /// quando nenhuma parte da sessão falhou; mux morto ou envio recusado é
+        /// sempre `failed(capture)`.
+        #[test]
+        fn transcribed_so_sem_nenhuma_falha(mux in outcome(), lost in any::<bool>(), worker in outcome()) {
+            let r = settle(mux, lost, worker);
+            let tudo_ok = mux == Ok(None) && !lost && worker == Ok(None);
+            prop_assert_eq!(r.is_none(), tudo_ok);
+            if mux.is_err() || lost {
+                prop_assert_eq!(r, Some(FailureStage::Capture));
+            }
+            if let (Ok(Some(m)), false) = (mux, lost) {
+                prop_assert_eq!(r, Some(m));
+            }
+        }
+    }
+
+    #[test]
+    fn panic_na_transcricao_e_falha_de_transcricao() {
+        assert_eq!(
+            settle(Ok(None), false, Err(ThreadDied)),
+            Some(FailureStage::Transcription)
+        );
     }
 }

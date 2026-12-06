@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{Fala, MotorFalso, audio};
 use pauta_desktop::capture::level::SignalLevel;
-use pauta_desktop::capture::timeline::Packet;
+use pauta_desktop::capture::timeline::{Packet, ReopenCause};
 use pauta_desktop::capture::{AudioSource, CaptureGap, CaptureGapKind};
 use pauta_desktop::logging::Logger;
 use pauta_desktop::session::{
@@ -46,6 +46,8 @@ impl AudioBackend for BackendFalso {
 
 #[derive(Default)]
 struct Observador {
+    /// Simula um bug no mux: o evento de nível entra em panic na thread dele.
+    panicar_no_nivel: bool,
     status: Mutex<Vec<MeetingStatus>>,
     lacunas: Mutex<Vec<CaptureGap>>,
     segmentos: Mutex<Vec<TranscriptSegment>>,
@@ -63,6 +65,9 @@ impl SessionObserver for Observador {
         self.segmentos.lock().unwrap().extend_from_slice(s);
     }
     fn on_level(&self, _source: AudioSource, _level: SignalLevel) {
+        if self.panicar_no_nivel {
+            panic!("mux derrubado de propósito pelo teste");
+        }
         *self.niveis.lock().unwrap() += 1;
     }
 }
@@ -82,7 +87,9 @@ fn enviar(
             discontinuity: descontinuidade_no_primeiro && i == 0,
             ..Default::default()
         };
-        tx.send(RawCaptureMsg::Packet {
+        // Depois de uma falha do mux o envio devolve erro; os cenários de falha
+        // conferem isso à parte.
+        let _ = tx.send(RawCaptureMsg::Packet {
             source: fonte,
             packet,
             samples: bloco.to_vec(),
@@ -98,10 +105,46 @@ struct Cenario {
     observador: Arc<Observador>,
     logs: Vec<String>,
     temp: tempfile::TempDir,
+    /// Algum envio ao mux devolveu erro (canal desconectado).
+    envio_recusado: bool,
     _dir: tempfile::TempDir,
 }
 
+/// Falhas injetadas num cenário.
+#[derive(Default)]
+struct Falhas {
+    motor_na_chamada: Option<usize>,
+    /// Gatilho no SQLite que recusa gravar lacunas.
+    gravar_lacuna: bool,
+    /// Gatilho no SQLite que recusa gravar segmentos.
+    gravar_segmento: bool,
+    /// Troca a pasta temporária da reunião por um arquivo: a remoção da pasta falha.
+    remover_temporario: bool,
+    /// Panic na thread do mux.
+    panic_no_mux: bool,
+}
+
+fn recusar_insercao(db: &std::path::Path, tabela: &str) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    c.execute_batch(&format!(
+        "CREATE TRIGGER recusa_{tabela} BEFORE INSERT ON {tabela} \
+         BEGIN SELECT RAISE(ABORT, 'falha injetada'); END;"
+    ))
+    .unwrap();
+}
+
 fn gravar(modo: TranscriptionMode, falhar_na_chamada: Option<usize>) -> Cenario {
+    gravar_com(
+        modo,
+        Falhas {
+            motor_na_chamada: falhar_na_chamada,
+            ..Default::default()
+        },
+    )
+}
+
+fn gravar_com(modo: TranscriptionMode, falhas: Falhas) -> Cenario {
+    let falhar_na_chamada = falhas.motor_na_chamada;
     let dir = tempfile::tempdir().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let storage = Arc::new(Mutex::new(
@@ -112,7 +155,17 @@ fn gravar(modo: TranscriptionMode, falhar_na_chamada: Option<usize>) -> Cenario 
         .unwrap()
         .create_meeting("Reunião de diretoria", modo)
         .unwrap();
-    let observador = Arc::new(Observador::default());
+    let db = dir.path().join("pauta.sqlite3");
+    if falhas.gravar_lacuna {
+        recusar_insercao(&db, "capture_gaps");
+    }
+    if falhas.gravar_segmento {
+        recusar_insercao(&db, "transcript_segments");
+    }
+    let observador = Arc::new(Observador {
+        panicar_no_nivel: falhas.panic_no_mux,
+        ..Default::default()
+    });
     let (logger, sink) = Logger::memory();
     let slot = Arc::new(Mutex::new(None));
     let agora = Arc::new(AtomicU64::new(0));
@@ -151,6 +204,11 @@ fn gravar(modo: TranscriptionMode, falhar_na_chamada: Option<usize>) -> Cenario 
             .status,
         MeetingStatus::Recording
     );
+    if falhas.remover_temporario {
+        let pasta = temp.path().join(&meeting.id);
+        std::fs::remove_dir_all(&pasta).unwrap();
+        std::fs::write(&pasta, b"sobra").unwrap();
+    }
 
     let tx = slot
         .lock()
@@ -208,6 +266,20 @@ fn gravar(modo: TranscriptionMode, falhar_na_chamada: Option<usize>) -> Cenario 
     );
     enviar(&tx, AudioSource::Microphone, &mic2, 300_000_000, false);
     agora.store(450_000_000, Ordering::SeqCst);
+    let mut envio_recusado = false;
+    if falhas.panic_no_mux {
+        // O mux morreu: o envio tem de acusar o canal fechado (não sumir em silêncio).
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !envio_recusado && std::time::Instant::now() < limite {
+            envio_recusado = tx
+                .send(RawCaptureMsg::StreamLost {
+                    source: AudioSource::Microphone,
+                    cause: ReopenCause::DeviceChange,
+                })
+                .is_err();
+            std::thread::yield_now();
+        }
+    }
     drop(tx);
 
     let finalizando = sessao.begin_stop().unwrap();
@@ -219,6 +291,7 @@ fn gravar(modo: TranscriptionMode, falhar_na_chamada: Option<usize>) -> Cenario 
         observador,
         logs: sink.lines(),
         temp,
+        envio_recusado,
         _dir: dir,
     }
 }
@@ -341,4 +414,94 @@ fn falha_do_motor_vira_failed_transcription_e_ainda_descarta_o_audio() {
         "as lacunas registradas antes da falha continuam salvas"
     );
     conferir_logs_e_temporarios(&c);
+}
+
+fn detalhe(c: &Cenario) -> pauta_desktop::storage::MeetingDetail {
+    c.storage
+        .lock()
+        .unwrap()
+        .meeting_detail(&c.resultado.id)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn lacuna_que_nao_foi_gravada_vira_failed_persistence_e_nunca_transcribed() {
+    for modo in [TranscriptionMode::Live, TranscriptionMode::PostMeeting] {
+        let c = gravar_com(
+            modo,
+            Falhas {
+                gravar_lacuna: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(c.resultado.status, MeetingStatus::Failed, "{modo:?}");
+        assert_eq!(c.resultado.failed_stage, Some(FailureStage::Persistence));
+        assert!(detalhe(&c).gaps.is_empty());
+        assert_eq!(
+            *c.observador.status.lock().unwrap().last().unwrap(),
+            MeetingStatus::Failed
+        );
+        conferir_logs_e_temporarios(&c);
+    }
+}
+
+#[test]
+fn segmento_que_nao_foi_gravado_vira_failed_persistence() {
+    let c = gravar_com(
+        TranscriptionMode::Live,
+        Falhas {
+            gravar_segmento: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(c.resultado.status, MeetingStatus::Failed);
+    assert_eq!(c.resultado.failed_stage, Some(FailureStage::Persistence));
+    conferir_logs_e_temporarios(&c);
+}
+
+#[test]
+fn panic_no_mux_vira_failed_capture_e_o_envio_acusa_o_canal_fechado() {
+    for modo in [TranscriptionMode::Live, TranscriptionMode::PostMeeting] {
+        let c = gravar_com(
+            modo,
+            Falhas {
+                panic_no_mux: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(c.resultado.status, MeetingStatus::Failed, "{modo:?}");
+        assert_eq!(c.resultado.failed_stage, Some(FailureStage::Capture));
+        assert!(
+            c.envio_recusado,
+            "envio a um mux morto tem de devolver erro"
+        );
+        assert!(c.logs.iter().any(|l| l.contains("capture.mux_failed")));
+        conferir_logs_e_temporarios(&c);
+    }
+}
+
+#[test]
+fn falha_ao_apagar_o_audio_temporario_nao_vira_transcribed() {
+    let c = gravar_com(
+        TranscriptionMode::Live,
+        Falhas {
+            remover_temporario: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(c.resultado.status, MeetingStatus::Failed);
+    assert_eq!(c.resultado.failed_stage, Some(FailureStage::Finalization));
+    assert!(
+        c.logs
+            .iter()
+            .any(|l| l.contains("session.temp_not_discarded"))
+    );
+    // A sobra continua no disco (a remoção falhou de verdade); o próximo início do
+    // app a apaga com `cleanup_orphans`.
+    assert_eq!(std::fs::read_dir(c.temp.path()).unwrap().count(), 1);
+    assert_eq!(
+        pauta_desktop::capture::temp::cleanup_orphans(c.temp.path()).unwrap(),
+        1
+    );
 }

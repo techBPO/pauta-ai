@@ -329,7 +329,7 @@ fn get_model_status(state: State<'_, AppState>) -> CmdResult<ModelInfo> {
 #[tauri::command]
 async fn verify_model(app: AppHandle) -> CmdResult<ModelInfo> {
     let models = app.state::<AppState>().models.clone();
-    let r = tauri::async_runtime::spawn_blocking(move || models.verified_path())
+    let r = tauri::async_runtime::spawn_blocking(move || models.open_verified().map(drop))
         .await
         .map_err(|_| CommandError::new("internal", "falha interna"))?;
     let state = app.state::<AppState>();
@@ -407,7 +407,8 @@ fn start_session(
             "já existe uma gravação em andamento",
         ));
     }
-    let model = state.models.verified_path()?;
+    // O guard fica com o motor durante a sessão inteira (sem TOCTOU no modelo).
+    let model = Arc::new(state.models.open_verified()?);
     let cli = state.whisper_cli().ok_or_else(|| {
         CommandError::new(
             "engine_not_found",
@@ -616,10 +617,19 @@ fn delete_meeting(state: State<'_, AppState>, id: String) -> CmdResult<bool> {
             "aguarde a finalização antes de excluir",
         ));
     }
+    // Áudio primeiro: se ele não sair do disco, a exclusão não é declarada e a
+    // reunião continua visível para tentar de novo.
+    temp::discard_meeting(&state.temp_root, &id).map_err(|e| {
+        state.logger.error(
+            "meeting.temp_not_discarded",
+            &[("io", LogValue::Code(crate::session::io_code(e.kind())))],
+        );
+        CommandError::new(
+            "temp_not_discarded",
+            "não foi possível apagar o áudio temporário da reunião",
+        )
+    })?;
     let deleted = state.storage().delete_meeting(&id)?;
-    if let Ok(t) = temp::TempAudio::create(&state.temp_root, &id) {
-        let _ = t.discard();
-    }
     state
         .logger
         .info("meeting.deleted", &[("found", LogValue::Bool(deleted))]);

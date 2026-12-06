@@ -5,6 +5,15 @@
 //! grava num `.part`, é retomável (o hash do trecho já baixado é recalculado antes de
 //! continuar) e informa o progresso. Depois de instalado, nada mais vai à rede
 //! (INV-04): o download é a única chamada de rede do marco 002.
+//!
+//! O uso do modelo passa sempre por `ModelStore::open_verified`, que abre o arquivo,
+//! calcula o SHA-256 lendo *desse mesmo handle* e devolve um `VerifiedModelGuard`.
+//! Nenhuma verificação anterior é reaproveitada. No Windows o handle é aberto só com
+//! `FILE_SHARE_READ`: enquanto o guard vive, o `whisper-cli` consegue ler o arquivo,
+//! mas nenhum processo consegue escrever, apagar ou renomear o modelo (sem janela
+//! TOCTOU entre conferir e usar). Em outros sistemas o motor recebe o caminho
+//! `/proc/<pid>/fd/<fd>` (Linux), que aponta para o mesmo inode conferido mesmo que
+//! o caminho original seja trocado.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -112,6 +121,60 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(to_hex(&h.finalize()))
 }
 
+/// `FILE_SHARE_READ`: outros podem ler; ninguém escreve, apaga ou renomeia.
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+fn open_locked(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
+/// Modelo aberto, travado e com o SHA-256 conferido a partir do próprio handle.
+/// Precisa ficar vivo enquanto o motor usa o modelo (a sessão inteira).
+#[derive(Debug)]
+pub struct VerifiedModelGuard {
+    path: PathBuf,
+    file: File,
+}
+
+impl VerifiedModelGuard {
+    /// Caminho do arquivo conferido.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Caminho que o motor deve abrir. No Linux, o link do handle conferido em
+    /// `/proc`, imune a troca do arquivo original; nos demais, o próprio caminho
+    /// (no Windows o handle já impede troca e escrita).
+    pub fn engine_path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let p = PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                self.file.as_raw_fd()
+            ));
+            if p.exists() {
+                return p;
+            }
+        }
+        let _ = &self.file;
+        self.path.clone()
+    }
+}
+
 /// Pasta de modelos do app.
 pub struct ModelStore {
     dir: PathBuf,
@@ -160,23 +223,38 @@ impl ModelStore {
         }
     }
 
-    /// Caminho do modelo, só depois de conferir o SHA-256. Arquivo com hash errado é
-    /// apagado e o erro é `ChecksumMismatch`.
-    pub fn verified_path(&self) -> Result<PathBuf, ModelError> {
+    /// Abre o modelo, trava contra escrita/troca e confere o SHA-256 lendo do mesmo
+    /// handle. Sempre recalcula: o estado `Ready` de uma verificação anterior nunca
+    /// dispensa a conferência. Arquivo com hash errado é apagado e o erro é
+    /// `ChecksumMismatch`.
+    pub fn open_verified(&self) -> Result<VerifiedModelGuard, ModelError> {
         let path = self.path();
-        if !path.is_file() {
+        let file = match open_locked(&path) {
+            Ok(f) if f.metadata()?.is_file() => f,
+            Ok(_) => {
+                self.set_verified(false);
+                return Err(ModelError::NotInstalled);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.set_verified(false);
+                return Err(ModelError::NotInstalled);
+            }
+            Err(e) => {
+                self.set_verified(false);
+                return Err(e.into());
+            }
+        };
+        let mut h = Sha256::new();
+        hash_into(&mut h, &file)?;
+        if to_hex(&h.finalize()) != self.spec.sha256 {
             self.set_verified(false);
-            return Err(ModelError::NotInstalled);
-        }
-        if self.is_verified() {
-            return Ok(path);
-        }
-        if sha256_file(&path)? != self.spec.sha256 {
+            // O handle trava a remoção no Windows: fecha antes de apagar.
+            drop(file);
             fs::remove_file(&path)?;
             return Err(ModelError::ChecksumMismatch);
         }
         self.set_verified(true);
-        Ok(path)
+        Ok(VerifiedModelGuard { path, file })
     }
 
     /// Bytes já baixados num download interrompido (para o cabeçalho `Range`).

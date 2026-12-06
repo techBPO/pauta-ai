@@ -12,11 +12,18 @@ use std::path::{Path, PathBuf};
 
 use super::AudioSource;
 
+/// Limite padrão de áudio guardado por fonte: 4 h a 16 kHz mono (~460 MB em PCM16;
+/// o arquivo guarda f32, então ~920 MB por fonte). Defesa contra encher o disco numa
+/// gravação esquecida aberta.
+pub const DEFAULT_MAX_SAMPLES_PER_SOURCE: u64 = 4 * 3_600 * 16_000;
+
 /// Pasta de áudio temporário de uma reunião.
 #[derive(Debug)]
 pub struct TempAudio {
     dir: PathBuf,
+    /// Só vira `true` depois que a pasta saiu do disco de fato.
     discarded: bool,
+    max_samples_per_source: u64,
 }
 
 fn safe_component(id: &str) -> bool {
@@ -36,7 +43,19 @@ impl TempAudio {
         Ok(Self {
             dir,
             discarded: false,
+            max_samples_per_source: DEFAULT_MAX_SAMPLES_PER_SOURCE,
         })
+    }
+
+    /// Troca o limite de amostras guardadas por fonte (testes usam limites pequenos).
+    pub fn with_max_samples_per_source(mut self, max: u64) -> Self {
+        self.max_samples_per_source = max;
+        self
+    }
+
+    /// A pasta já foi apagada do disco.
+    pub fn is_discarded(&self) -> bool {
+        self.discarded
     }
 
     pub fn path(&self) -> &Path {
@@ -47,8 +66,18 @@ impl TempAudio {
         self.dir.join(format!("{}.f32", source.as_str()))
     }
 
-    /// Acrescenta amostras 16 kHz mono (f32 little-endian) ao arquivo da fonte.
+    /// Acrescenta amostras 16 kHz mono (f32 little-endian) ao arquivo da fonte. Se o
+    /// total passaria do limite, nada é gravado e o erro é `FileTooLarge`.
     pub fn append(&self, source: AudioSource, samples: &[f32]) -> io::Result<()> {
+        let total = self
+            .len_samples(source)
+            .saturating_add(samples.len() as u64);
+        if total > self.max_samples_per_source {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "limite do áudio temporário atingido",
+            ));
+        }
         let f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -88,10 +117,12 @@ impl TempAudio {
             .collect())
     }
 
-    /// Apaga a pasta e todo o áudio dela.
-    pub fn discard(mut self) -> io::Result<()> {
+    /// Apaga a pasta e todo o áudio dela. Só marca como descartada depois que a
+    /// remoção deu certo; se falhar, o erro volta e o `Drop` tenta de novo.
+    pub fn discard(&mut self) -> io::Result<()> {
+        remove_dir_if_exists(&self.dir)?;
         self.discarded = true;
-        remove_dir_if_exists(&self.dir)
+        Ok(())
     }
 }
 
@@ -108,6 +139,18 @@ fn remove_dir_if_exists(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Apaga o áudio temporário de uma reunião pelo id (exclusão da reunião). Pasta
+/// ausente não é erro; qualquer outra falha volta, porque o áudio ainda está no disco.
+pub fn discard_meeting(root: &Path, meeting_id: &str) -> io::Result<()> {
+    if !safe_component(meeting_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "id de reunião inválido",
+        ));
+    }
+    remove_dir_if_exists(&root.join(meeting_id))
 }
 
 /// Apaga tudo o que sobrou na raiz temporária (execução anterior que caiu).
@@ -181,7 +224,9 @@ mod tests {
         let t = TempAudio::create(root.path(), "a").unwrap();
         t.append(AudioSource::System, &[0.5]).unwrap();
         let dir = t.path().to_path_buf();
+        let mut t = t;
         t.discard().unwrap();
+        assert!(t.is_discarded());
         assert!(!dir.exists());
         {
             let t = TempAudio::create(root.path(), "b").unwrap();
@@ -223,5 +268,158 @@ mod tests {
         assert_eq!(&b[36..40], b"data");
         assert_eq!(i16::from_le_bytes([b[46], b[47]]), 32767);
         assert_eq!(i16::from_le_bytes([b[48], b[49]]), -32767);
+    }
+
+    /// Troca a pasta por um arquivo comum: `remove_dir_all` falha em qualquer SO e o
+    /// caminho continua ocupado no disco.
+    fn sabotar(dir: &Path) {
+        fs::remove_dir_all(dir).unwrap();
+        fs::write(dir, b"sobra").unwrap();
+    }
+
+    #[test]
+    fn descarte_que_falha_propaga_o_erro_e_nao_marca_descartado() {
+        let root = tempfile::tempdir().unwrap();
+        let mut t = TempAudio::create(root.path(), "c").unwrap();
+        let dir = t.path().to_path_buf();
+        sabotar(&dir);
+        assert!(t.discard().is_err());
+        assert!(
+            !t.is_discarded(),
+            "não pode declarar descarte que não houve"
+        );
+        assert!(dir.exists());
+        // Corrigido o problema, o descarte seguinte funciona.
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        t.discard().unwrap();
+        assert!(t.is_discarded());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn drop_tenta_de_novo_quando_o_descarte_falhou() {
+        let root = tempfile::tempdir().unwrap();
+        let dir;
+        {
+            let mut t = TempAudio::create(root.path(), "d").unwrap();
+            t.append(AudioSource::Microphone, &[0.1]).unwrap();
+            dir = t.path().to_path_buf();
+            // Arquivo aberto sem FILE_SHARE_DELETE impede a remoção no Windows.
+            #[cfg(windows)]
+            let trava = {
+                use std::os::windows::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(1) // FILE_SHARE_READ
+                    .open(dir.join("microphone.f32"))
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
+            sabotar(&dir);
+            assert!(t.discard().is_err());
+            assert!(!t.is_discarded());
+            #[cfg(windows)]
+            drop(trava);
+            #[cfg(not(windows))]
+            {
+                fs::remove_file(&dir).unwrap();
+                fs::create_dir(&dir).unwrap();
+            }
+        }
+        assert!(
+            !dir.exists(),
+            "o Drop tem de apagar o que o descarte deixou"
+        );
+    }
+
+    #[test]
+    fn exclusao_por_id_propaga_falha_e_aceita_pasta_ausente() {
+        let root = tempfile::tempdir().unwrap();
+        discard_meeting(root.path(), "nunca-gravou").unwrap();
+        assert!(discard_meeting(root.path(), "../fora").is_err());
+        let t = TempAudio::create(root.path(), "e").unwrap();
+        let dir = t.path().to_path_buf();
+        std::mem::forget(t);
+        sabotar(&dir);
+        assert!(discard_meeting(root.path(), "e").is_err());
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("system.f32"), [0u8; 4]).unwrap();
+        discard_meeting(root.path(), "e").unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn append_alem_do_limite_e_recusado_sem_gravar_nada() {
+        let root = tempfile::tempdir().unwrap();
+        let t = TempAudio::create(root.path(), "f")
+            .unwrap()
+            .with_max_samples_per_source(3);
+        t.append(AudioSource::Microphone, &[0.1, 0.2]).unwrap();
+        let e = t.append(AudioSource::Microphone, &[0.3, 0.4]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(t.len_samples(AudioSource::Microphone), 2);
+        t.append(AudioSource::Microphone, &[0.3]).unwrap();
+        assert_eq!(t.len_samples(AudioSource::Microphone), 3);
+        assert_eq!(DEFAULT_MAX_SAMPLES_PER_SOURCE, 230_400_000, "4 h a 16 kHz");
+    }
+
+    mod propriedades {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// `is_discarded()` nunca mente: depois de `discard`, ele é `true`
+            /// exatamente quando a pasta não existe mais, com ou sem falha.
+            #[test]
+            fn descartado_se_e_somente_se_a_pasta_saiu_do_disco(
+                arquivos in 0usize..4,
+                sabotado in any::<bool>(),
+            ) {
+                let root = tempfile::tempdir().unwrap();
+                let mut t = TempAudio::create(root.path(), "p").unwrap();
+                for (i, fonte) in AudioSource::ALL.into_iter().enumerate() {
+                    if i < arquivos {
+                        t.append(fonte, &[0.5]).unwrap();
+                    }
+                }
+                let dir = t.path().to_path_buf();
+                if sabotado {
+                    sabotar(&dir);
+                }
+                let r = t.discard();
+                prop_assert_eq!(r.is_ok(), t.is_discarded());
+                prop_assert_eq!(t.is_discarded(), !dir.exists());
+                prop_assert_eq!(r.is_ok(), !sabotado);
+                if sabotado {
+                    fs::remove_file(&dir).unwrap();
+                }
+            }
+
+            /// O arquivo de uma fonte nunca passa do limite e cada `append` grava
+            /// tudo ou nada.
+            #[test]
+            fn limite_nunca_e_ultrapassado(
+                limite in 0u64..64,
+                blocos in prop::collection::vec(0usize..24, 0..12),
+            ) {
+                let root = tempfile::tempdir().unwrap();
+                let t = TempAudio::create(root.path(), "q")
+                    .unwrap()
+                    .with_max_samples_per_source(limite);
+                let mut esperado = 0u64;
+                for n in blocos {
+                    let ok = t.append(AudioSource::System, &vec![0.25; n]).is_ok();
+                    prop_assert_eq!(ok, esperado + n as u64 <= limite);
+                    if ok {
+                        esperado += n as u64;
+                    }
+                    prop_assert_eq!(t.len_samples(AudioSource::System), esperado);
+                }
+            }
+        }
     }
 }

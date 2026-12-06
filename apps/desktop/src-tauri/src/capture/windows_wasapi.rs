@@ -270,13 +270,17 @@ fn capture_loop(
                 timestamp_error: info.flags.timestamp_error,
                 reopen: reopen.take(),
             };
-            tx.send(RawCaptureMsg::Packet {
+            let sent = tx.send(RawCaptureMsg::Packet {
                 source,
                 packet,
                 samples,
                 channels: s.channels,
                 sample_rate: CAPTURE_RATE,
             });
+            if sent.is_err() {
+                // O mux não existe mais: a sessão já marcou a falha de captura.
+                return Ok(LoopEnd::Stop);
+            }
         }
     }
 }
@@ -300,10 +304,15 @@ fn capture_thread(
             Err(_) => {
                 if opened_once && !lost_reported {
                     reopen = Some(ReopenCause::StreamError);
-                    tx.send(RawCaptureMsg::StreamLost {
-                        source,
-                        cause: ReopenCause::StreamError,
-                    });
+                    if tx
+                        .send(RawCaptureMsg::StreamLost {
+                            source,
+                            cause: ReopenCause::StreamError,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                     lost_reported = true;
                 }
                 thread::sleep(REOPEN_DELAY);
@@ -327,10 +336,15 @@ fn capture_thread(
             Ok(LoopEnd::DefaultChanged) => reopen = Some(ReopenCause::DeviceChange),
             Err(_) => {
                 reopen = Some(ReopenCause::StreamError);
-                tx.send(RawCaptureMsg::StreamLost {
-                    source,
-                    cause: ReopenCause::StreamError,
-                });
+                if tx
+                    .send(RawCaptureMsg::StreamLost {
+                        source,
+                        cause: ReopenCause::StreamError,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
                 lost_reported = true;
                 thread::sleep(REOPEN_DELAY);
             }

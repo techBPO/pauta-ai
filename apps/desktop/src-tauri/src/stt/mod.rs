@@ -43,6 +43,8 @@ pub enum SttError {
     EngineNotFound,
     #[error("a saída do motor de transcrição é inválida")]
     InvalidOutput,
+    #[error("o motor de transcrição passou do tempo limite")]
+    Timeout,
     #[error("erro de arquivo na transcrição ({0:?})")]
     Io(std::io::ErrorKind),
 }
@@ -54,6 +56,7 @@ impl SttError {
             SttError::EngineFailed { .. } => "engine_failed",
             SttError::EngineNotFound => "engine_not_found",
             SttError::InvalidOutput => "invalid_output",
+            SttError::Timeout => "engine_timeout",
             SttError::Io(_) => "io_error",
         }
     }
