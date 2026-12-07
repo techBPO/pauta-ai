@@ -1,7 +1,6 @@
-export interface KernelMutexEndpoint {
-  path: string;
-  isFileSocket: boolean;
-}
+export type KernelMutexEndpoint =
+  | { kind: "ipc"; path: string }
+  | { kind: "tcp"; host: string; port: number };
 
 export interface KernelMutexOptions {
   timeoutMs?: number;

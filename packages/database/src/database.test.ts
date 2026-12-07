@@ -62,26 +62,34 @@ describe("@pauta/database (unit)", () => {
     expect(result.stderr).toMatch(/descartável/i);
   });
 
-  it("propriedade (fast-check): withKernelMutex garante exclusão mútua estrita e liberação mesmo em erro", async () => {
+  it("propriedade (fast-check): withKernelMutex garante exclusão mútua estrita e liberação mesmo em erro (IPC nativo e TCP loopback)", async () => {
     expect(resolveKernelMutexEndpoint("k", "win32")).toEqual({
+      kind: "ipc",
       path: expect.stringMatching(/^\\\\\.\\pipe\\pauta-prisma-gen-[a-f0-9]{24}$/),
-      isFileSocket: false,
     });
     expect(resolveKernelMutexEndpoint("k", "linux")).toEqual({
+      kind: "ipc",
       path: expect.stringMatching(/^\0pauta-prisma-gen-[a-f0-9]{24}$/),
-      isFileSocket: false,
     });
+    const darwinEndpoint = resolveKernelMutexEndpoint("k", "darwin");
+    expect(darwinEndpoint.kind).toBe("tcp");
+    if (darwinEndpoint.kind === "tcp") {
+      expect(darwinEndpoint.host).toBe("127.0.0.1");
+      expect(darwinEndpoint.port).toBeGreaterThanOrEqual(49_152);
+      expect(darwinEndpoint.port).toBeLessThan(65_152);
+    }
 
     await fc.assert(
       fc.asyncProperty(
+        fc.constantFrom<NodeJS.Platform>(process.platform, "darwin"),
         fc.array(
           fc.record({
-            delayMs: fc.integer({ min: 1, max: 12 }),
+            delayMs: fc.integer({ min: 1, max: 10 }),
             shouldFail: fc.boolean(),
           }),
           { minLength: 2, maxLength: 6 },
         ),
-        async (tasks) => {
+        async (platform, tasks) => {
           const key = `test-mutex-${randomUUID()}`;
           let inFlight = 0;
           let maxInFlight = 0;
@@ -105,7 +113,7 @@ describe("@pauta/database (unit)", () => {
                     inFlight -= 1;
                   }
                 },
-                { timeoutMs: 10_000, retryMs: 5 },
+                { timeoutMs: 10_000, retryMs: 5, platform },
               ),
             ),
           );
