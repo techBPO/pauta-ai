@@ -47,7 +47,7 @@ Atualizado em [`docs/invariantes.md`](../../docs/invariantes.md):
 - **INV-07** (`aberta`, parcial API REST + RBAC + desktop — Spec 005): coberta por property tests `fast-check` (`packages/shared/src/authz.test.ts` e `apps/api/src/lib/meetings-sync.test.ts`), integração contra PostgreSQL real (`api.integration.test.ts` e `meetings.integration.test.ts`) e purga local de cópias revogadas no desktop (`tests/sync.rs` e `App.test.tsx`); mantida `aberta` até cobrir buscas vetoriais/chat (marco 006) e servidor MCP (marco 008).
 - **INV-11** (`aberta`, parcial desktop 002 + 004 + API/PostgreSQL/sync 005): acrescentada cobertura de `ON DELETE CASCADE` no PostgreSQL, `DeletedMeetingTombstone(meetingId, deletedAt)` mínima, serialização `pg_advisory_xact_lock` contra corrida `PUT` vs `DELETE`, limpeza atômica de `upsert_meeting` pendente e purga local de `remote_readonly`; mantida `aberta` até cobrir índices vetoriais e caches de busca/chat no marco 006.
 - **INV-12** (`aberta`, parcial desktop 002–005 + API 005): acrescentada cobertura do redator estruturado da API (`plugins/logger.ts`), hashes SHA-256 de refresh tokens (`security.test.ts`), verificação de stdout na API (`api.integration.test.ts` e `meetings.integration.test.ts`) e logs/cofre isolado da conta Pauta no desktop (`secrets.rs`, `tests/sync.rs`); mantida `aberta` até cobrir worker e automações no marco 007.
-- **INV-15** (`testada`, nova — Spec 005): idempotência de sincronização por ID, concorrência otimista (`baseRevision`/`409`) e integridade de posse entre usuários/workspaces cobertas por `fast-check` (`meetings-sync.test.ts`, `authz.test.ts`), `proptest` (`tests/sync.rs`) e integração PostgreSQL/desktop (`meetings.integration.test.ts`, `tests/sync.rs`).
+- **INV-15** (`aberta`, nova — Spec 005): revisão otimista (`baseRevision`/`409`) e retry idempotente cobertos por `fast-check` (`meetings-sync.test.ts`), política de escrita por dono/workspace em `authz.test.ts` e integração PostgreSQL/desktop (`meetings.integration.test.ts`, `tests/sync.rs`) validando retries de `PUT` e bloqueio de transferência entre usuários/workspaces; mantida `aberta` até existir property test dedicado cobrindo a imutabilidade de `(ownerId, workspaceId)` sob sequências arbitrárias de sincronização.
 - **INV-16** (`aberta`, nova — Spec 005): proteção concorrente ao último `owner` de cada workspace ativo coberta por lock transacional `FOR NO KEY UPDATE` (`workspaces.ts`) e teste concorrente `Promise.all` contra PostgreSQL real (`api.integration.test.ts`); mantida `aberta` até existir property test dedicado sobre sequências arbitrárias de mutações de membros.
 
 ## 4. Validação manual local ponta a ponta (Windows + Docker)
@@ -58,7 +58,7 @@ Para exercitar o fluxo completo entre desktop e `@pauta/api` contra o PostgreSQL
    ```bash
    docker compose -f infra/docker-compose.yml up -d
    ```
-2. Aplicar as migrations no banco descartável e subir a API local:
+2. Aplicar as migrations no banco descartável e subir a API local (execução direta de `.ts` requer Node `>= 22.18`; em Node `22.6`–`22.17`, acrescente `--experimental-strip-types` antes de `apps/api/src/index.ts`):
    ```bash
    DATABASE_URL="postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_dev" pnpm --filter @pauta/database db:migrate:test
    DATABASE_URL="postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_dev" PAUTA_AUTH_SECRET="dev-secret-local-com-mais-de-32-bytes-0001" node apps/api/src/index.ts
