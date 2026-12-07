@@ -53,6 +53,20 @@ export interface TranscriptSegment {
   final: boolean;
 }
 
+export type FinalTranscriptSegment<T extends { final: boolean } = TranscriptSegment> = T & {
+  readonly final: true;
+};
+
+/**
+ * Filtra estritamente segmentos finais (`final === true`), garantindo pelo sistema de tipos
+ * que rascunhos parciais nunca avancem para fluxos finais (busca, exportação, IA).
+ */
+export function filterFinalSegments<T extends { final: boolean }>(
+  segments: readonly T[],
+): FinalTranscriptSegment<T>[] {
+  return segments.filter((segment): segment is FinalTranscriptSegment<T> => segment.final === true);
+}
+
 export interface Meeting {
   id: string;
   title: string;
