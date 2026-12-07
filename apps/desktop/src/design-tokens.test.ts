@@ -51,22 +51,61 @@ function walkSourceFiles(dir: string): string[] {
   return out;
 }
 
+function isReducedMotionNoPreferenceMediaAtRule(prelude: string): boolean {
+  const match = /^@media\b([\s\S]+)$/i.exec(prelude.trim());
+  if (!match) return false;
+  const queryList = match[1]?.trim() ?? "";
+  if (!queryList) return false;
+  // Cada ramo separado por vírgula (OR) precisa exigir `(prefers-reduced-motion: no-preference)` sem `not`/`or`.
+  return queryList.split(",").every((rawBranch) => {
+    const branch = rawBranch.trim();
+    if (!branch || /\b(?:not|or)\b/i.test(branch)) {
+      return false;
+    }
+    return /\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)/i.test(branch);
+  });
+}
+
 function findUnprotectedAnimations(source: string): string[] {
-  const withoutComments = source.replace(/\/\*[\s\S]*?\*\//g, "");
   const stack: Array<{ isReducedMotionAllow: boolean }> = [];
   const unprotected: string[] = [];
   let buffer = "";
+  let quote: '"' | "'" | null = null;
 
   const isAllowed = () => stack.some((frame) => frame.isReducedMotionAllow);
 
-  for (let i = 0; i < withoutComments.length; i += 1) {
-    const ch = withoutComments[i] ?? "";
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i] ?? "";
+    const next = source[i + 1] ?? "";
+
+    if (quote !== null) {
+      buffer += ch;
+      if (ch === "\\" && i + 1 < source.length) {
+        buffer += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buffer += ch;
+      continue;
+    }
+
     if (ch === "{") {
       const prelude = buffer.trim();
       stack.push({
-        isReducedMotionAllow: /@media\s*\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)/i.test(
-          prelude,
-        ),
+        isReducedMotionAllow: isReducedMotionNoPreferenceMediaAtRule(prelude),
       });
       buffer = "";
       continue;
@@ -151,6 +190,27 @@ describe("design system executável (tokens WCAG, reduced-motion, fontes offline
         ".foo { @media (prefers-reduced-motion: no-preference) { animation: spin 1s; } }",
       ),
     ).toEqual([]);
+    expect(
+      findUnprotectedAnimations(
+        "@media screen and (prefers-reduced-motion: no-preference) { .foo { animation: spin 1s; } }",
+      ),
+    ).toEqual([]);
+    // Seletor com `@media` em string, media query com `not` ou lista OR sem proteção não enganam o check.
+    expect(
+      findUnprotectedAnimations(
+        '[data-note="@media (prefers-reduced-motion: no-preference)"] { animation: spin 1s; }',
+      ),
+    ).toEqual(["animation: spin 1s"]);
+    expect(
+      findUnprotectedAnimations(
+        "@media not (prefers-reduced-motion: no-preference) { .foo { animation: spin 1s; } }",
+      ),
+    ).toEqual(["animation: spin 1s"]);
+    expect(
+      findUnprotectedAnimations(
+        "@media (prefers-reduced-motion: no-preference), (min-width: 1px) { .foo { animation: spin 1s; } }",
+      ),
+    ).toEqual(["animation: spin 1s"]);
 
     expect(css).toMatch(/\banimation(?:-name)?\s*:/i);
     expect(findUnprotectedAnimations(css)).toEqual([]);
