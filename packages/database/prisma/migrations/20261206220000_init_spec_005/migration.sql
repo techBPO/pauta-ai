@@ -324,7 +324,7 @@ ALTER TABLE "meetings"
 ALTER TABLE "meetings"
   ADD CONSTRAINT "meetings_status_failed_stage_coherence_check"
   CHECK (
-    ("status" = 'failed' AND "failed_stage" IN ('capture', 'transcription', 'finalization', 'persistence', 'ai_processing'))
+    ("status" = 'failed' AND "failed_stage" IS NOT NULL AND "failed_stage" IN ('capture', 'transcription', 'finalization', 'persistence', 'ai_processing'))
     OR
     ("status" <> 'failed' AND "failed_stage" IS NULL)
   );
