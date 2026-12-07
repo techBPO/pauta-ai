@@ -86,13 +86,36 @@ export async function acquireMeetingAdvisoryLock(
 /**
  * Adquire lock exclusivo na linha do workspace dentro da transação para serializar
  * alterações de membros e garantir proteção concorrente ao último `owner` (INV-16).
+ *
+ * Usa `FOR NO KEY UPDATE` (mutuamente exclusivo entre si, porém compatível com
+ * `FOR KEY SHARE` adquirido por FKs em `meetings`/`audit_logs`), eliminando
+ * inversão de locks (deadlock 40P01) com mutações concorrentes sob `acquireMeetingAdvisoryLock`.
  */
 export async function acquireWorkspaceRowLock(
   tx: TransactionClient,
   workspaceId: string,
 ): Promise<boolean> {
   const rows = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId}::uuid FOR UPDATE
+    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId}::uuid FOR NO KEY UPDATE
+  `;
+  return rows.length > 0;
+}
+
+/**
+ * Adquire lock compartilhado (`FOR SHARE`) na linha do workspace para operações que
+ * criam `MeetingShare` referenciando membros ativos (`PUT /v1/meetings/:id/sharing`).
+ *
+ * - Compatível com outros `FOR SHARE` e `FOR KEY SHARE` (não serializa `/sharing` entre si).
+ * - Incompatível com `FOR NO KEY UPDATE` de `acquireWorkspaceRowLock`, garantindo que
+ *   nenhum `MeetingShare` residual seja gravado em corrida com `DELETE /workspaces/:id/members/:userId`.
+ * - Deve ser adquirido ANTES de `acquireMeetingAdvisoryLock` para manter hierarquia estrita sem deadlock.
+ */
+export async function acquireWorkspaceShareLock(
+  tx: TransactionClient,
+  workspaceId: string,
+): Promise<boolean> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId}::uuid FOR SHARE
   `;
   return rows.length > 0;
 }
