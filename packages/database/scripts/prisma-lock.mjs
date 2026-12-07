@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 
+const TCP_PORT_BASE = 49_152;
+const TCP_PORT_RANGE = 16_000;
+// Passo primo (coprimo com 16_000) maior que blocos típicos de 100 portas excluídas do Windows/WinNAT.
+const TCP_PORT_STRIDE = 1_009;
+const DEFAULT_MAX_TCP_PORT_ATTEMPTS = 32;
+
 /**
  * Resolve um endpoint de mutex 100% gerenciado pelo kernel do SO (sem arquivos em disco):
  * - Windows: Named Pipe (`\\.\pipe\...`)
@@ -8,7 +14,7 @@ import { createServer } from "node:net";
  * - Outros POSIX (ex.: macOS): TCP loopback (`127.0.0.1`, `exclusive: true`) em porta efêmera determinística.
  * Em todos os casos, o kernel libera o mutex automaticamente se o processo encerrar ou cair.
  */
-export function resolveKernelMutexEndpoint(key, platform = process.platform) {
+export function resolveKernelMutexEndpoint(key, platform = process.platform, tcpAttempt = 0) {
   const digest = createHash("sha256").update(key, "utf8").digest();
   const hashHex = digest.toString("hex").slice(0, 24);
   const name = `pauta-prisma-gen-${hashHex}`;
@@ -18,7 +24,9 @@ export function resolveKernelMutexEndpoint(key, platform = process.platform) {
   if (platform === "linux") {
     return { kind: "ipc", path: `\0${name}` };
   }
-  const port = 49_152 + (digest.readUInt16BE(0) % 16_000);
+  const attempt = Number.isInteger(tcpAttempt) && tcpAttempt >= 0 ? tcpAttempt : 0;
+  const baseOffset = digest.readUInt16BE(0) % TCP_PORT_RANGE;
+  const port = TCP_PORT_BASE + ((baseOffset + attempt * TCP_PORT_STRIDE) % TCP_PORT_RANGE);
   return { kind: "tcp", host: "127.0.0.1", port };
 }
 
@@ -54,13 +62,17 @@ export async function withKernelMutex(
 ) {
   const timeoutMs = options.timeoutMs ?? 120_000;
   const retryMs = options.retryMs ?? 25;
-  const endpoint = resolveKernelMutexEndpoint(key, options.platform ?? process.platform);
+  const platform = options.platform ?? process.platform;
+  const listen = options.listen ?? tryListen;
+  const maxTcpPortAttempts = options.maxTcpPortAttempts ?? DEFAULT_MAX_TCP_PORT_ATTEMPTS;
   const deadline = Date.now() + timeoutMs;
 
   let server = null;
+  let tcpAttempt = 0;
   while (server === null) {
+    const endpoint = resolveKernelMutexEndpoint(key, platform, tcpAttempt);
     try {
-      server = await tryListen(endpoint);
+      server = await listen(endpoint);
     } catch (err) {
       const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
       if (code === "EADDRINUSE") {
@@ -68,6 +80,13 @@ export async function withKernelMutex(
           throw new Error(`Timeout (${timeoutMs}ms) aguardando mutex do kernel (${key}).`);
         }
         await delay(retryMs);
+        continue;
+      }
+      if (code === "EACCES" && endpoint.kind === "tcp") {
+        tcpAttempt += 1;
+        if (tcpAttempt >= maxTcpPortAttempts) {
+          throw err;
+        }
         continue;
       }
       throw err;
