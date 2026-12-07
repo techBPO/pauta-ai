@@ -243,12 +243,21 @@ export function createEmbeddingIndexer(deps: {
       else pendingMeetings.add(meetingId);
       startWorker();
     },
-    async backfill() {
-      if (closed) return { indexed: 0, skipped: 0, failed: 0 };
-      // Espera qualquer passada ativa para não competir pelo mesmo pendente.
-      await waitActiveWork();
-      if (closed) return { indexed: 0, skipped: 0, failed: 0 };
-      return trackPass(runPass(null));
+    backfill() {
+      if (closed) return Promise.resolve({ indexed: 0, skipped: 0, failed: 0 });
+      // Captura o trabalho já registrado e insere esta passada em `activePasses` sincronamente
+      // antes do primeiro `await`, garantindo que `whenIdle()`/`close()` no mesmo turno aguardem
+      // esta execução e que dois `backfill()` simultâneos rodem em série.
+      const prevWorker = worker;
+      const prevPasses = [...activePasses];
+      const run = (async () => {
+        if (prevWorker) await prevWorker;
+        if (prevPasses.length > 0) await Promise.allSettled(prevPasses);
+        while (worker) await worker;
+        if (closed) return { indexed: 0, skipped: 0, failed: 0 };
+        return runPass(null);
+      })();
+      return trackPass(run);
     },
     async whenIdle() {
       await waitActiveWork();

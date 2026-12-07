@@ -932,6 +932,148 @@ describe("@pauta/api (PostgreSQL integration — busca semântica e índices, Sp
     await Promise.all([backfillPromise, closePromise]);
     expect(events).toEqual(["backfill:embed:start", "backfill:embed:end", "provider:close"]);
   });
+
+  it("whenIdle() no mesmo turno aguarda backfill(), serializa dois backfills simultâneos e não gera unhandledRejection", async () => {
+    const s = await seedScenario();
+    const rejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      rejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let embedCalls = 0;
+      let releaseFirst!: () => void;
+      let enteredFirst!: () => void;
+      const firstEntered = new Promise<void>((r) => {
+        enteredFirst = r;
+      });
+      const firstGate = new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+
+      const gatedProvider: EmbeddingProvider = {
+        modelVersion: provider.modelVersion,
+        async embed(texts) {
+          embedCalls += 1;
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            if (embedCalls === 1) {
+              enteredFirst();
+              await firstGate;
+            }
+            return await provider.embed(texts);
+          } finally {
+            inFlight -= 1;
+          }
+        },
+        async close() {},
+      };
+
+      const isolated = buildServer({
+        prisma: db.prisma,
+        config: TEST_CONFIG,
+        embeddingProvider: gatedProvider,
+        logSink: () => {
+          throw new Error("logSink falhou no backfill");
+        },
+      });
+      await isolated.ready();
+      const mId = createLocalId();
+      await db.prisma.meeting.create({
+        data: {
+          id: mId,
+          workspaceId: s.workspaceId,
+          ownerId: s.member.user.id,
+          title: "Teste whenIdle mesmo turno",
+          visibility: "workspace",
+          status: "transcribed",
+          startedAt: new Date("2026-12-07T10:00:00.000Z"),
+        },
+      });
+      await db.prisma.transcriptSegment.create({
+        data: {
+          id: "seg-backfill-same-turn",
+          meetingId: mId,
+          startMs: 0,
+          endMs: 1_000,
+          text: "Segmento para validar whenIdle no mesmo turno e serialização.",
+          source: "microphone",
+          final: true,
+        },
+      });
+
+      let idleResolved = false;
+      const indexer = isolated.embeddingIndexer;
+      expect(indexer).toBeDefined();
+      if (!indexer) throw new Error("expected embeddingIndexer");
+
+      // Inicia dois backfills e whenIdle() no MESMO turno síncrono (sem await intermediário).
+      const b1 = indexer.backfill();
+      const b2 = indexer.backfill();
+      const idle = indexer.whenIdle().then(() => {
+        idleResolved = true;
+      });
+
+      await firstEntered;
+      await new Promise((r) => setTimeout(r, 20));
+      // Enquanto b1 ainda está bloqueado no embed, whenIdle() NÃO pode ter resolvido nem b2 pode ter entrado.
+      expect(idleResolved).toBe(false);
+      expect(maxInFlight).toBe(1);
+
+      releaseFirst();
+      const [r1, r2] = await Promise.all([b1, b2, idle]);
+      expect(idleResolved).toBe(true);
+      expect(maxInFlight).toBe(1);
+      expect(r1.indexed + r2.indexed).toBe(1);
+
+      await isolated.close();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(rejections).toEqual([]);
+
+      // Confirma também que erro na inferência + logSink quebrado durante backfill() não geram unhandledRejection.
+      const failingProvider: EmbeddingProvider = {
+        modelVersion: provider.modelVersion,
+        async embed() {
+          throw new Error("falha simulada no backfill");
+        },
+        async close() {},
+      };
+      const isolatedFail = buildServer({
+        prisma: db.prisma,
+        config: TEST_CONFIG,
+        embeddingProvider: failingProvider,
+        logSink: () => {
+          throw new Error("logSink falhou no erro do backfill");
+        },
+      });
+      await isolatedFail.ready();
+      await db.prisma.transcriptSegment.create({
+        data: {
+          id: "seg-backfill-fail-log",
+          meetingId: mId,
+          startMs: 1_000,
+          endMs: 2_000,
+          text: "Segmento para validar falha de inferência + logSink no backfill.",
+          source: "microphone",
+          final: true,
+        },
+      });
+      const failIndexer = isolatedFail.embeddingIndexer;
+      expect(failIndexer).toBeDefined();
+      if (!failIndexer) throw new Error("expected embeddingIndexer");
+      const failRes = await failIndexer.backfill();
+      expect(failRes.failed).toBeGreaterThanOrEqual(1);
+      await isolatedFail.close();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 /**
