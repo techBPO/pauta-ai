@@ -4,10 +4,12 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Eye,
   FileText,
   PanelRightClose,
   PanelRightOpen,
   Search,
+  Share2,
   Trash2,
   X,
 } from "lucide-react";
@@ -17,7 +19,10 @@ import {
   extractErrorCode,
   extractErrorMessage,
   type MeetingDetailDto,
+  type MeetingVisibility,
   type SummaryTemplate,
+  type WorkspaceMember,
+  type WorkspaceRole,
 } from "../lib/backend.ts";
 import {
   formatDurationMs,
@@ -26,6 +31,7 @@ import {
   formatStatusLabel,
   formatTranscriptForCopy,
 } from "../lib/format.ts";
+import { ShareDialog } from "./ShareDialog.tsx";
 import { SummaryPanel } from "./SummaryPanel.tsx";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
 import { Button, ConfirmDialog, ToastBar } from "./ui/Primitives.tsx";
@@ -34,6 +40,14 @@ interface MeetingDetailViewProps {
   detail: MeetingDetailDto;
   codexConnected: boolean;
   templates: SummaryTemplate[];
+  currentUserId?: string | null;
+  activeWorkspaceRole?: WorkspaceRole | null;
+  onLoadWorkspaceMembers?: () => Promise<WorkspaceMember[]>;
+  onUpdateSharing?: (
+    meetingId: string,
+    visibility: MeetingVisibility,
+    sharedWithUserIds: string[],
+  ) => Promise<void>;
   onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onSaveNotes: (meetingId: string, content: string) => Promise<void>;
@@ -63,6 +77,10 @@ export function MeetingDetailView({
   detail,
   codexConnected,
   templates,
+  currentUserId = null,
+  activeWorkspaceRole = null,
+  onLoadWorkspaceMembers,
+  onUpdateSharing,
   onRename,
   onDelete,
   onSaveNotes,
@@ -73,6 +91,15 @@ export function MeetingDetailView({
   onUpdateDecisionStatus,
 }: MeetingDetailViewProps) {
   const { meeting, segments, gaps, notes: initialNotes, latestSummary } = detail;
+  const isReadOnly = Boolean(meeting.remoteReadonly);
+  const canShare =
+    !isReadOnly &&
+    Boolean(meeting.syncedAt) &&
+    Boolean(currentUserId) &&
+    meeting.ownerId === currentUserId &&
+    Boolean(onUpdateSharing) &&
+    activeWorkspaceRole !== null &&
+    activeWorkspaceRole !== "viewer";
   const [title, setTitle] = useState(meeting.title);
   const [notes, setNotes] = useState(initialNotes);
   const [notesSaved, setNotesSaved] = useState(false);
@@ -89,6 +116,9 @@ export function MeetingDetailView({
   const [scrollToSegmentId, setScrollToSegmentId] = useState<string | null>(null);
   const [highlightNonce, setHighlightNonce] = useState(0);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [workspaceMembers, setWorkspaceMembers] = useState<WorkspaceMember[]>([]);
+  const [loadingMembers, setLoadingMembers] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const notesRef = useRef(initialNotes);
@@ -237,6 +267,27 @@ export function MeetingDetailView({
     }
   };
 
+  const handleOpenShare = async () => {
+    setShareOpen(true);
+    if (!onLoadWorkspaceMembers) return;
+    setLoadingMembers(true);
+    try {
+      const list = await onLoadWorkspaceMembers();
+      if (mountedRef.current) setWorkspaceMembers(list);
+    } catch (err) {
+      if (mountedRef.current) setActionError(extractErrorMessage(err));
+    } finally {
+      if (mountedRef.current) setLoadingMembers(false);
+    }
+  };
+
+  const visibilityLabel =
+    meeting.visibility === "workspace"
+      ? "Workspace"
+      : meeting.visibility === "shared"
+        ? "Compartilhada"
+        : "Privada";
+
   const statusPillClass =
     meeting.status === "ready"
       ? "bg-[var(--success-tint)] text-[var(--success)]"
@@ -250,27 +301,44 @@ export function MeetingDetailView({
       <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
-            <input
-              aria-label="Título da reunião"
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              onBlur={() => {
-                void handleTitleBlur();
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.currentTarget.blur();
-                }
-              }}
-              className="w-full max-w-[640px] rounded-[8px] bg-transparent px-1 -ml-1 text-[21px] font-semibold tracking-[-0.025em] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]/60 focus:bg-[var(--bg-surface)] focus:px-2 focus:outline-2 focus:outline-[var(--border-focus)]"
-            />
+            {isReadOnly ? (
+              <h1 className="truncate text-[21px] font-semibold tracking-[-0.025em] text-[var(--text-primary)]">
+                {meeting.title.trim() || "Reunião sem título"}
+              </h1>
+            ) : (
+              <input
+                aria-label="Título da reunião"
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                onBlur={() => {
+                  void handleTitleBlur();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
+                className="w-full max-w-[640px] rounded-[8px] bg-transparent px-1 -ml-1 text-[21px] font-semibold tracking-[-0.025em] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]/60 focus:bg-[var(--bg-surface)] focus:px-2 focus:outline-2 focus:outline-[var(--border-focus)]"
+              />
+            )}
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs text-[var(--text-muted)]">
               <span
                 className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${statusPillClass}`}
               >
                 {formatStatusLabel(meeting.status, meeting.interrupted)}
               </span>
+              {isReadOnly && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  <Eye className="h-3 w-3" />
+                  Somente leitura
+                </span>
+              )}
+              {!isReadOnly && meeting.syncedAt && (
+                <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  {visibilityLabel}
+                </span>
+              )}
               <span>{formatMeetingDate(meeting.startedAt)}</span>
               <span>·</span>
               <span className="font-mono-tabular">{formatDurationMs(meeting.durationMs)}</span>
@@ -344,12 +412,29 @@ export function MeetingDetailView({
                 </>
               )}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setConfirmDeleteOpen(true)}>
-              <Trash2 className="h-3.5 w-3.5" />
-              Excluir
-            </Button>
+            {canShare && (
+              <Button variant="secondary" size="sm" onClick={() => void handleOpenShare()}>
+                <Share2 className="h-3.5 w-3.5" />
+                Compartilhar
+              </Button>
+            )}
+            {!isReadOnly && (
+              <Button variant="ghost" size="sm" onClick={() => setConfirmDeleteOpen(true)}>
+                <Trash2 className="h-3.5 w-3.5" />
+                Excluir
+              </Button>
+            )}
           </div>
         </div>
+
+        {meeting.syncConflict && (
+          <div
+            role="status"
+            className="mt-3 rounded-[8px] border border-[var(--warning)] bg-[var(--warning-tint)] px-3 py-2 text-xs text-[var(--warning)]"
+          >
+            Conflito de sincronização: {meeting.syncConflict}
+          </div>
+        )}
 
         {actionError && (
           <div
@@ -386,27 +471,83 @@ export function MeetingDetailView({
         {/* Coluna principal (rolável): Resumo estruturado + Anotações manuais */}
         <div className="min-w-0 flex-1 overflow-y-auto px-6 py-6">
           <div className="mx-auto max-w-[700px] space-y-6">
-            <SummaryPanel
-              meetingStatus={meeting.status}
-              failedStage={meeting.failedStage}
-              segments={segments}
-              codexConnected={codexConnected}
-              templates={templates}
-              summary={latestSummary}
-              generating={generatingSummary}
-              errorCode={summaryErrorCode}
-              errorMessage={summaryErrorMessage}
-              onOpenSettings={onOpenSettings}
-              onGenerate={handleGenerate}
-              onSaveCustomTemplate={onSaveCustomTemplate}
-              onUpdateActionItem={(id, itemTitle, assignee, dueDate, status) =>
-                onUpdateActionItem(meeting.id, id, itemTitle, assignee, dueDate, status)
-              }
-              onUpdateDecisionStatus={(id, status) =>
-                onUpdateDecisionStatus(meeting.id, id, status)
-              }
-              onSelectEvidence={handleSelectEvidence}
-            />
+            {isReadOnly ? (
+              <section className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-xs)]">
+                <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  Resumo compartilhado
+                </h2>
+                {latestSummary ? (
+                  <div className="mt-3 space-y-4 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+                    <p className="whitespace-pre-wrap">{latestSummary.summary}</p>
+                    {latestSummary.decisions.length > 0 && (
+                      <div>
+                        <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                          Decisões
+                        </h3>
+                        <ul className="mt-1.5 space-y-1.5">
+                          {latestSummary.decisions.map((d) => (
+                            <li
+                              key={d.id}
+                              className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs"
+                            >
+                              {d.text}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {latestSummary.actionItems.length > 0 && (
+                      <div>
+                        <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                          Tarefas
+                        </h3>
+                        <ul className="mt-1.5 space-y-1.5">
+                          {latestSummary.actionItems.map((a) => (
+                            <li
+                              key={a.id}
+                              className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs"
+                            >
+                              <div className="font-medium">{a.title}</div>
+                              {(a.assignee || a.dueDate) && (
+                                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                                  {[a.assignee, a.dueDate].filter(Boolean).join(" · ")}
+                                </div>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="mt-2 text-xs text-[var(--text-muted)]">
+                    Nenhum resumo sincronizado para esta reunião.
+                  </p>
+                )}
+              </section>
+            ) : (
+              <SummaryPanel
+                meetingStatus={meeting.status}
+                failedStage={meeting.failedStage}
+                segments={segments}
+                codexConnected={codexConnected}
+                templates={templates}
+                summary={latestSummary}
+                generating={generatingSummary}
+                errorCode={summaryErrorCode}
+                errorMessage={summaryErrorMessage}
+                onOpenSettings={onOpenSettings}
+                onGenerate={handleGenerate}
+                onSaveCustomTemplate={onSaveCustomTemplate}
+                onUpdateActionItem={(id, itemTitle, assignee, dueDate, status) =>
+                  onUpdateActionItem(meeting.id, id, itemTitle, assignee, dueDate, status)
+                }
+                onUpdateDecisionStatus={(id, status) =>
+                  onUpdateDecisionStatus(meeting.id, id, status)
+                }
+                onSelectEvidence={handleSelectEvidence}
+              />
+            )}
 
             {/* Bloco de anotações manuais estilo caderno */}
             <section className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-xs)]">
@@ -418,7 +559,9 @@ export function MeetingDetailView({
                   <FileText className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   Anotações manuais
                 </label>
-                {notesSaved ? (
+                {isReadOnly ? (
+                  <span className="text-[11px] text-[var(--text-muted)]">Somente leitura</span>
+                ) : notesSaved ? (
                   <span className="animate-surface-in inline-flex items-center gap-1 rounded-full bg-[var(--success-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
                     <Check className="h-3 w-3" />
                     Salvo localmente
@@ -429,17 +572,23 @@ export function MeetingDetailView({
                   </span>
                 )}
               </div>
-              <textarea
-                id="detail-meeting-notes"
-                rows={4}
-                value={notes}
-                onChange={(e) => handleNotesChange(e.target.value)}
-                onBlur={() => {
-                  void handleNotesBlur();
-                }}
-                placeholder="Anote contexto extra, objeções ou decisões que não apareceram no áudio…"
-                className="mt-3 w-full resize-y rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:outline-none"
-              />
+              {isReadOnly ? (
+                <p className="mt-3 whitespace-pre-wrap rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+                  {notes.trim() || "Sem anotações manuais."}
+                </p>
+              ) : (
+                <textarea
+                  id="detail-meeting-notes"
+                  rows={4}
+                  value={notes}
+                  onChange={(e) => handleNotesChange(e.target.value)}
+                  onBlur={() => {
+                    void handleNotesBlur();
+                  }}
+                  placeholder="Anote contexto extra, objeções ou decisões que não apareceram no áudio…"
+                  className="mt-3 w-full resize-y rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--border-strong)] focus:bg-[var(--bg-surface)] focus:outline-none"
+                />
+              )}
             </section>
           </div>
         </div>
@@ -516,6 +665,21 @@ export function MeetingDetailView({
         onCancel={() => setConfirmDeleteOpen(false)}
         busy={busy}
       />
+
+      {canShare && onUpdateSharing && (
+        <ShareDialog
+          open={shareOpen}
+          meetingTitle={meeting.title}
+          currentVisibility={meeting.visibility ?? "private"}
+          currentUserId={currentUserId}
+          members={workspaceMembers}
+          loadingMembers={loadingMembers}
+          onSave={(visibility, sharedWithUserIds) =>
+            onUpdateSharing(meeting.id, visibility, sharedWithUserIds)
+          }
+          onClose={() => setShareOpen(false)}
+        />
+      )}
     </div>
   );
 }

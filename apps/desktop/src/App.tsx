@@ -24,8 +24,11 @@ import {
   extractErrorMessage,
   type MeetingDetailDto,
   type MeetingDto,
+  type MeetingVisibility,
   type SummaryTemplate,
+  type SyncReport,
   type TranscriptionMode,
+  type WorkspaceSummary,
 } from "./lib/backend.ts";
 import {
   applyTheme,
@@ -69,6 +72,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [meetings, setMeetings] = useState<MeetingDto[]>([]);
   const [templates, setTemplates] = useState<SummaryTemplate[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [view, setView] = useState<ViewState>({ kind: "empty" });
   const [selectedDetail, setSelectedDetail] = useState<MeetingDetailDto | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
@@ -153,6 +157,19 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         setMeetings(list);
         setDevices(mics);
         setTemplates(tpls);
+        // INV-04: sem workspace ativo selecionado, não dispara chamadas HTTP no startup.
+        if (
+          status.account?.connected &&
+          status.account.activeWorkspaceId &&
+          backend.pautaListWorkspaces
+        ) {
+          void backend
+            .pautaListWorkspaces()
+            .then((wsList) => {
+              if (active) setWorkspaces(wsList);
+            })
+            .catch(() => {});
+        }
 
         if (status.activeMeetingId) {
           activeMeetingIdRef.current = status.activeMeetingId;
@@ -333,6 +350,173 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       </div>
     );
   }
+
+  const refreshAppStatus = async () => {
+    const next = await backend.getAppStatus();
+    setAppStatus(next);
+    return next;
+  };
+
+  const handlePautaLogin = async (apiBaseUrl: string, email: string, password: string) => {
+    if (!backend.pautaLogin) return;
+    setSettingsError(null);
+    try {
+      const auth = await backend.pautaLogin(apiBaseUrl, email, password);
+      setWorkspaces(auth.workspaces);
+      await refreshAppStatus();
+    } catch (err) {
+      setSettingsError(extractErrorMessage(err));
+      throw err;
+    }
+  };
+
+  const handlePautaRegister = async (
+    apiBaseUrl: string,
+    name: string,
+    email: string,
+    password: string,
+  ) => {
+    if (!backend.pautaRegister) return;
+    setSettingsError(null);
+    try {
+      const auth = await backend.pautaRegister(apiBaseUrl, name, email, password);
+      setWorkspaces(auth.workspaces);
+      await refreshAppStatus();
+    } catch (err) {
+      setSettingsError(extractErrorMessage(err));
+      throw err;
+    }
+  };
+
+  const reconcileAccountAndMeetings = async () => {
+    const [status, list] = await Promise.all([
+      backend.getAppStatus().catch(() => null),
+      backend.listMeetings().catch(() => null),
+    ]);
+    if (status) {
+      setAppStatus(status);
+      if (!status.account?.connected) {
+        setWorkspaces([]);
+      }
+    }
+    if (list) {
+      setMeetings(list);
+      if (selectedDetail && !list.some((m) => m.id === selectedDetail.meeting.id)) {
+        setSelectedDetail(null);
+        setView({ kind: "empty" });
+      }
+    }
+  };
+
+  const handlePautaLogout = async () => {
+    if (!backend.pautaLogout) return;
+    setSettingsError(null);
+    try {
+      await backend.pautaLogout();
+    } catch (err) {
+      setSettingsError(extractErrorMessage(err));
+    } finally {
+      await reconcileAccountAndMeetings();
+    }
+  };
+
+  const handleCreateWorkspace = async (name: string, slug: string) => {
+    if (!backend.pautaCreateWorkspace) return;
+    setSettingsError(null);
+    try {
+      const created = await backend.pautaCreateWorkspace(name, slug);
+      setWorkspaces((prev) => [...prev.filter((w) => w.id !== created.id), created]);
+    } catch (err) {
+      setSettingsError(extractErrorMessage(err));
+      throw err;
+    } finally {
+      await reconcileAccountAndMeetings();
+    }
+  };
+
+  const handleOpenSettings = () => {
+    setSettingsError(null);
+    setSettingsOpen(true);
+    if (appStatus.account?.connected && workspaces.length === 0 && backend.pautaListWorkspaces) {
+      void backend
+        .pautaListWorkspaces()
+        .then((wsList) => setWorkspaces(wsList))
+        .catch(() => {});
+    }
+  };
+
+  const handleSelectWorkspace = async (workspaceId: string | null) => {
+    if (!backend.pautaSelectWorkspace) return;
+    setSettingsError(null);
+    try {
+      await backend.pautaSelectWorkspace(workspaceId);
+    } catch (err) {
+      setSettingsError(extractErrorMessage(err));
+    } finally {
+      await reconcileAccountAndMeetings();
+    }
+  };
+
+  const handleSyncNow = async (): Promise<SyncReport | null> => {
+    if (!backend.pautaSyncNow) return null;
+    setSettingsError(null);
+    try {
+      const report = await backend.pautaSyncNow();
+      await Promise.all([refreshAppStatus(), refreshMeetings()]);
+      if (view.kind === "detail") {
+        try {
+          const fresh = await backend.getMeeting(view.meetingId);
+          setSelectedDetail(fresh);
+        } catch {
+          setSelectedDetail(null);
+          setView({ kind: "empty" });
+        }
+      }
+      return report;
+    } catch (err) {
+      await refreshAppStatus().catch(() => {});
+      setSettingsError(extractErrorMessage(err));
+      throw err;
+    }
+  };
+
+  const handleLoadWorkspaceMembers = async () => {
+    const wsId = appStatus.account?.activeWorkspaceId;
+    if (!wsId || !backend.pautaListWorkspaceMembers) return [];
+    return backend.pautaListWorkspaceMembers(wsId);
+  };
+
+  const handleUpdateSharing = async (
+    meetingId: string,
+    visibility: MeetingVisibility,
+    sharedWithUserIds: string[],
+  ) => {
+    if (!backend.pautaUpdateMeetingSharing) return;
+    const updated = await backend.pautaUpdateMeetingSharing(
+      meetingId,
+      visibility,
+      sharedWithUserIds,
+    );
+    setMeetings((prev) =>
+      prev.map((m) =>
+        m.id === meetingId
+          ? { ...m, visibility: updated.visibility, syncRevision: updated.syncRevision }
+          : m,
+      ),
+    );
+    setSelectedDetail((prev) =>
+      prev && prev.meeting.id === meetingId
+        ? {
+            ...prev,
+            meeting: {
+              ...prev.meeting,
+              visibility: updated.visibility,
+              syncRevision: updated.syncRevision,
+            },
+          }
+        : prev,
+    );
+  };
 
   const handleProviderChange = async (provider: SttProvider) => {
     await backend.setSttProvider(provider);
@@ -664,12 +848,10 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         model={appStatus.model}
         sttProvider={appStatus.sttProvider}
         codexConnected={appStatus.codexConnected}
+        activeWorkspaceName={appStatus.account?.activeWorkspaceName ?? null}
         onNewMeeting={handleOpenNewMeeting}
         onSelectMeeting={(id) => void handleSelectMeeting(id)}
-        onOpenSettings={() => {
-          setSettingsError(null);
-          setSettingsOpen(true);
-        }}
+        onOpenSettings={handleOpenSettings}
       />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -736,13 +918,14 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             detail={selectedDetail}
             codexConnected={appStatus.codexConnected}
             templates={templates}
+            currentUserId={appStatus.account?.userId ?? null}
+            activeWorkspaceRole={appStatus.account?.activeWorkspaceRole ?? null}
+            onLoadWorkspaceMembers={handleLoadWorkspaceMembers}
+            onUpdateSharing={handleUpdateSharing}
             onRename={handleRename}
             onDelete={handleDelete}
             onSaveNotes={handleSaveNotes}
-            onOpenSettings={() => {
-              setSettingsError(null);
-              setSettingsOpen(true);
-            }}
+            onOpenSettings={handleOpenSettings}
             onGenerateSummary={handleGenerateSummary}
             onSaveCustomTemplate={handleSaveCustomTemplate}
             onUpdateActionItem={handleUpdateActionItem}
@@ -792,10 +975,18 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         hasDeepgramApiKey={appStatus.hasDeepgramApiKey}
         codexConnected={appStatus.codexConnected}
         codexAccountLabel={appStatus.codexAccountLabel}
+        account={appStatus.account ?? null}
+        workspaces={workspaces}
         theme={theme}
         model={appStatus.model}
         errorMessage={settingsError}
         verifying={verifyingModel}
+        onPautaLogin={handlePautaLogin}
+        onPautaRegister={handlePautaRegister}
+        onPautaLogout={handlePautaLogout}
+        onCreateWorkspace={handleCreateWorkspace}
+        onSelectWorkspace={handleSelectWorkspace}
+        onSyncNow={handleSyncNow}
         onSelectMic={(id) => {
           setSelectedMicId(id);
           void backend.setMicrophone(id).catch((err) => setSettingsError(extractErrorMessage(err)));

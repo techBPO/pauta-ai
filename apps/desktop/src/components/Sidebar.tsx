@@ -1,5 +1,5 @@
 import type { SttProvider } from "@pauta/shared";
-import { AlertTriangle, Check, Plus, Search, Settings, X } from "lucide-react";
+import { AlertTriangle, Building2, Check, Eye, Plus, Search, Settings, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { MeetingDto, ModelInfo } from "../lib/backend.ts";
 import { formatDurationMs, formatMeetingDate, formatStatusLabel } from "../lib/format.ts";
@@ -13,6 +13,7 @@ interface SidebarProps {
   model: ModelInfo;
   sttProvider: SttProvider;
   codexConnected: boolean;
+  activeWorkspaceName?: string | null;
   onNewMeeting: () => void;
   onSelectMeeting: (id: string) => void;
   onOpenSettings: () => void;
@@ -26,6 +27,7 @@ export function Sidebar({
   model,
   sttProvider,
   codexConnected,
+  activeWorkspaceName = null,
   onNewMeeting,
   onSelectMeeting,
   onOpenSettings,
@@ -48,7 +50,85 @@ export function Sidebar({
     );
   }, [meetings, normalizedQuery]);
 
+  const ownMeetings = useMemo(
+    () => filteredMeetings.filter((m) => !m.remoteReadonly),
+    [filteredMeetings],
+  );
+  const sharedMeetings = useMemo(
+    () => filteredMeetings.filter((m) => Boolean(m.remoteReadonly)),
+    [filteredMeetings],
+  );
+
   const sttSummary = sttProvider === "deepgram" ? "Nuvem" : `Whisper ${model.name}`;
+
+  const renderMeetingItem = (meeting: MeetingDto) => {
+    const selected = meeting.id === selectedMeetingId;
+    const isLive = meeting.id === activeMeetingId;
+    const label = formatStatusLabel(meeting.status, meeting.interrupted);
+    return (
+      <li key={meeting.id}>
+        <button
+          type="button"
+          onClick={() => onSelectMeeting(meeting.id)}
+          className={`relative w-full cursor-pointer rounded-[10px] px-2.5 py-2.5 text-left transition-[background-color,box-shadow] duration-150 ${
+            selected
+              ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+              : "text-[var(--text-primary)] hover:bg-[var(--bg-canvas)]"
+          }`}
+        >
+          {selected && (
+            <span
+              aria-hidden="true"
+              className="absolute inset-y-2 left-0 w-[3px] rounded-r-full bg-[var(--action-primary)]"
+            />
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[13px] font-medium">
+              {meeting.title.trim() || "Reunião sem título"}
+            </span>
+            {isLive && (
+              <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--danger)] animate-rec-pulse" />
+            )}
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+            <span className="truncate">{formatMeetingDate(meeting.startedAt)}</span>
+            <span className="font-mono-tabular shrink-0">
+              {formatDurationMs(meeting.durationMs)}
+            </span>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                meeting.status === "recording"
+                  ? "bg-[var(--danger-tint)] text-[var(--danger)]"
+                  : meeting.status === "paused"
+                    ? "bg-[var(--warning-tint)] text-[var(--warning)]"
+                    : meeting.status === "ready"
+                      ? "bg-[var(--success-tint)] text-[var(--success)]"
+                      : meeting.status === "failed"
+                        ? "bg-[var(--danger-tint)] text-[var(--danger)]"
+                        : "bg-[var(--bg-canvas)] text-[var(--text-secondary)]"
+              }`}
+            >
+              {label}
+            </span>
+            {meeting.remoteReadonly && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                <Eye className="h-2.5 w-2.5" />
+                Somente leitura
+              </span>
+            )}
+            {meeting.gapCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--warning-tint)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warning)]">
+                <AlertTriangle className="h-2.5 w-2.5" />
+                {meeting.gapCount}
+              </span>
+            )}
+          </div>
+        </button>
+      </li>
+    );
+  };
 
   return (
     <aside className="flex h-full w-[264px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
@@ -97,81 +177,38 @@ export function Sidebar({
 
       <div className="flex-1 overflow-y-auto px-2 pb-3">
         <div className="px-2 pb-1.5 text-[11px] font-semibold tracking-[0.05em] text-[var(--text-muted)] uppercase">
-          Reuniões
+          {sharedMeetings.length > 0 ? "Minhas reuniões" : "Reuniões"}
         </div>
         {meetings.length === 0 ? (
           <p className="px-2 py-3 text-xs text-[var(--text-muted)]">Nenhuma reunião salva ainda.</p>
         ) : filteredMeetings.length === 0 ? (
           <p className="px-2 py-3 text-xs text-[var(--text-muted)]">Nenhuma reunião encontrada.</p>
         ) : (
-          <ul className="space-y-1">
-            {filteredMeetings.map((meeting) => {
-              const selected = meeting.id === selectedMeetingId;
-              const isLive = meeting.id === activeMeetingId;
-              const label = formatStatusLabel(meeting.status, meeting.interrupted);
-              return (
-                <li key={meeting.id}>
-                  <button
-                    type="button"
-                    onClick={() => onSelectMeeting(meeting.id)}
-                    className={`relative w-full cursor-pointer rounded-[10px] px-2.5 py-2.5 text-left transition-[background-color,box-shadow] duration-150 ${
-                      selected
-                        ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
-                        : "text-[var(--text-primary)] hover:bg-[var(--bg-canvas)]"
-                    }`}
-                  >
-                    {selected && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute inset-y-2 left-0 w-[3px] rounded-r-full bg-[var(--action-primary)]"
-                      />
-                    )}
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[13px] font-medium">
-                        {meeting.title.trim() || "Reunião sem título"}
-                      </span>
-                      {isLive && (
-                        <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--danger)] animate-rec-pulse" />
-                      )}
-                    </div>
-                    <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                      <span className="truncate">{formatMeetingDate(meeting.startedAt)}</span>
-                      <span className="font-mono-tabular shrink-0">
-                        {formatDurationMs(meeting.durationMs)}
-                      </span>
-                    </div>
-                    <div className="mt-1.5 flex items-center gap-1.5">
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                          meeting.status === "recording"
-                            ? "bg-[var(--danger-tint)] text-[var(--danger)]"
-                            : meeting.status === "paused"
-                              ? "bg-[var(--warning-tint)] text-[var(--warning)]"
-                              : meeting.status === "ready"
-                                ? "bg-[var(--success-tint)] text-[var(--success)]"
-                                : meeting.status === "failed"
-                                  ? "bg-[var(--danger-tint)] text-[var(--danger)]"
-                                  : "bg-[var(--bg-canvas)] text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        {label}
-                      </span>
-                      {meeting.gapCount > 0 && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--warning-tint)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warning)]">
-                          <AlertTriangle className="h-2.5 w-2.5" />
-                          {meeting.gapCount}
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+          <>
+            {ownMeetings.length > 0 && (
+              <ul className="space-y-1">{ownMeetings.map(renderMeetingItem)}</ul>
+            )}
+            {sharedMeetings.length > 0 && (
+              <div className={ownMeetings.length > 0 ? "mt-4" : ""}>
+                <div className="px-2 pb-1.5 text-[11px] font-semibold tracking-[0.05em] text-[var(--text-muted)] uppercase">
+                  Compartilhadas comigo
+                </div>
+                <ul className="space-y-1">{sharedMeetings.map(renderMeetingItem)}</ul>
+              </div>
+            )}
+          </>
         )}
       </div>
 
       <div className="border-t border-[var(--border-subtle)] px-3 py-2.5">
+        {activeWorkspaceName && (
+          <div className="mb-1.5 flex items-center gap-1.5 px-2.5 text-[11px] text-[var(--text-muted)]">
+            <Building2 className="h-3 w-3 shrink-0" />
+            <span className="truncate font-medium text-[var(--text-secondary)]">
+              {activeWorkspaceName}
+            </span>
+          </div>
+        )}
         <button
           type="button"
           onClick={onOpenSettings}

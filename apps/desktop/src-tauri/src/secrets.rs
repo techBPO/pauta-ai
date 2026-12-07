@@ -96,6 +96,33 @@ impl Drop for CodexCredentials {
     }
 }
 
+/// Sessão autenticada da conta Pauta (Spec 005 — R4.1, INV-12).
+/// Completamente isolada dos slots do Deepgram e do Codex; `Debug` oculta segredos
+/// e `Drop` zera os buffers de token em memória.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PautaSessionCredentials {
+    pub api_base_url: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at_ms: u64,
+    pub user_id: String,
+    pub user_email: String,
+    pub user_name: String,
+}
+
+impl std::fmt::Debug for PautaSessionCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PautaSessionCredentials(***)")
+    }
+}
+
+impl Drop for PautaSessionCredentials {
+    fn drop(&mut self) {
+        zero_string(&mut self.access_token);
+        zero_string(&mut self.refresh_token);
+    }
+}
+
 /// Contrato do cofre de credenciais.
 pub trait SecretStore: Send + Sync {
     fn set_deepgram_api_key(&self, raw: &str) -> Result<(), SecretError>;
@@ -108,6 +135,10 @@ pub trait SecretStore: Send + Sync {
     fn set_codex_credentials(&self, creds: &CodexCredentials) -> Result<(), SecretError>;
     fn get_codex_credentials(&self) -> Result<Option<CodexCredentials>, SecretError>;
     fn delete_codex_credentials(&self) -> Result<(), SecretError>;
+
+    fn set_pauta_session(&self, creds: &PautaSessionCredentials) -> Result<(), SecretError>;
+    fn get_pauta_session(&self) -> Result<Option<PautaSessionCredentials>, SecretError>;
+    fn delete_pauta_session(&self) -> Result<(), SecretError>;
 }
 
 /// Cofre em memória (testes automatizados e ambientes sem cofre nativo).
@@ -115,6 +146,7 @@ pub trait SecretStore: Send + Sync {
 pub struct MemorySecretStore {
     deepgram: Mutex<Option<ApiKey>>,
     codex: Mutex<Option<CodexCredentials>>,
+    pauta_session: Mutex<Option<PautaSessionCredentials>>,
 }
 
 impl MemorySecretStore {
@@ -161,6 +193,38 @@ impl SecretStore for MemorySecretStore {
         *guard = None;
         Ok(())
     }
+
+    fn set_pauta_session(&self, creds: &PautaSessionCredentials) -> Result<(), SecretError> {
+        if creds.access_token.trim().is_empty()
+            || creds.refresh_token.trim().is_empty()
+            || creds.api_base_url.trim().is_empty()
+        {
+            return Err(SecretError::InvalidSecret);
+        }
+        let mut guard = self
+            .pauta_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(creds.clone());
+        Ok(())
+    }
+
+    fn get_pauta_session(&self) -> Result<Option<PautaSessionCredentials>, SecretError> {
+        let guard = self
+            .pauta_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(guard.clone())
+    }
+
+    fn delete_pauta_session(&self) -> Result<(), SecretError> {
+        let mut guard = self
+            .pauta_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        Ok(())
+    }
 }
 
 /// Cofre nativo do Windows (Windows Credential Manager / DPAPI).
@@ -168,6 +232,7 @@ impl SecretStore for MemorySecretStore {
 pub struct WindowsCredentialStore {
     target_name: String,
     codex: ChunkedSlotStore<WinCredBlobBackend>,
+    pauta_session: ChunkedSlotStore<WinCredBlobBackend>,
 }
 
 #[cfg(windows)]
@@ -251,6 +316,10 @@ impl<B: BlobBackend> ChunkedSlotStore<B> {
         if creds.access_token.trim().is_empty() {
             return Err(SecretError::InvalidSecret);
         }
+        self.set_json(creds)
+    }
+
+    pub fn set_json<T: Serialize>(&self, value: &T) -> Result<(), SecretError> {
         let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
         let mut prev_header = Self::read_string_locked(&backend, &self.base_target)?;
         let active_slot = prev_header
@@ -262,7 +331,7 @@ impl<B: BlobBackend> ChunkedSlotStore<B> {
             _ => 0,
         };
 
-        let mut json = serde_json::to_string(creds).map_err(|_| SecretError::InvalidSecret)?;
+        let mut json = serde_json::to_string(value).map_err(|_| SecretError::InvalidSecret)?;
         let write_res = match split_credential_chunks(json.as_bytes()) {
             Err(err) => Err(err),
             Ok(chunks) => {
@@ -342,6 +411,10 @@ impl<B: BlobBackend> ChunkedSlotStore<B> {
     }
 
     pub fn get(&self) -> Result<Option<CodexCredentials>, SecretError> {
+        self.get_json()
+    }
+
+    pub fn get_json<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>, SecretError> {
         let backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut header) = Self::read_string_locked(&backend, &self.base_target)? else {
             return Ok(None);
@@ -367,7 +440,7 @@ impl<B: BlobBackend> ChunkedSlotStore<B> {
                 }
             }
             let res = match read_res {
-                Ok(true) => serde_json::from_slice::<CodexCredentials>(&combined)
+                Ok(true) => serde_json::from_slice::<T>(&combined)
                     .map(Some)
                     .map_err(|_| SecretError::VaultUnavailable),
                 Ok(false) => Ok(None),
@@ -398,7 +471,7 @@ impl<B: BlobBackend> ChunkedSlotStore<B> {
                 }
             }
             let res = match read_res {
-                Ok(true) => serde_json::from_slice::<CodexCredentials>(&combined)
+                Ok(true) => serde_json::from_slice::<T>(&combined)
                     .map(Some)
                     .map_err(|_| SecretError::VaultUnavailable),
                 Ok(false) => Ok(None),
@@ -407,7 +480,7 @@ impl<B: BlobBackend> ChunkedSlotStore<B> {
             zero_bytes(&mut combined);
             res
         } else {
-            serde_json::from_str::<CodexCredentials>(&header)
+            serde_json::from_str::<T>(&header)
                 .map(Some)
                 .map_err(|_| SecretError::VaultUnavailable)
         };
@@ -459,12 +532,14 @@ impl<B: BlobBackend> ChunkedSlotStore<B> {
 }
 
 #[cfg(windows)]
-struct WinCredBlobBackend;
+struct WinCredBlobBackend {
+    user_name: &'static str,
+}
 
 #[cfg(windows)]
 impl BlobBackend for WinCredBlobBackend {
     fn write_blob(&mut self, target_name: &str, bytes: &[u8]) -> Result<(), SecretError> {
-        WindowsCredentialStore::write_blob(target_name, "pauta-codex", bytes)
+        WindowsCredentialStore::write_blob(target_name, self.user_name, bytes)
     }
 
     fn read_bytes(&self, target_name: &str) -> Result<Option<Vec<u8>>, SecretError> {
@@ -481,7 +556,18 @@ impl WindowsCredentialStore {
     pub fn new(target_name: impl Into<String>) -> Self {
         Self {
             target_name: target_name.into(),
-            codex: ChunkedSlotStore::new("Pauta/codex_oauth_credentials", WinCredBlobBackend),
+            codex: ChunkedSlotStore::new(
+                "Pauta/codex_oauth_credentials",
+                WinCredBlobBackend {
+                    user_name: "pauta-codex",
+                },
+            ),
+            pauta_session: ChunkedSlotStore::new(
+                "Pauta/account_session",
+                WinCredBlobBackend {
+                    user_name: "pauta-account",
+                },
+            ),
         }
     }
 
@@ -621,6 +707,24 @@ impl SecretStore for WindowsCredentialStore {
     fn delete_codex_credentials(&self) -> Result<(), SecretError> {
         self.codex.delete()
     }
+
+    fn set_pauta_session(&self, creds: &PautaSessionCredentials) -> Result<(), SecretError> {
+        if creds.access_token.trim().is_empty()
+            || creds.refresh_token.trim().is_empty()
+            || creds.api_base_url.trim().is_empty()
+        {
+            return Err(SecretError::InvalidSecret);
+        }
+        self.pauta_session.set_json(creds)
+    }
+
+    fn get_pauta_session(&self) -> Result<Option<PautaSessionCredentials>, SecretError> {
+        self.pauta_session.get_json()
+    }
+
+    fn delete_pauta_session(&self) -> Result<(), SecretError> {
+        self.pauta_session.delete()
+    }
 }
 
 #[cfg(test)]
@@ -688,5 +792,36 @@ mod tests {
 
         store.delete_codex_credentials().expect("del codex");
         assert_eq!(store.get_codex_credentials().expect("get codex"), None);
+
+        // Slot dedicado da conta Pauta é totalmente isolado de Deepgram e Codex (R4.1, INV-12).
+        store.set_deepgram_api_key("dg_isolated_key").expect("dg");
+        store.set_codex_credentials(&creds).expect("codex");
+        let pauta = PautaSessionCredentials {
+            api_base_url: "http://127.0.0.1:3001".into(),
+            access_token: "pauta_jwt_super_secret".into(),
+            refresh_token: "pauta_refresh_super_secret".into(),
+            expires_at_ms: 9_999_999_999_000,
+            user_id: "00000000-0000-7000-8000-000000000010".into(),
+            user_email: "dev@example.com".into(),
+            user_name: "Dev".into(),
+        };
+        assert_eq!(format!("{pauta:?}"), "PautaSessionCredentials(***)");
+        assert!(!format!("{pauta:?}").contains("pauta_jwt_super_secret"));
+        assert!(!format!("{pauta:?}").contains("pauta_refresh_super_secret"));
+
+        store.set_pauta_session(&pauta).expect("set pauta");
+        assert_eq!(
+            store
+                .get_pauta_session()
+                .expect("get pauta")
+                .expect("some")
+                .user_email,
+            "dev@example.com"
+        );
+        store.delete_pauta_session().expect("del pauta");
+        assert_eq!(store.get_pauta_session().expect("get pauta"), None);
+        // Deepgram e Codex permanecem intocados!
+        assert!(store.has_deepgram_api_key().expect("dg still present"));
+        assert!(store.get_codex_credentials().expect("codex still present").is_some());
     }
 }

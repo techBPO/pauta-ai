@@ -5,16 +5,72 @@ import type {
   Meeting,
   MeetingFailureStage,
   MeetingStatus,
+  MeetingVisibility,
   SttProvider,
   TranscriptSegment,
+  WorkspaceRole,
 } from "@pauta/shared";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+export type { MeetingVisibility, WorkspaceRole };
 export type TranscriptionMode = "live" | "post_meeting";
 export type ModelStatus = "not_installed" | "unverified" | "ready";
 export type SummaryTemplateKind = "technical" | "commercial" | "management" | "custom";
 export type ActionItemStatus = "pending_review" | "confirmed" | "dismissed";
+
+export interface PautaAccountStatus {
+  connected: boolean;
+  sessionExpired: boolean;
+  apiBaseUrl: string | null;
+  userId: string | null;
+  userEmail: string | null;
+  userName: string | null;
+  activeWorkspaceId: string | null;
+  activeWorkspaceName: string | null;
+  activeWorkspaceRole: WorkspaceRole | null;
+  pendingSyncCount: number;
+  lastSyncedAt: string | null;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  role: WorkspaceRole;
+}
+
+export interface WorkspaceMember {
+  userId: string;
+  email: string;
+  name: string;
+  role: WorkspaceRole;
+}
+
+export interface AuthResult {
+  userId: string;
+  userEmail: string;
+  userName: string;
+  apiBaseUrl: string;
+  workspaces: WorkspaceSummary[];
+}
+
+export interface SharingUpdateResult {
+  visibility: MeetingVisibility;
+  sharedWithUserIds: string[];
+  syncRevision: number;
+}
+
+export interface SyncReport {
+  connected: boolean;
+  pushedMeetings: number;
+  deletedRemote: number;
+  pulledReadonly: number;
+  purgedRevoked: number;
+  purgedDeleted: number;
+  conflicts: number;
+  pendingRemaining: number;
+}
 
 export interface SummaryTemplate {
   id: string;
@@ -78,6 +134,7 @@ export interface AppStatus {
   codexAccountLabel: string | null;
   model: ModelInfo;
   activeMeetingId: string | null;
+  account?: PautaAccountStatus;
 }
 
 export interface AudioDevice {
@@ -107,6 +164,13 @@ export interface MeetingDto extends Meeting {
   mode: TranscriptionMode;
   interrupted: boolean;
   segmentCount: number;
+  workspaceId?: string | null;
+  visibility?: MeetingVisibility;
+  ownerId?: string | null;
+  syncRevision?: number;
+  syncedAt?: string | null;
+  remoteReadonly?: boolean;
+  syncConflict?: string | null;
 }
 
 export interface MeetingDetailDto {
@@ -195,6 +259,30 @@ export interface DesktopBackend {
   renameMeeting(id: string, title: string): Promise<MeetingDto>;
   deleteMeeting(id: string): Promise<boolean>;
   focusMain(): Promise<void>;
+  pautaGetAccountStatus?(): Promise<PautaAccountStatus>;
+  pautaRegister?(
+    apiBaseUrl: string,
+    name: string,
+    email: string,
+    password: string,
+  ): Promise<AuthResult>;
+  pautaLogin?(apiBaseUrl: string, email: string, password: string): Promise<AuthResult>;
+  pautaLogout?(): Promise<void>;
+  pautaListWorkspaces?(): Promise<WorkspaceSummary[]>;
+  pautaCreateWorkspace?(name: string, slug: string): Promise<WorkspaceSummary>;
+  pautaSelectWorkspace?(workspaceId: string | null): Promise<WorkspaceSummary | null>;
+  pautaListWorkspaceMembers?(workspaceId: string): Promise<WorkspaceMember[]>;
+  pautaAddWorkspaceMember?(
+    workspaceId: string,
+    email: string,
+    role: WorkspaceRole,
+  ): Promise<WorkspaceMember>;
+  pautaSyncNow?(): Promise<SyncReport>;
+  pautaUpdateMeetingSharing?(
+    meetingId: string,
+    visibility: MeetingVisibility,
+    sharedWithUserIds: string[],
+  ): Promise<SharingUpdateResult>;
   onMeetingStatus(cb: (meeting: MeetingDto) => void): Promise<UnlistenFn>;
   onCaptureGap(cb: (payload: GapEventPayload) => void): Promise<UnlistenFn>;
   onCaptureLevel(cb: (payload: LevelEventPayload) => void): Promise<UnlistenFn>;
@@ -274,6 +362,28 @@ export function createTauriBackend(): DesktopBackend {
     renameMeeting: (id, title) => invoke<MeetingDto>("rename_meeting", { id, title }),
     deleteMeeting: (id) => invoke<boolean>("delete_meeting", { id }),
     focusMain: () => invoke<void>("focus_main"),
+    pautaGetAccountStatus: () => invoke<PautaAccountStatus>("pauta_get_account_status"),
+    pautaRegister: (apiBaseUrl, name, email, password) =>
+      invoke<AuthResult>("pauta_register", { apiBaseUrl, name, email, password }),
+    pautaLogin: (apiBaseUrl, email, password) =>
+      invoke<AuthResult>("pauta_login", { apiBaseUrl, email, password }),
+    pautaLogout: () => invoke<void>("pauta_logout"),
+    pautaListWorkspaces: () => invoke<WorkspaceSummary[]>("pauta_list_workspaces"),
+    pautaCreateWorkspace: (name, slug) =>
+      invoke<WorkspaceSummary>("pauta_create_workspace", { name, slug }),
+    pautaSelectWorkspace: (workspaceId) =>
+      invoke<WorkspaceSummary | null>("pauta_select_workspace", { workspaceId }),
+    pautaListWorkspaceMembers: (workspaceId) =>
+      invoke<WorkspaceMember[]>("pauta_list_workspace_members", { workspaceId }),
+    pautaAddWorkspaceMember: (workspaceId, email, role) =>
+      invoke<WorkspaceMember>("pauta_add_workspace_member", { workspaceId, email, role }),
+    pautaSyncNow: () => invoke<SyncReport>("pauta_sync_now"),
+    pautaUpdateMeetingSharing: (meetingId, visibility, sharedWithUserIds) =>
+      invoke<SharingUpdateResult>("pauta_update_meeting_sharing", {
+        meetingId,
+        visibility,
+        sharedWithUserIds,
+      }),
     onMeetingStatus: (cb) => listen<MeetingDto>("meeting://status", (e) => cb(e.payload)),
     onCaptureGap: (cb) => listen<GapEventPayload>("capture://gap", (e) => cb(e.payload)),
     onCaptureLevel: (cb) => listen<LevelEventPayload>("capture://level", (e) => cb(e.payload)),

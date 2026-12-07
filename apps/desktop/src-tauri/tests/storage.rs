@@ -328,7 +328,7 @@ fn configuracoes_do_app() {
 #[test]
 fn migration_v2_persiste_provedor_duracao_faturavel_speaker_e_network_drop() {
     let mut s = Storage::open_in_memory().unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), 4);
 
     let local = s.create_meeting("Local", TranscriptionMode::Live).unwrap();
     assert_eq!(local.stt_provider, SttProvider::LocalWhisper);
@@ -421,9 +421,9 @@ fn migracao_de_banco_v1_preserva_dados_e_integridade_fk() {
         .unwrap();
     }
 
-    // Abre com Storage (dispara migration v1 -> v2 -> v3).
+    // Abre com Storage (dispara migration v1 -> v2 -> v3 -> v4).
     let mut s = Storage::open(&db_path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), 4);
 
     let detail = s.meeting_detail("m-v1").unwrap().unwrap();
     assert_eq!(detail.meeting.title, "Legado 002");
@@ -468,7 +468,7 @@ fn migration_v3_persiste_notas_templates_resumos_revisao_e_exclui_em_cascata() {
     };
 
     let mut s = Storage::open_in_memory().unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), 4);
 
     // Templates padrão são semeados na v3
     let tpls = s.list_summary_templates().unwrap();

@@ -9,11 +9,12 @@
 //! - Excluir remove a reunião, os segmentos e as lacunas (cascata) com
 //!   `secure_delete`, para o texto apagado não sobrar nas páginas livres do arquivo.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ai::{
     ActionItemStatus, MeetingSummaryOutput, SummaryActionItem, SummaryDecision, SummaryTemplate,
@@ -29,6 +30,8 @@ use crate::stt::{SttProvider, TranscriptSegment};
 pub enum StorageError {
     #[error("reunião não encontrada")]
     NotFound,
+    #[error("reunião compartilhada em modo somente leitura")]
+    ReadOnly,
     #[error("segmento com início depois do fim")]
     InvalidSegment,
     #[error(transparent)]
@@ -43,6 +46,7 @@ impl StorageError {
     pub fn code(&self) -> &'static str {
         match self {
             StorageError::NotFound => "not_found",
+            StorageError::ReadOnly => "readonly_meeting",
             StorageError::InvalidSegment => "invalid_segment",
             StorageError::InvalidTransition(_) => "invalid_transition",
             StorageError::Corrupt => "corrupt",
@@ -52,6 +56,91 @@ impl StorageError {
 }
 
 type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingVisibility {
+    Private,
+    Shared,
+    Workspace,
+}
+
+impl MeetingVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MeetingVisibility::Private => "private",
+            MeetingVisibility::Shared => "shared",
+            MeetingVisibility::Workspace => "workspace",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "private" => Some(MeetingVisibility::Private),
+            "shared" => Some(MeetingVisibility::Shared),
+            "workspace" => Some(MeetingVisibility::Workspace),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncOperation {
+    UpsertMeeting,
+    DeleteMeeting,
+}
+
+impl SyncOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncOperation::UpsertMeeting => "upsert_meeting",
+            SyncOperation::DeleteMeeting => "delete_meeting",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "upsert_meeting" => Some(SyncOperation::UpsertMeeting),
+            "delete_meeting" => Some(SyncOperation::DeleteMeeting),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncQueueItem {
+    pub id: i64,
+    pub meeting_id: String,
+    pub operation: SyncOperation,
+    pub attempts: u64,
+    pub last_error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMeetingSnapshot {
+    pub id: String,
+    pub workspace_id: String,
+    pub owner_id: String,
+    pub title: String,
+    pub visibility: MeetingVisibility,
+    pub stt_provider: SttProvider,
+    pub status: MeetingStatus,
+    pub failed_stage: Option<FailureStage>,
+    pub started_at_ms: u64,
+    pub ended_at_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub billable_duration_ms: u64,
+    pub interrupted: bool,
+    pub sync_revision: u64,
+    pub segments: Vec<TranscriptSegment>,
+    pub gaps: Vec<CaptureGap>,
+    pub note: Option<(String, u64)>,
+    pub latest_summary: Option<(SummaryVersion, u64)>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meeting {
@@ -69,6 +158,13 @@ pub struct Meeting {
     pub interrupted: bool,
     pub gap_count: u64,
     pub segment_count: u64,
+    pub workspace_id: Option<String>,
+    pub visibility: MeetingVisibility,
+    pub owner_id: Option<String>,
+    pub sync_revision: u64,
+    pub synced_at_ms: Option<u64>,
+    pub remote_readonly: bool,
+    pub sync_conflict: Option<String>,
 }
 
 /// Formato enviado à UI (`Meeting` de `@pauta/shared` mais os extras do desktop).
@@ -88,6 +184,13 @@ pub struct MeetingDto {
     pub interrupted: bool,
     pub gap_count: u64,
     pub segment_count: u64,
+    pub workspace_id: Option<String>,
+    pub visibility: MeetingVisibility,
+    pub owner_id: Option<String>,
+    pub sync_revision: u64,
+    pub synced_at: Option<String>,
+    pub remote_readonly: bool,
+    pub sync_conflict: Option<String>,
 }
 
 impl From<&Meeting> for MeetingDto {
@@ -106,6 +209,13 @@ impl From<&Meeting> for MeetingDto {
             interrupted: m.interrupted,
             gap_count: m.gap_count,
             segment_count: m.segment_count,
+            workspace_id: m.workspace_id.clone(),
+            visibility: m.visibility,
+            owner_id: m.owner_id.clone(),
+            sync_revision: m.sync_revision,
+            synced_at: m.synced_at_ms.map(iso8601_utc),
+            remote_readonly: m.remote_readonly,
+            sync_conflict: m.sync_conflict.clone(),
         }
     }
 }
@@ -171,6 +281,53 @@ pub fn iso8601_utc(ms: u64) -> String {
         rem % 60,
         ms % 1000
     )
+}
+
+/// Converte ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SS(.sss)?Z`) para milissegundos Unix.
+pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = s.split_once('T')?;
+    let mut d_it = date_part.split('-');
+    let y: i64 = d_it.next()?.parse().ok()?;
+    let m: i64 = d_it.next()?.parse().ok()?;
+    let d: i64 = d_it.next()?.parse().ok()?;
+    if d_it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time_part, None),
+    };
+    let mut t_it = hms.split(':');
+    let hh: u64 = t_it.next()?.parse().ok()?;
+    let mm: u64 = t_it.next()?.parse().ok()?;
+    let ss: u64 = t_it.next()?.parse().ok()?;
+    if t_it.next().is_some() || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let ms: u64 = match frac {
+        None => 0,
+        Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+            let mut digits = f.chars().take(3).collect::<String>();
+            while digits.len() < 3 {
+                digits.push('0');
+            }
+            digits.parse().ok()?
+        }
+        Some(_) => return None,
+    };
+    // Algoritmo days_from_civil (Howard Hinnant).
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let total_secs = (days as u64).checked_mul(86_400)? + hh * 3_600 + mm * 60 + ss;
+    total_secs.checked_mul(1_000)?.checked_add(ms)
 }
 
 /// Cada item é uma migration; a posição + 1 é a versão. Nunca editar uma já publicada.
@@ -314,18 +471,44 @@ CREATE TABLE summary_action_items (
 );
 CREATE INDEX summary_action_items_version ON summary_action_items (version_id);
 "#,
+    r#"
+ALTER TABLE meetings ADD COLUMN workspace_id TEXT;
+ALTER TABLE meetings ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'
+    CHECK (visibility IN ('private','shared','workspace'));
+ALTER TABLE meetings ADD COLUMN owner_id TEXT;
+ALTER TABLE meetings ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 0 CHECK (sync_revision >= 0);
+ALTER TABLE meetings ADD COLUMN synced_at_ms INTEGER;
+ALTER TABLE meetings ADD COLUMN remote_readonly INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE meetings ADD COLUMN sync_conflict TEXT;
+
+ALTER TABLE meeting_notes ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 0 CHECK (sync_revision >= 0);
+ALTER TABLE summary_versions ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 0 CHECK (sync_revision >= 0);
+
+CREATE TABLE sync_queue (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id    TEXT NOT NULL,
+    operation     TEXT NOT NULL CHECK (operation IN ('upsert_meeting','delete_meeting')),
+    attempts      INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error    TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX sync_queue_meeting ON sync_queue (meeting_id, id ASC);
+"#,
 ];
 
 const MEETING_COLUMNS: &str = "m.id, m.title, m.status, m.failed_stage, m.mode, m.stt_provider, m.billable_duration_ms, \
      m.started_at_ms, m.ended_at_ms, m.duration_ms, m.interrupted, \
      (SELECT COUNT(*) FROM capture_gaps g WHERE g.meeting_id = m.id), \
-     (SELECT COUNT(*) FROM transcript_segments s WHERE s.meeting_id = m.id)";
+     (SELECT COUNT(*) FROM transcript_segments s WHERE s.meeting_id = m.id), \
+     m.workspace_id, m.visibility, m.owner_id, m.sync_revision, m.synced_at_ms, m.remote_readonly, m.sync_conflict";
 
 fn meeting_from_row(r: &Row<'_>) -> rusqlite::Result<std::result::Result<Meeting, StorageError>> {
     let status: String = r.get(2)?;
     let stage: Option<String> = r.get(3)?;
     let mode: String = r.get(4)?;
     let provider: String = r.get(5)?;
+    let visibility: String = r.get(14)?;
     let parsed = (|| {
         Some(Meeting {
             id: r.get(0).ok()?,
@@ -344,6 +527,13 @@ fn meeting_from_row(r: &Row<'_>) -> rusqlite::Result<std::result::Result<Meeting
             interrupted: r.get::<_, i64>(10).ok()? != 0,
             gap_count: r.get::<_, i64>(11).ok()? as u64,
             segment_count: r.get::<_, i64>(12).ok()? as u64,
+            workspace_id: r.get(13).ok()?,
+            visibility: MeetingVisibility::parse(&visibility)?,
+            owner_id: r.get(15).ok()?,
+            sync_revision: r.get::<_, i64>(16).ok()? as u64,
+            synced_at_ms: r.get::<_, Option<i64>>(17).ok()?.map(|v| v as u64),
+            remote_readonly: r.get::<_, i64>(18).ok()? != 0,
+            sync_conflict: r.get(19).ok()?,
         })
     })();
     Ok(parsed.ok_or(StorageError::Corrupt))
@@ -524,15 +714,17 @@ impl Storage {
     }
 
     pub fn rename_meeting(&mut self, id: &str, title: &str) -> Result<()> {
-        let n = self.conn.execute(
+        let Some(existing) = self.meeting(id)? else {
+            return Err(StorageError::NotFound);
+        };
+        if existing.remote_readonly {
+            return Err(StorageError::ReadOnly);
+        }
+        self.conn.execute(
             "UPDATE meetings SET title = ?2, updated_at_ms = ?3 WHERE id = ?1",
             params![id, title.trim(), now_ms() as i64],
         )?;
-        if n == 0 {
-            Err(StorageError::NotFound)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     pub fn set_duration(&mut self, id: &str, duration_ms: u64) -> Result<()> {
@@ -612,7 +804,7 @@ impl Storage {
     pub fn recover_interrupted(&mut self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM meetings WHERE status IN ('recording','paused','finalizing','processing') ORDER BY started_at_ms")?;
+            .prepare("SELECT id FROM meetings WHERE remote_readonly = 0 AND status IN ('recording','paused','finalizing','processing') ORDER BY started_at_ms")?;
         let ids: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -633,6 +825,34 @@ impl Storage {
 
     /// Exclusão permanente (R3.5, INV-11). Devolve `false` se a reunião não existia.
     pub fn delete_meeting(&mut self, id: &str) -> Result<bool> {
+        self.delete_meeting_internal(id, false, true)
+    }
+
+    /// Exclusão iniciada pelo usuário: bloqueia reuniões `remote_readonly` e, quando
+    /// `enqueue_remote_delete` está ativo para uma reunião sincronizada, remove atomicamente
+    /// qualquer `upsert_meeting` pendente e enfileira `delete_meeting` (R4.2, INV-11).
+    pub fn delete_user_meeting(&mut self, id: &str, enqueue_remote_delete: bool) -> Result<bool> {
+        self.delete_meeting_internal(id, enqueue_remote_delete, false)
+    }
+
+    fn delete_meeting_internal(
+        &mut self,
+        id: &str,
+        enqueue_remote_delete: bool,
+        allow_readonly: bool,
+    ) -> Result<bool> {
+        let existing = self.meeting(id)?;
+        let Some(m) = existing else {
+            return Ok(false);
+        };
+        if m.remote_readonly && !allow_readonly {
+            return Err(StorageError::ReadOnly);
+        }
+        let should_queue_delete = enqueue_remote_delete
+            && !m.remote_readonly
+            && (m.synced_at_ms.is_some() || m.workspace_id.is_some());
+
+        let now = now_ms() as i64;
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM summary_action_items WHERE meeting_id = ?1",
@@ -647,6 +867,25 @@ impl Storage {
         )?;
         tx.execute("DELETE FROM capture_gaps WHERE meeting_id = ?1", [id])?;
         let n = tx.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
+        // Anti-ressurreição (R4.2): excluir remove atomicamente qualquer upsert pendente.
+        tx.execute(
+            "DELETE FROM sync_queue WHERE meeting_id = ?1 AND operation = 'upsert_meeting'",
+            [id],
+        )?;
+        if should_queue_delete {
+            let already_queued: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sync_queue WHERE meeting_id = ?1 AND operation = 'delete_meeting'",
+                [id],
+                |r| r.get(0),
+            )?;
+            if already_queued == 0 {
+                tx.execute(
+                    "INSERT INTO sync_queue (meeting_id, operation, attempts, created_at_ms, updated_at_ms) \
+                     VALUES (?1, 'delete_meeting', 0, ?2, ?2)",
+                    params![id, now],
+                )?;
+            }
+        }
         tx.commit()?;
         // Leva o conteúdo apagado do WAL para o arquivo principal (já zerado pelo
         // secure_delete) e esvazia o WAL.
@@ -702,8 +941,11 @@ impl Storage {
     }
 
     pub fn save_meeting_notes(&mut self, meeting_id: &str, content: &str) -> Result<()> {
-        if self.meeting(meeting_id)?.is_none() {
+        let Some(m) = self.meeting(meeting_id)? else {
             return Err(StorageError::NotFound);
+        };
+        if m.remote_readonly {
+            return Err(StorageError::ReadOnly);
         }
         self.conn.execute(
             "INSERT INTO meeting_notes (meeting_id, content, updated_at_ms) VALUES (?1, ?2, ?3) \
@@ -967,27 +1209,496 @@ impl Storage {
         {
             return Err(StorageError::InvalidSegment);
         }
+        let owner_meeting: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT meeting_id FROM summary_action_items WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(meeting_id) = owner_meeting else {
+            return Err(StorageError::NotFound);
+        };
+        if self
+            .meeting(&meeting_id)?
+            .is_some_and(|m| m.remote_readonly)
+        {
+            return Err(StorageError::ReadOnly);
+        }
         let clean_assignee = assignee.map(str::trim).filter(|s| !s.is_empty());
-        let n = self.conn.execute(
+        self.conn.execute(
             "UPDATE summary_action_items SET title = ?2, assignee = ?3, due_date = ?4, status = ?5 WHERE id = ?1",
             params![id, title.trim(), clean_assignee, due_date, status.as_str()],
         )?;
-        if n == 0 {
-            Err(StorageError::NotFound)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     pub fn update_decision_status(&mut self, id: &str, status: ActionItemStatus) -> Result<()> {
-        let n = self.conn.execute(
+        let owner_meeting: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT meeting_id FROM summary_decisions WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(meeting_id) = owner_meeting else {
+            return Err(StorageError::NotFound);
+        };
+        if self
+            .meeting(&meeting_id)?
+            .is_some_and(|m| m.remote_readonly)
+        {
+            return Err(StorageError::ReadOnly);
+        }
+        self.conn.execute(
             "UPDATE summary_decisions SET status = ?2 WHERE id = ?1",
             params![id, status.as_str()],
         )?;
-        if n == 0 {
-            Err(StorageError::NotFound)
-        } else {
-            Ok(())
+        Ok(())
+    }
+
+    pub fn delete_setting(&mut self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM app_settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Fila de sincronização FIFO e snapshots remotos (Spec 005 — R4.2)
+
+    pub fn enqueue_sync_upsert(&mut self, meeting_id: &str) -> Result<()> {
+        let Some(m) = self.meeting(meeting_id)? else {
+            return Ok(());
+        };
+        if m.remote_readonly {
+            return Ok(());
         }
+        let now = now_ms() as i64;
+        let tx = self.conn.transaction()?;
+        let has_delete: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sync_queue WHERE meeting_id = ?1 AND operation = 'delete_meeting'",
+            [meeting_id],
+            |r| r.get(0),
+        )?;
+        if has_delete > 0 {
+            tx.commit()?;
+            return Ok(());
+        }
+        let has_upsert: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sync_queue WHERE meeting_id = ?1 AND operation = 'upsert_meeting'",
+            [meeting_id],
+            |r| r.get(0),
+        )?;
+        if has_upsert == 0 {
+            tx.execute(
+                "INSERT INTO sync_queue (meeting_id, operation, attempts, created_at_ms, updated_at_ms) \
+                 VALUES (?1, 'upsert_meeting', 0, ?2, ?2)",
+                params![meeting_id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Enfileira `delete_meeting` e remove atomicamente qualquer `upsert_meeting` pendente
+    /// para o mesmo `meeting_id` na mesma transação SQLite (R4.2, INV-11).
+    pub fn enqueue_sync_delete(&mut self, meeting_id: &str) -> Result<()> {
+        let now = now_ms() as i64;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM sync_queue WHERE meeting_id = ?1 AND operation = 'upsert_meeting'",
+            [meeting_id],
+        )?;
+        let has_delete: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sync_queue WHERE meeting_id = ?1 AND operation = 'delete_meeting'",
+            [meeting_id],
+            |r| r.get(0),
+        )?;
+        if has_delete == 0 {
+            tx.execute(
+                "INSERT INTO sync_queue (meeting_id, operation, attempts, created_at_ms, updated_at_ms) \
+                 VALUES (?1, 'delete_meeting', 0, ?2, ?2)",
+                params![meeting_id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_sync_queue(&self) -> Result<Vec<SyncQueueItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, meeting_id, operation, attempts, last_error, created_at_ms, updated_at_ms \
+             FROM sync_queue ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let op_str: String = r.get(2)?;
+            Ok(SyncOperation::parse(&op_str).map(|operation| SyncQueueItem {
+                id: r.get(0).unwrap_or(0),
+                meeting_id: r.get(1).unwrap_or_default(),
+                operation,
+                attempts: r.get::<_, i64>(3).unwrap_or(0) as u64,
+                last_error: r.get(4).unwrap_or(None),
+                created_at_ms: r.get::<_, i64>(5).unwrap_or(0) as u64,
+                updated_at_ms: r.get::<_, i64>(6).unwrap_or(0) as u64,
+            }))
+        })?;
+        rows.map(|r| r?.ok_or(StorageError::Corrupt)).collect()
+    }
+
+    pub fn count_sync_queue(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_queue", [], |r| r.get::<_, i64>(0))?
+            as u64)
+    }
+
+    pub fn complete_sync_queue_item(&mut self, queue_id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM sync_queue WHERE id = ?1", [queue_id])?;
+        Ok(())
+    }
+
+    pub fn record_sync_queue_failure(&mut self, queue_id: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![queue_id, error, now_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_meeting_synced(
+        &mut self,
+        id: &str,
+        workspace_id: &str,
+        owner_id: &str,
+        visibility: MeetingVisibility,
+        sync_revision: u64,
+    ) -> Result<()> {
+        let now = now_ms() as i64;
+        self.conn.execute(
+            "UPDATE meetings SET workspace_id = ?2, owner_id = ?3, visibility = ?4, \
+             sync_revision = ?5, synced_at_ms = ?6, sync_conflict = NULL WHERE id = ?1",
+            params![
+                id,
+                workspace_id,
+                owner_id,
+                visibility.as_str(),
+                sync_revision as i64,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_meeting_sync_conflict(&mut self, id: &str, conflict: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meetings SET sync_conflict = ?2 WHERE id = ?1",
+            params![id, conflict],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_note_sync_revision(&self, meeting_id: &str) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT sync_revision FROM meeting_notes WHERE meeting_id = ?1",
+                [meeting_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0) as u64)
+    }
+
+    pub fn mark_note_synced(&mut self, meeting_id: &str, revision: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meeting_notes SET sync_revision = ?2 WHERE meeting_id = ?1",
+            params![meeting_id, revision as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_summary_sync_revision(&self, version_id: &str) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT sync_revision FROM summary_versions WHERE id = ?1",
+                [version_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0) as u64)
+    }
+
+    pub fn mark_summary_synced(&mut self, version_id: &str, revision: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE summary_versions SET sync_revision = ?2 WHERE id = ?1",
+            params![version_id, revision as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_unsynced_local_meeting_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM meetings \
+             WHERE remote_readonly = 0 AND synced_at_ms IS NULL \
+               AND status IN ('transcribed','ready','failed') \
+             ORDER BY started_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Grava ou atualiza uma cópia local somente leitura de reunião compartilhada por outro membro.
+    pub fn upsert_remote_readonly_meeting(&mut self, snap: &RemoteMeetingSnapshot) -> Result<()> {
+        let now = now_ms() as i64;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO meetings ( \
+                id, title, status, failed_stage, mode, stt_provider, billable_duration_ms, \
+                started_at_ms, ended_at_ms, duration_ms, interrupted, updated_at_ms, \
+                workspace_id, visibility, owner_id, sync_revision, synced_at_ms, remote_readonly, sync_conflict \
+             ) VALUES (?1, ?2, ?3, ?4, 'live', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11, 1, NULL) \
+             ON CONFLICT (id) DO UPDATE SET \
+                title = excluded.title, \
+                status = excluded.status, \
+                failed_stage = excluded.failed_stage, \
+                stt_provider = excluded.stt_provider, \
+                billable_duration_ms = excluded.billable_duration_ms, \
+                started_at_ms = excluded.started_at_ms, \
+                ended_at_ms = excluded.ended_at_ms, \
+                duration_ms = excluded.duration_ms, \
+                interrupted = excluded.interrupted, \
+                updated_at_ms = excluded.updated_at_ms, \
+                workspace_id = excluded.workspace_id, \
+                visibility = excluded.visibility, \
+                owner_id = excluded.owner_id, \
+                sync_revision = excluded.sync_revision, \
+                synced_at_ms = excluded.synced_at_ms, \
+                remote_readonly = 1, \
+                sync_conflict = NULL",
+            params![
+                snap.id,
+                snap.title.trim(),
+                snap.status.as_str(),
+                snap.failed_stage.map(|s| s.as_str()),
+                snap.stt_provider.as_str(),
+                snap.billable_duration_ms as i64,
+                snap.started_at_ms as i64,
+                snap.ended_at_ms.map(|v| v as i64),
+                snap.duration_ms as i64,
+                i64::from(snap.interrupted),
+                now,
+                snap.workspace_id,
+                snap.visibility.as_str(),
+                snap.owner_id,
+                snap.sync_revision as i64,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+            [&snap.id],
+        )?;
+        for s in &snap.segments {
+            if s.start_ms > s.end_ms {
+                return Err(StorageError::InvalidSegment);
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO transcript_segments (id, meeting_id, source, start_ms, end_ms, text, speaker_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    s.id,
+                    snap.id,
+                    s.source.as_str(),
+                    s.start_ms as i64,
+                    s.end_ms as i64,
+                    s.text,
+                    s.speaker_id,
+                ],
+            )?;
+        }
+
+        tx.execute("DELETE FROM capture_gaps WHERE meeting_id = ?1", [&snap.id])?;
+        for g in &snap.gaps {
+            tx.execute(
+                "INSERT OR IGNORE INTO capture_gaps (id, meeting_id, kind, source, start_ms, duration_ms, reason) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    g.id,
+                    snap.id,
+                    g.kind.as_str(),
+                    g.source.as_str(),
+                    g.start_ms as i64,
+                    g.duration_ms as i64,
+                    g.reason,
+                ],
+            )?;
+        }
+
+        tx.execute(
+            "DELETE FROM meeting_notes WHERE meeting_id = ?1",
+            [&snap.id],
+        )?;
+        if let Some((content, rev)) = &snap.note {
+            tx.execute(
+                "INSERT INTO meeting_notes (meeting_id, content, updated_at_ms, sync_revision) VALUES (?1, ?2, ?3, ?4)",
+                params![snap.id, content, now, *rev as i64],
+            )?;
+        }
+
+        tx.execute(
+            "DELETE FROM summary_action_items WHERE meeting_id = ?1",
+            [&snap.id],
+        )?;
+        tx.execute(
+            "DELETE FROM summary_decisions WHERE meeting_id = ?1",
+            [&snap.id],
+        )?;
+        tx.execute(
+            "DELETE FROM summary_versions WHERE meeting_id = ?1",
+            [&snap.id],
+        )?;
+        if let Some((summary, rev)) = &snap.latest_summary {
+            let oq_json = serde_json::to_string(&summary.open_questions)
+                .map_err(|_| StorageError::Corrupt)?;
+            let topics_json =
+                serde_json::to_string(&summary.topics).map_err(|_| StorageError::Corrupt)?;
+            let created_ms = parse_iso8601_utc_ms(&summary.created_at).unwrap_or(now as u64);
+            tx.execute(
+                "INSERT INTO summary_versions (id, meeting_id, template_id, summary, open_questions_json, topics_json, created_at_ms, sync_revision) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    summary.id,
+                    snap.id,
+                    summary.template_id,
+                    summary.summary,
+                    oq_json,
+                    topics_json,
+                    created_ms as i64,
+                    *rev as i64,
+                ],
+            )?;
+            for d in &summary.decisions {
+                let segs_json =
+                    serde_json::to_string(&d.segment_ids).map_err(|_| StorageError::Corrupt)?;
+                tx.execute(
+                    "INSERT INTO summary_decisions (id, version_id, meeting_id, text, segment_ids_json, status) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![d.id, summary.id, snap.id, d.text, segs_json, d.status.as_str()],
+                )?;
+            }
+            for a in &summary.action_items {
+                let segs_json =
+                    serde_json::to_string(&a.segment_ids).map_err(|_| StorageError::Corrupt)?;
+                tx.execute(
+                    "INSERT INTO summary_action_items (id, version_id, meeting_id, title, assignee, due_date, segment_ids_json, status) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        a.id,
+                        summary.id,
+                        snap.id,
+                        a.title,
+                        a.assignee,
+                        a.due_date,
+                        segs_json,
+                        a.status.as_str(),
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn purge_revoked_remote_readonly_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        active_workspace_id: Option<&str>,
+        active_remote_ids: &HashSet<String>,
+    ) -> Result<Vec<String>> {
+        let mut stmt =
+            tx.prepare("SELECT id, workspace_id FROM meetings WHERE remote_readonly = 1")?;
+        let candidates: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let mut purged = Vec::new();
+        for (id, ws_id) in candidates {
+            let belongs_to_active_ws =
+                active_workspace_id.is_some() && ws_id.as_deref() == active_workspace_id;
+            if !belongs_to_active_ws || !active_remote_ids.contains(&id) {
+                tx.execute(
+                    "DELETE FROM summary_action_items WHERE meeting_id = ?1",
+                    [&id],
+                )?;
+                tx.execute("DELETE FROM summary_decisions WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM summary_versions WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM meeting_notes WHERE meeting_id = ?1", [&id])?;
+                tx.execute(
+                    "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+                    [&id],
+                )?;
+                tx.execute("DELETE FROM capture_gaps WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM sync_queue WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM meetings WHERE id = ?1", [&id])?;
+                purged.push(id);
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Purga imediatamente todas as reuniões `remote_readonly` que pertencem a outro workspace
+    /// ou deixaram de aparecer na listagem autorizada do servidor (revogação offline -> online, R4.2).
+    pub fn purge_revoked_remote_readonly(
+        &mut self,
+        active_workspace_id: Option<&str>,
+        active_remote_ids: &HashSet<String>,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let purged =
+            Self::purge_revoked_remote_readonly_in_tx(&tx, active_workspace_id, active_remote_ids)?;
+        tx.commit()?;
+        if !purged.is_empty() {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(purged)
+    }
+
+    /// Aplica alterações de preferências de conta/workspace e purga reuniões `remote_readonly`
+    /// fora do workspace alvo dentro de uma única transação SQLite (sem estado parcial em caso de erro).
+    pub fn apply_workspace_change_and_purge(
+        &mut self,
+        settings_to_set: &[(&str, &str)],
+        settings_to_delete: &[&str],
+        active_workspace_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let purged = Self::purge_revoked_remote_readonly_in_tx(
+            &tx,
+            active_workspace_id,
+            &HashSet::new(),
+        )?;
+        for key in settings_to_delete {
+            tx.execute("DELETE FROM app_settings WHERE key = ?1", [*key])?;
+        }
+        for (key, value) in settings_to_set {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![*key, *value],
+            )?;
+        }
+        tx.commit()?;
+        if !purged.is_empty() {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(purged)
     }
 }
