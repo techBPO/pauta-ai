@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pauta}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pauta_dev_local}
+      POSTGRES_DB: ${POSTGRES_DB:-pauta_dev}
+    ports:
+      - "127.0.0.1:${PAUTA_POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pauta} -d ${POSTGRES_DB:-pauta_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - pauta_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  pauta_postgres_data:
