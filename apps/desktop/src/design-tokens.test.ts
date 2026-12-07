@@ -51,6 +51,43 @@ function walkSourceFiles(dir: string): string[] {
   return out;
 }
 
+function findUnprotectedAnimations(source: string): string[] {
+  const withoutComments = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const stack: Array<{ isReducedMotionAllow: boolean }> = [];
+  const unprotected: string[] = [];
+  let buffer = "";
+
+  const isAllowed = () => stack.some((frame) => frame.isReducedMotionAllow);
+
+  for (let i = 0; i < withoutComments.length; i += 1) {
+    const ch = withoutComments[i] ?? "";
+    if (ch === "{") {
+      const prelude = buffer.trim();
+      stack.push({
+        isReducedMotionAllow: /@media\s*\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)/i.test(
+          prelude,
+        ),
+      });
+      buffer = "";
+      continue;
+    }
+    if (ch === ";" || ch === "}") {
+      const decl = buffer.trim();
+      if (/^animation(?:-name)?\s*:/i.test(decl) && !isAllowed()) {
+        unprotected.push(decl);
+      }
+      buffer = "";
+      if (ch === "}") {
+        stack.pop();
+      }
+      continue;
+    }
+    buffer += ch;
+  }
+
+  return unprotected;
+}
+
 describe("design system executável (tokens WCAG, reduced-motion, fontes offline e paleta)", () => {
   const css = readFileSync(INDEX_CSS_PATH, "utf8");
 
@@ -105,36 +142,18 @@ describe("design system executável (tokens WCAG, reduced-motion, fontes offline
   });
 
   it("condiciona todas as animações em index.css a prefers-reduced-motion", () => {
-    // Valida todo seletor que contenha `animation:` (ex.: `.animate-*`, `.shimmer-bar`),
-    // garantindo que cada declaração esteja dentro de `@media (prefers-reduced-motion: no-preference)`.
-    const animationLines = [...css.matchAll(/^[ \t]*animation\s*:/gm)];
-    expect(animationLines.length).toBeGreaterThan(0);
+    // Valida declarações multi-linha e inline (ex.: `.foo { animation: spin 1s; }`).
+    expect(findUnprotectedAnimations(".foo { animation: spin 1s linear infinite; }")).toEqual([
+      "animation: spin 1s linear infinite",
+    ]);
+    expect(
+      findUnprotectedAnimations(
+        ".foo { @media (prefers-reduced-motion: no-preference) { animation: spin 1s; } }",
+      ),
+    ).toEqual([]);
 
-    let depth = 0;
-    let inNoPreferenceDepth: number | null = null;
-    const unprotectedAnimations: number[] = [];
-    const lines = css.split(/\r?\n/);
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? "";
-      if (/@media\s*\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)/.test(line)) {
-        inNoPreferenceDepth = depth + 1;
-      }
-      if (/^[ \t]*animation\s*:/.test(line) && inNoPreferenceDepth === null) {
-        unprotectedAnimations.push(i + 1);
-      }
-      for (const ch of line) {
-        if (ch === "{") depth += 1;
-        else if (ch === "}") {
-          depth -= 1;
-          if (inNoPreferenceDepth !== null && depth < inNoPreferenceDepth) {
-            inNoPreferenceDepth = null;
-          }
-        }
-      }
-    }
-
-    expect(unprotectedAnimations).toEqual([]);
+    expect(css).toMatch(/\banimation(?:-name)?\s*:/i);
+    expect(findUnprotectedAnimations(css)).toEqual([]);
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
   });
 
