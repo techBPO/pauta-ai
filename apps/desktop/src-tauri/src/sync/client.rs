@@ -1100,11 +1100,26 @@ impl SyncClient {
         meeting_id: &str,
         query: &str,
     ) -> Result<Vec<SearchHit>, SyncError> {
-        let payload = json!({
-            "workspaceId": workspace_id,
-            "meetingIds": [meeting_id],
-            "query": query,
-        });
+        self.search(account, workspace_id, Some(&[meeting_id.to_owned()]), query)
+    }
+
+    /// `POST /v1/search` (Spec 006 — Fatia 2): `meeting_ids == None` é a busca global no
+    /// workspace; `Some` é uma seleção explícita, enviada inteira no corpo.
+    pub fn search(
+        &self,
+        account: &SearchAccount,
+        workspace_id: &str,
+        meeting_ids: Option<&[String]>,
+        query: &str,
+    ) -> Result<Vec<SearchHit>, SyncError> {
+        let payload = match meeting_ids {
+            Some(ids) => json!({
+                "workspaceId": workspace_id,
+                "meetingIds": ids,
+                "query": query,
+            }),
+            None => json!({ "workspaceId": workspace_id, "query": query }),
+        };
         let (status, mut text, _) =
             self.authed_request_for("POST", "/v1/search", Some(&payload), Some(account))?;
         self.logger

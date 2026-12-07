@@ -1357,6 +1357,51 @@ mod search {
         );
     }
 
+    /// Fatia 2: sem `meetingIds` a busca é global; com eles, a seleção vai inteira no corpo.
+    #[test]
+    fn busca_global_omite_meeting_ids_e_selecao_envia_a_lista_no_corpo() {
+        let server = MockServer::start(|req| {
+            if req.path == "/v1/search" {
+                (200, hits_body(MEETING))
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let (client, sink) = connected_client(&server);
+        let question = format!("cláusula de reajuste {QUERY_CANARY}");
+        let global = client
+            .search(&account(&server), WS, None, &question)
+            .unwrap();
+        assert_eq!(global[0].segment_id, "seg-prazo");
+        let selection = vec![
+            MEETING.to_owned(),
+            "0193a000-0000-7000-8000-00000000beef".to_owned(),
+        ];
+        client
+            .search(&account(&server), WS, Some(&selection), &question)
+            .unwrap();
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        let global_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(global_body, json!({ "workspaceId": WS, "query": question }));
+        let selection_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(
+            selection_body,
+            json!({
+                "workspaceId": WS,
+                "meetingIds": [MEETING, "0193a000-0000-7000-8000-00000000beef"],
+                "query": question
+            })
+        );
+        let logs = sink.lines.lock().unwrap().join(
+            "
+",
+        );
+        assert!(!logs.contains(QUERY_CANARY));
+        assert!(!logs.contains(TEXT_CANARY));
+    }
+
     #[test]
     fn busca_recusa_resposta_malformada_da_api() {
         let server =
@@ -1382,6 +1427,10 @@ mod search {
             for stale_account in [changed_user, changed_server] {
                 prop_assert!(matches!(
                     client.search_meeting(&stale_account, WS, MEETING, &question),
+                    Err(SyncError::AccountChanged)
+                ));
+                prop_assert!(matches!(
+                    client.search(&stale_account, WS, None, &question),
                     Err(SyncError::AccountChanged)
                 ));
                 let result = client.revalidate_sources(&stale_account, WS, &[SearchSourceRef {
