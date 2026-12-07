@@ -2,6 +2,7 @@ import { createServer } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
   checkTcpReachable,
+  findForbiddenPrismaConnections,
   parseDisposablePostgresTarget,
   planDatabaseVerifySteps,
 } from "./db-verify.mjs";
@@ -180,6 +181,65 @@ describe("planDatabaseVerifySteps", () => {
     });
     expect(missingApiIntegration.mode).toBe("fail");
     expect(missingApiIntegration.reason).toMatch(/@pauta\/api|apps\/api/);
+  });
+
+  it("falha quando variáveis secundárias do Prisma (SHADOW_DATABASE_URL, DIRECT_URL) apontam para host remoto", () => {
+    const badShadow = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:dev@127.0.0.1:5432/pauta_test",
+      extraDatabaseUrls: {
+        SHADOW_DATABASE_URL: "postgresql://pauta:secret@prod.example.com:5432/shadow",
+      },
+      requireDbTests: true,
+    });
+    expect(badShadow.mode).toBe("fail");
+    expect(badShadow.reason).toMatch(/SHADOW_DATABASE_URL/);
+
+    const badDirect = planDatabaseVerifySteps({
+      hasDatabasePackage: false,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: false,
+      hasDatabaseIntegrationScript: false,
+      hasApiIntegrationScript: false,
+      databaseUrl: "",
+      extraDatabaseUrls: {
+        DIRECT_URL: "postgresql://pauta:dev@127.0.0.1:5432/pauta_test?host=prod.example.com",
+      },
+      requireDbTests: false,
+    });
+    expect(badDirect.mode).toBe("fail");
+    expect(badDirect.reason).toMatch(/DIRECT_URL/);
+  });
+
+  it("falha quando schema/config do Prisma declara shadowDatabaseUrl ou directUrl", () => {
+    expect(
+      findForbiddenPrismaConnections(
+        'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n  shadowDatabaseUrl = env("SHADOW_DATABASE_URL")\n}',
+      ),
+    ).toEqual(["shadowDatabaseUrl"]);
+
+    expect(
+      findForbiddenPrismaConnections(
+        "export default defineConfig({ datasource: { directUrl: 'postgresql://prod/db' } })",
+      ),
+    ).toEqual(["directUrl"]);
+
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:dev@127.0.0.1:5432/pauta_test",
+      forbiddenPrismaConnections: ["shadowDatabaseUrl"],
+      requireDbTests: true,
+    });
+    expect(plan.mode).toBe("fail");
+    expect(plan.reason).toMatch(/shadowDatabaseUrl/);
   });
 
   it("falha explicitamente quando DATABASE_URL aponta para host remoto não descartável", () => {

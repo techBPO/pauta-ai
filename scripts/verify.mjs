@@ -2,7 +2,13 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { planCargoTestRuns } from "./cargo-targets.mjs";
-import { checkTcpReachable, planDatabaseVerifySteps, readPackageScripts } from "./db-verify.mjs";
+import {
+  checkTcpReachable,
+  collectExtraDatabaseUrls,
+  inspectPrismaFiles,
+  planDatabaseVerifySteps,
+  readPackageScripts,
+} from "./db-verify.mjs";
 
 const rootDir = process.cwd();
 const isWindows = process.platform === "win32";
@@ -70,6 +76,8 @@ const dbPlan = planDatabaseVerifySteps({
   hasDatabaseIntegrationScript: typeof databaseScripts["test:integration"] === "string",
   hasApiIntegrationScript: typeof apiScripts["test:integration"] === "string",
   databaseUrl: process.env.DATABASE_URL,
+  extraDatabaseUrls: collectExtraDatabaseUrls(process.env),
+  forbiddenPrismaConnections: inspectPrismaFiles(rootDir),
   requireDbTests,
 });
 

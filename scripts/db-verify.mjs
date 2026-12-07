@@ -1,39 +1,60 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
+import { resolve } from "node:path";
 
 const DISPOSABLE_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "postgres", "pauta-postgres"]);
 // Parâmetros de query do libpq/Prisma que podem sobrescrever o destino da conexão.
 const FORBIDDEN_QUERY_PARAMS = new Set(["host", "hostaddr", "port", "service"]);
+const EXTRA_DATABASE_ENV_KEYS = [
+  "SHADOW_DATABASE_URL",
+  "DIRECT_URL",
+  "DIRECT_DATABASE_URL",
+  "PRISMA_DATABASE_URL",
+];
+const PRISMA_CONFIG_CANDIDATES = [
+  ["packages", "database", "prisma", "schema.prisma"],
+  ["packages", "database", "prisma.config.ts"],
+  ["packages", "database", "prisma.config.mts"],
+  ["packages", "database", "prisma.config.js"],
+  ["packages", "database", "prisma.config.mjs"],
+  ["packages", "database", "prisma.config.cjs"],
+  ["prisma", "schema.prisma"],
+  ["prisma.config.ts"],
+  ["prisma.config.mts"],
+  ["prisma.config.js"],
+  ["prisma.config.mjs"],
+  ["prisma.config.cjs"],
+];
 
 /**
- * Valida que DATABASE_URL aponta para um PostgreSQL descartável (loopback ou serviço local).
+ * Valida que uma URL de banco aponta para um PostgreSQL descartável (loopback ou serviço local).
  * Evita rodar migrations ou testes destrutivos contra bancos remotos/reais (AGENTS.md).
  */
-export function parseDisposablePostgresTarget(rawUrl) {
+export function parseDisposablePostgresTarget(rawUrl, envName = "DATABASE_URL") {
   let parsed;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error("DATABASE_URL inválida: informe uma URL PostgreSQL válida.");
+    throw new Error(`${envName} inválida: informe uma URL PostgreSQL válida.`);
   }
 
   if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
     throw new Error(
-      `DATABASE_URL inválida: protocolo "${parsed.protocol}" não é PostgreSQL (use postgres:// ou postgresql://).`,
+      `${envName} inválida: protocolo "${parsed.protocol}" não é PostgreSQL (use postgres:// ou postgresql://).`,
     );
   }
 
   const authorityMatch = /^[^:]+:\/\/([^/?#]*)/.exec(rawUrl);
   if (authorityMatch?.[1]?.includes(",")) {
     throw new Error(
-      "DATABASE_URL inválida: autoridade multi-host não é permitida em ambiente de verificação descartável.",
+      `${envName} inválida: autoridade multi-host não é permitida em ambiente de verificação descartável.`,
     );
   }
 
   for (const key of parsed.searchParams.keys()) {
     if (FORBIDDEN_QUERY_PARAMS.has(key.toLowerCase())) {
       throw new Error(
-        `DATABASE_URL recusada: parâmetro de query "${key}" não é permitido porque pode redirecionar a conexão para fora do host descartável.`,
+        `${envName} recusada: parâmetro de query "${key}" não é permitido porque pode redirecionar a conexão para fora do host descartável.`,
       );
     }
   }
@@ -41,21 +62,62 @@ export function parseDisposablePostgresTarget(rawUrl) {
   const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (!DISPOSABLE_HOSTS.has(host)) {
     throw new Error(
-      `DATABASE_URL recusada: host "${host}" não é um ambiente descartável permitido (use 127.0.0.1, localhost, ::1 ou postgres).`,
+      `${envName} recusada: host "${host}" não é um ambiente descartável permitido (use 127.0.0.1, localhost, ::1 ou postgres).`,
     );
   }
 
   const port = parsed.port ? Number.parseInt(parsed.port, 10) : 5432;
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-    throw new Error(`DATABASE_URL inválida: porta "${parsed.port}" fora do intervalo válido.`);
+    throw new Error(`${envName} inválida: porta "${parsed.port}" fora do intervalo válido.`);
   }
 
   const database = parsed.pathname.replace(/^\/+/, "").trim();
   if (!database) {
-    throw new Error("DATABASE_URL inválida: nome do banco de dados ausente no caminho da URL.");
+    throw new Error(`${envName} inválida: nome do banco de dados ausente no caminho da URL.`);
   }
 
   return { host, port, database };
+}
+
+export function collectExtraDatabaseUrls(env) {
+  const result = {};
+  if (!env || typeof env !== "object") return result;
+  for (const key of EXTRA_DATABASE_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim()) {
+      result[key] = value.trim();
+    }
+  }
+  return result;
+}
+
+export function findForbiddenPrismaConnections(content) {
+  if (typeof content !== "string" || !content) return [];
+  const withoutComments = content.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const found = new Set();
+  const pattern = /\b(shadowDatabaseUrl|directUrl)\b\s*[:=]/g;
+  for (const match of withoutComments.matchAll(pattern)) {
+    if (match[1]) found.add(match[1]);
+  }
+  return [...found];
+}
+
+export function inspectPrismaFiles(rootDir) {
+  const found = new Set();
+  for (const parts of PRISMA_CONFIG_CANDIDATES) {
+    const filePath = resolve(rootDir, ...parts);
+    if (!existsSync(filePath)) continue;
+    try {
+      const content = readFileSync(filePath, "utf8");
+      for (const key of findForbiddenPrismaConnections(content)) {
+        found.add(key);
+      }
+    } catch {
+      // Se o arquivo existir mas não puder ser lido, força falha conservadora no preflight.
+      found.add(`unreadable:${parts.join("/")}`);
+    }
+  }
+  return [...found];
 }
 
 export function readPackageScripts(packageJsonPath) {
@@ -75,17 +137,45 @@ export function planDatabaseVerifySteps({
   hasDatabaseIntegrationScript,
   hasApiIntegrationScript,
   databaseUrl,
+  extraDatabaseUrls = {},
+  forbiddenPrismaConnections = [],
   requireDbTests,
 }) {
   const trimmedUrl = typeof databaseUrl === "string" ? databaseUrl.trim() : "";
   const hasAnyDbPackage = hasDatabasePackage || hasApiApp;
 
-  // Valida DATABASE_URL imediatamente sempre que estiver definida — mesmo antes de
-  // existirem pacotes de banco — para que nenhum teste rode apontando para banco real.
+  // Bloqueia conexões alternativas no schema/config do Prisma (shadowDatabaseUrl / directUrl)
+  // para garantir que Prisma Migrate utilize exclusivamente a DATABASE_URL validada.
+  if (forbiddenPrismaConnections.length > 0) {
+    return {
+      mode: "fail",
+      reason: `Configuração Prisma recusada: conexões alternativas (${forbiddenPrismaConnections.join(", ")}) não são permitidas no ambiente de verificação descartável; use apenas DATABASE_URL.`,
+      target: null,
+      steps: [],
+    };
+  }
+
+  // Valida DATABASE_URL e todas as variáveis secundárias imediatamente sempre que estiverem
+  // definidas — mesmo antes de existirem pacotes de banco — impedindo acesso a banco real.
   let target = null;
   if (trimmedUrl) {
     try {
-      target = parseDisposablePostgresTarget(trimmedUrl);
+      target = parseDisposablePostgresTarget(trimmedUrl, "DATABASE_URL");
+    } catch (err) {
+      return {
+        mode: "fail",
+        reason: err instanceof Error ? err.message : String(err),
+        target: null,
+        steps: [],
+      };
+    }
+  }
+
+  for (const [envName, rawValue] of Object.entries(extraDatabaseUrls)) {
+    const trimmedExtra = typeof rawValue === "string" ? rawValue.trim() : "";
+    if (!trimmedExtra) continue;
+    try {
+      parseDisposablePostgresTarget(trimmedExtra, envName);
     } catch (err) {
       return {
         mode: "fail",
