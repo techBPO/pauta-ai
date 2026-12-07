@@ -45,6 +45,8 @@ pub enum SyncError {
     SessionExpired,
     #[error("acesso ao workspace ativo foi revogado")]
     WorkspaceAccessRevoked,
+    #[error("um trecho ou lacuna da reunião excede o limite de tamanho da sincronização")]
+    PayloadTooLarge,
     #[error("{message}")]
     Api {
         status: u16,
@@ -68,6 +70,7 @@ impl SyncError {
             SyncError::NotConnected => "not_connected",
             SyncError::SessionExpired => "session_expired",
             SyncError::WorkspaceAccessRevoked => "workspace_access_revoked",
+            SyncError::PayloadTooLarge => "payload_too_large",
             SyncError::Api { status, code, .. } => match (status, code.as_str()) {
                 (_, "stale_revision") => "stale_revision",
                 (_, "meeting_deleted") => "meeting_deleted",
@@ -217,22 +220,26 @@ impl<'a> SegmentsBatchWire<'a> {
     }
 }
 
-fn serialized_segment_bytes(seg: &TranscriptSegment) -> usize {
+fn serialized_segment_bytes(seg: &TranscriptSegment) -> Result<usize, SyncError> {
     serde_json::to_vec(&SegmentBatchWire::from(seg))
-        .map_or(MAX_SEGMENTS_BATCH_BYTES, |v| v.len())
+        .map(|v| v.len())
+        .map_err(|_| SyncError::InvalidResponse)
 }
 
-fn serialized_gap_bytes(gap: &CaptureGap) -> usize {
+fn serialized_gap_bytes(gap: &CaptureGap) -> Result<usize, SyncError> {
     serde_json::to_vec(&GapBatchWire::from(gap))
-        .map_or(MAX_SEGMENTS_BATCH_BYTES, |v| v.len())
+        .map(|v| v.len())
+        .map_err(|_| SyncError::InvalidResponse)
 }
 
 /// Divide segmentos e lacunas em lotes compatíveis com os limites reais da API (contagem e bytes
 /// JSON serializados), preservando a ordem exata de entrada (requisito de monotonicidade INV-02).
+/// Rejeita explicitamente (`SyncError::PayloadTooLarge`) qualquer segmento ou lacuna que,
+/// sozinho com o envelope JSON, já exceda `MAX_SEGMENTS_BATCH_BYTES`.
 pub fn split_segments_and_gaps_into_batches<'a>(
     segments: &'a [TranscriptSegment],
     gaps: &'a [CaptureGap],
-) -> Vec<(&'a [TranscriptSegment], &'a [CaptureGap])> {
+) -> Result<Vec<(&'a [TranscriptSegment], &'a [CaptureGap])>, SyncError> {
     let mut batches: Vec<(&'a [TranscriptSegment], &'a [CaptureGap])> = Vec::new();
 
     let mut seg_start = 0usize;
@@ -240,7 +247,10 @@ pub fn split_segments_and_gaps_into_batches<'a>(
         let mut seg_end = seg_start;
         let mut bytes = SEGMENTS_BATCH_ENVELOPE_BYTES;
         while seg_end < segments.len() && (seg_end - seg_start) < MAX_SEGMENTS_PER_BATCH {
-            let item_bytes = serialized_segment_bytes(&segments[seg_end]);
+            let item_bytes = serialized_segment_bytes(&segments[seg_end])?;
+            if SEGMENTS_BATCH_ENVELOPE_BYTES.saturating_add(item_bytes) > MAX_SEGMENTS_BATCH_BYTES {
+                return Err(SyncError::PayloadTooLarge);
+            }
             let comma = usize::from(seg_end > seg_start);
             if seg_end > seg_start
                 && bytes.saturating_add(comma).saturating_add(item_bytes)
@@ -260,7 +270,10 @@ pub fn split_segments_and_gaps_into_batches<'a>(
         let mut gap_end = gap_start;
         let mut bytes = SEGMENTS_BATCH_ENVELOPE_BYTES;
         while gap_end < gaps.len() && (gap_end - gap_start) < MAX_GAPS_PER_BATCH {
-            let item_bytes = serialized_gap_bytes(&gaps[gap_end]);
+            let item_bytes = serialized_gap_bytes(&gaps[gap_end])?;
+            if SEGMENTS_BATCH_ENVELOPE_BYTES.saturating_add(item_bytes) > MAX_SEGMENTS_BATCH_BYTES {
+                return Err(SyncError::PayloadTooLarge);
+            }
             let comma = usize::from(gap_end > gap_start);
             if gap_end > gap_start
                 && bytes.saturating_add(comma).saturating_add(item_bytes)
@@ -275,7 +288,7 @@ pub fn split_segments_and_gaps_into_batches<'a>(
         gap_start = gap_end;
     }
 
-    batches
+    Ok(batches)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1260,6 +1273,10 @@ impl SyncClient {
         owner_id: &str,
         detail: &crate::storage::MeetingDetail,
     ) -> Result<PushOutcome, SyncError> {
+        // Valida os lotes antes de qualquer chamada HTTP para evitar envio parcial ou > 256 KiB.
+        let segment_batches =
+            split_segments_and_gaps_into_batches(&detail.segments, &detail.gaps)?;
+
         let m = &detail.meeting;
         let title = if m.title.trim().is_empty() {
             "Reunião sem título"
@@ -1314,9 +1331,7 @@ impl SyncClient {
             )?;
 
         // Segmentos e lacunas em lotes limitados por contagem e bytes (aditivo/idempotente por ID).
-        for (seg_batch, gap_batch) in
-            split_segments_and_gaps_into_batches(&detail.segments, &detail.gaps)
-        {
+        for (seg_batch, gap_batch) in segment_batches {
             let segs_body =
                 serde_json::to_value(SegmentsBatchWire::from_slices(seg_batch, gap_batch))
                     .map_err(|_| SyncError::InvalidResponse)?;
