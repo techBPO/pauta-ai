@@ -9,6 +9,7 @@
     "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
+    "@pauta/ai-engine": "workspace:*",
     "@pauta/database": "workspace:*",
     "@pauta/shared": "workspace:*",
     "fastify": "^5.12.8",
