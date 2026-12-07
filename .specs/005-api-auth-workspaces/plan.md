@@ -22,7 +22,7 @@ Divisão da [Spec 005](spec.md) em fatias verticais pequenas contra `main`, resp
 - **Escopo:**
   - Bootstrap do servidor Fastify com validação Zod, erros padronizados e redator de logs seguro (**INV-12**).
   - Fluxo completo de autenticação própria (`/v1/auth/register`, `/login`, `/refresh` com consumo atômico via `FOR UPDATE`, janela de resposta perdida e detecção de reuso por `familyId`, `/logout`, `/me`) com `scrypt` + `timingSafeEqual` e tokens assinados (sem qualquer ligação com o Codex).
-  - Gestão de workspaces e membros (`/v1/workspaces`, `/v1/workspaces/:id/members`) com RBAC, lock transacional `SELECT ... FOR UPDATE` no workspace garantindo proteção concorrente ao último `owner` (**INV-16**), revogação de `MeetingShare` e limpeza em cascata de reuniões `private` e `shared` sem destinatários (com tombstone sob `pg_advisory_xact_lock` por `meetingId`) ao remover membro, e `AuditLog`.
+  - Gestão de workspaces e membros (`/v1/workspaces`, `/v1/workspaces/:id/members`) com RBAC, lock transacional `SELECT ... FOR UPDATE` no workspace garantindo proteção concorrente ao último `owner` (**INV-16**), revogação de `MeetingShare` e purga em cascata (com tombstone sob `pg_advisory_xact_lock` por `meetingId`) de toda reunião do workspace que fique sem leitores autorizados (reuniões `private` do membro removido e reuniões `shared` órfãs sem destinatários restantes, inclusive quando sai o último destinatário), e `AuditLog`.
   - Testes de integração contra PostgreSQL descartável (incluindo testes concorrentes com `Promise.all` para refresh e último `owner`) + testes de não-vazamento em logs (**INV-12**).
 
 ## Fatia 3 — API Fastify `/v1`: reuniões, sincronização idempotente, compartilhamento e exclusão (`apps/api`)

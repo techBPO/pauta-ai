@@ -91,9 +91,9 @@
     1. Garante que o workspace não fique sem `owner` (`409 last_owner_protected`).
     2. Remove o `Membership` do usuário no workspace.
     3. Remove todos os `MeetingShare` desse usuário em reuniões do workspace (revogação imediata no servidor — **INV-07**).
-    4. **Destino das reuniões cujo `ownerId === userId` nesse workspace:**
-       - Reuniões com `visibility === "private"` — ou reuniões `shared` sem nenhum outro membro restante em `sharedWithUserIds` — são excluídas em cascata (`ON DELETE CASCADE`) e recebem `DeletedMeetingTombstone` (sob `pg_advisory_xact_lock` por `meetingId`), evitando dados privados órfãos inacessíveis (**INV-07** e **INV-11**).
-       - Reuniões `workspace` e reuniões `shared` com destinatários ativos permanecem legíveis aos membros autorizados do workspace (sem dono ativo para edição; um `owner` do workspace pode excluir uma reunião órfã apenas quando também satisfaz `canReadMeeting`, respeitando sem exceções a precedência `404`).
+    4. **Destino das reuniões impactadas no workspace:**
+       - Toda reunião do workspace que ficar **sem nenhum leitor autorizado** após os passos 2 e 3 — isto é, reuniões `private` do membro removido **e** reuniões `shared` cujo `ownerId` não é mais membro ativo e que ficarem sem nenhum destinatário restante em `MeetingShare` (seja na saída do próprio dono, seja na saída do último destinatário de uma reunião já órfã) — é excluída em cascata (`ON DELETE CASCADE`) e recebe `DeletedMeetingTombstone` (sob `pg_advisory_xact_lock` por `meetingId`), evitando dados órfãos inacessíveis (**INV-07** e **INV-11**).
+       - Reuniões `workspace` e reuniões `shared` que ainda possuam ao menos um destinatário ativo permanecem legíveis aos membros autorizados do workspace (sem dono ativo para edição quando o dono saiu; um `owner` do workspace pode excluir uma reunião órfã apenas quando também satisfaz `canReadMeeting`, respeitando sem exceções a precedência `404`).
     5. Registra `AuditLog`.
 - **R3.3 (Reuniões, sincronização idempotente, concorrência otimista, compartilhamento e exclusão):**
   - **Todas** as rotas abaixo exigem **membership ativa** no `workspaceId` da reunião e aplicam a política completa de `@pauta/shared` (R1.2) + precedência `404`/`403`.
@@ -148,7 +148,7 @@
 2. Property tests (`fast-check`) + testes de integração contra PostgreSQL real provam **INV-07** e precedência `404`/`403`:
    - Usuário de outro workspace ou ex-membro (mesmo com `accessToken` ainda válido) recebe `404` ao tentar listar, ler, editar, sincronizar, compartilhar ou excluir reuniões do workspace anterior.
    - `owner`/`admin` de um workspace recebe `404` ao tentar ler/editar/excluir reunião `private` de outro membro e nunca a vê na listagem.
-   - Remover um membro revoga imediatamente seus `MeetingShare`, exclui em cascata suas reuniões `private` (com tombstone) e mantém legíveis suas reuniões `shared`/`workspace`.
+   - Remover um membro revoga imediatamente seus `MeetingShare`, exclui em cascata (com tombstone) qualquer reunião do workspace que fique sem leitores autorizados (reuniões `private` do membro removido ou `shared` órfãs sem destinatários restantes, inclusive quando quem sai é o último destinatário de uma reunião cujo dono já havia saído) e mantém legíveis reuniões `workspace` e reuniões `shared` com destinatários ativos.
    - `viewer` lê reuniões autorizadas e recebe `403` ao tentar criar reunião ou editar/compartilhar reunião que consegue ler; dono rebaixado a `viewer` ainda pode ler e excluir suas próprias reuniões, mas recebe `403` ao editá-las/compartilhá-las.
 3. Testes de concorrência contra PostgreSQL provam que duas remoções/rebaixamentos simultâneos de `owner` nunca deixam o workspace sem nenhum `owner` (**INV-16**).
 4. Testes de idempotência, conflito e corrida concorrente provam:
