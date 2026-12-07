@@ -11,17 +11,21 @@
 //! A janela `pill` (sempre no topo) aparece ao gravar ou pausar e some fora disso.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary};
+use crate::ai::chat::{
+    ChatEnvironment, ChatError, ChatScope, MeetingAnswer, answer_meeting_question,
+    revalidate_meeting_citation as confirm_citation,
+};
+use crate::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary, run_codex_turn_while};
 use crate::ai::oauth::{
-    OAuthError, build_siwc_authorize_url, compute_s256_challenge, exchange_code_for_tokens,
-    generate_pkce_verifier, is_token_expired, parse_oauth_callback, refresh_codex_token,
+    CodexSessionGate, OAuthError, build_siwc_authorize_url, compute_s256_challenge,
+    exchange_code_for_tokens, generate_pkce_verifier, parse_oauth_callback, refresh_codex_token,
 };
 use crate::ai::{
     ActionItemStatus, CodexStatus, SummaryTemplate, SummaryVersion, build_summary_prompt,
@@ -44,8 +48,8 @@ use crate::stt::model::{DownloadProgress, ModelError, ModelStatus, ModelStore, S
 use crate::stt::whisper::WhisperCli;
 use crate::stt::{DeepgramRegion, SttProvider, TranscriptSegment};
 use crate::sync::{
-    AuthResult, PautaAccountStatus, SharingUpdateResult, SyncClient, SyncError, SyncReport,
-    WorkspaceMemberDto, WorkspaceSummary,
+    AuthResult, PautaAccountStatus, SearchAccount, SearchHit, SearchSourceRef, SharingUpdateResult, SyncClient,
+    SyncError, SyncReport, WorkspaceMemberDto, WorkspaceSummary,
 };
 
 const SETTING_CONSENT: &str = "consent_accepted";
@@ -127,6 +131,12 @@ impl From<SyncError> for CommandError {
     }
 }
 
+impl From<ChatError> for CommandError {
+    fn from(e: ChatError) -> Self {
+        Self::new(e.code(), &e.to_string())
+    }
+}
+
 type CmdResult<T> = Result<T, CommandError>;
 
 pub struct AppState {
@@ -140,6 +150,10 @@ pub struct AppState {
     recording: Mutex<Option<RecordingSession>>,
     download_cancel: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
+    /// Geração do escopo Pauta (conta, workspace, exclusões). Toda mudança incrementa,
+    /// descartando respostas de chat em voo mesmo em A → B → A (Spec 006).
+    scope_epoch: Arc<AtomicU64>,
+    codex_session: Arc<CodexSessionGate>,
     logger: Logger,
 }
 
@@ -173,8 +187,14 @@ impl AppState {
             recording: Mutex::new(None),
             download_cancel: Arc::new(AtomicBool::new(false)),
             downloading: Arc::new(AtomicBool::new(false)),
+            scope_epoch: Arc::new(AtomicU64::new(0)),
+            codex_session: Arc::new(CodexSessionGate::default()),
             logger,
         })
+    }
+
+    fn bump_scope(&self) {
+        self.scope_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn storage(&self) -> MutexGuard<'_, Storage> {
@@ -960,6 +980,7 @@ fn delete_meeting(state: State<'_, AppState>, id: String) -> CmdResult<bool> {
         )
     })?;
     let enqueue_remote = state.is_sync_opted_in();
+    state.bump_scope();
     let deleted = state
         .storage()
         .delete_user_meeting(&id, enqueue_remote)?;
@@ -1016,7 +1037,8 @@ fn get_codex_status(state: State<'_, AppState>) -> CmdResult<CodexStatus> {
 
 #[tauri::command]
 fn disconnect_codex(state: State<'_, AppState>) -> CmdResult<()> {
-    state.secrets.delete_codex_credentials()?;
+    state.codex_session.disconnect(state.secrets.as_ref())?;
+    state.bump_scope();
     state.logger.info("codex.disconnected", &[]);
     Ok(())
 }
@@ -1024,6 +1046,7 @@ fn disconnect_codex(state: State<'_, AppState>) -> CmdResult<()> {
 /// Fluxo oficial "Sign in with ChatGPT" (SIWC OSS) com PKCE S256 e callback loopback.
 #[tauri::command]
 async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus> {
+    let generation = state.codex_session.generation();
     let ext_host_id = {
         let mut s = state.storage();
         if let Some(existing) = s.get_setting(SETTING_CODEX_HOST_ID)? {
@@ -1042,6 +1065,7 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
     let authorize_url = build_siwc_authorize_url(&oauth_state, &nonce, &challenge, &ext_host_id);
 
     let secrets = state.secrets.clone();
+    let codex_session = state.codex_session.clone();
     let logger = state.logger.clone();
 
     let creds = tauri::async_runtime::spawn_blocking(move || -> Result<crate::secrets::CodexCredentials, OAuthError> {
@@ -1098,14 +1122,13 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
         };
 
         let creds = exchange_code_for_tokens(&cb.client_id, &cb.code, &verifier, &nonce, &ext_host_id)?;
-        secrets
-            .set_codex_credentials(&creds)
-            .map_err(|_| OAuthError::TokenExchangeFailed)?;
+        codex_session.connect(secrets.as_ref(), generation, &creds)?;
         logger.info("codex.connected", &[]);
         Ok(creds)
     })
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))??;
+    state.bump_scope();
 
     Ok(CodexStatus {
         connected: true,
@@ -1151,21 +1174,18 @@ async fn generate_meeting_summary(
     meeting_id: String,
     template_id: String,
 ) -> CmdResult<SummaryVersion> {
-    let mut creds = state
-        .secrets
-        .get_codex_credentials()?
-        .ok_or(CodexError::NotConnected)?;
-
-    if is_token_expired(&creds, crate::storage::now_ms()) {
-        let refreshed = tauri::async_runtime::spawn_blocking({
-            let current = creds.clone();
-            move || refresh_codex_token(&current)
-        })
-        .await
-        .map_err(|_| CommandError::new("internal", "falha interna"))??;
-        state.secrets.set_codex_credentials(&refreshed)?;
-        creds = refreshed;
-    }
+    let codex_session = state.codex_session.clone();
+    let generation = codex_session.generation();
+    let secrets = state.secrets.clone();
+    let creds = tauri::async_runtime::spawn_blocking(move || {
+        codex_session.ready(secrets.as_ref(), generation, now_ms(), refresh_codex_token)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?
+    .map_err(|error| match error {
+        OAuthError::AccessDenied => CommandError::from(CodexError::NotConnected),
+        error => error.into(),
+    })?;
 
     let (detail, template) = {
         let mut s = state.storage();
@@ -1230,6 +1250,185 @@ async fn generate_meeting_summary(
             Err(err.into())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pergunta sobre uma reunião sincronizada (Spec 006 — Fatia 1)
+
+/// Ambiente real do chat: sessão Pauta + workspace ativo + Codex local. O mutex do SQLite
+/// só é tomado para leituras curtas, nunca durante HTTP ou o turno do Codex.
+struct DesktopChatEnv {
+    sync: Arc<SyncClient>,
+    secrets: Arc<dyn SecretStore>,
+    storage: Arc<Mutex<Storage>>,
+    scope_epoch: Arc<AtomicU64>,
+    runner: CodexRunnerConfig,
+    codex_session: Arc<CodexSessionGate>,
+    codex_generation: u64,
+}
+
+impl DesktopChatEnv {
+    fn new(state: &AppState) -> Self {
+        Self {
+            sync: state.sync.clone(),
+            secrets: state.secrets.clone(),
+            storage: state.storage.clone(),
+            scope_epoch: state.scope_epoch.clone(),
+            runner: resolve_codex_runner(),
+            codex_session: state.codex_session.clone(),
+            codex_generation: state.codex_session.generation(),
+        }
+    }
+}
+
+impl ChatEnvironment for DesktopChatEnv {
+    fn scope(&self) -> Option<ChatScope> {
+        // A geração é lida primeiro: uma mudança concorrente sempre a incrementa depois.
+        let epoch = self.scope_epoch.load(Ordering::SeqCst);
+        let session = self.secrets.get_pauta_session().ok().flatten()?;
+        let workspace_id = self
+            .storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_setting(SETTING_PAUTA_WORKSPACE_ID)
+            .ok()
+            .flatten()
+            .filter(|w| !w.trim().is_empty())?;
+        if self.scope_epoch.load(Ordering::SeqCst) != epoch
+            || self.codex_session.generation() != self.codex_generation
+        {
+            return None;
+        }
+        Some(ChatScope {
+            account: SearchAccount {
+                user_id: session.user_id.clone(),
+                api_base_url: session.api_base_url.clone(),
+            },
+            workspace_id,
+            epoch,
+        })
+    }
+
+    fn codex_connected(&self) -> bool {
+        self.secrets
+            .get_codex_credentials()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn synced_meeting_workspace(&self, meeting_id: &str) -> Option<String> {
+        let meeting = self
+            .storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .meeting(meeting_id)
+            .ok()
+            .flatten()?;
+        if meeting.synced_at_ms.is_some() || meeting.remote_readonly {
+            meeting.workspace_id
+        } else {
+            None
+        }
+    }
+
+    fn search(
+        &self,
+        scope: &ChatScope,
+        meeting_id: &str,
+        question: &str,
+    ) -> Result<Vec<SearchHit>, SyncError> {
+        self.sync
+            .search_meeting(&scope.account, &scope.workspace_id, meeting_id, question)
+    }
+
+    fn revalidate(&self, scope: &ChatScope, sources: &[SearchSourceRef]) -> Result<(), SyncError> {
+        self.sync.revalidate_sources(&scope.account, &scope.workspace_id, sources)
+    }
+
+    fn run_codex(
+        &self,
+        scope: &ChatScope,
+        prompt: &str,
+        output_schema: &serde_json::Value,
+    ) -> Result<String, ChatError> {
+        if self.scope().as_ref() != Some(scope) {
+            return Err(ChatError::ScopeChanged);
+        }
+        let creds = self
+            .codex_session
+            .ready(
+                self.secrets.as_ref(),
+                self.codex_generation,
+                now_ms(),
+                refresh_codex_token,
+            )
+            .map_err(|error| match error {
+                OAuthError::AccessDenied => ChatError::ScopeChanged,
+                error => ChatError::OAuth(error),
+            })?;
+        if self.scope().as_ref() != Some(scope) {
+            return Err(ChatError::ScopeChanged);
+        }
+        run_codex_turn_while(&self.runner, &creds, prompt, output_schema, || {
+            self.scope_epoch.load(Ordering::SeqCst) == scope.epoch
+                && self.codex_session.generation() == self.codex_generation
+        })
+        .map_err(|error| match error {
+            CodexError::Cancelled => ChatError::ScopeChanged,
+            error => ChatError::Codex(error),
+        })
+    }
+}
+
+/// Pergunta explícita sobre uma reunião sincronizada do workspace ativo. Não passa pela
+/// máquina de estados do resumo e não grava pergunta nem resposta no SQLite.
+#[tauri::command]
+async fn ask_meeting_question(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    question: String,
+) -> CmdResult<MeetingAnswer> {
+    let env = DesktopChatEnv::new(&state);
+    let logger = state.logger.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        answer_meeting_question(&env, &meeting_id, &question, &logger)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?;
+
+    match res {
+        Ok(answer) => Ok(answer),
+        Err(ChatError::Sync(SyncError::SessionExpired)) => {
+            state.bump_scope();
+            let _ = state
+                .storage()
+                .set_setting(SETTING_PAUTA_SESSION_EXPIRED, "true");
+            Err(SyncError::SessionExpired.into())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[tauri::command]
+async fn revalidate_meeting_citation(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    segment_id: String,
+) -> CmdResult<()> {
+    let env = DesktopChatEnv::new(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_citation(
+            &env,
+            SearchSourceRef {
+                meeting_id,
+                segment_id,
+            },
+        )
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))??;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1306,6 +1505,7 @@ async fn pauta_register(
     email: String,
     mut password: String,
 ) -> CmdResult<AuthResult> {
+    state.bump_scope();
     let sync = state.sync.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let out = sync.register(&api_base_url, &name, &email, &password);
@@ -1320,6 +1520,7 @@ async fn pauta_register(
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))??;
 
+    state.bump_scope();
     let mut s = state.storage();
     s.set_setting(SETTING_PAUTA_API_URL, &res.api_base_url)?;
     s.delete_setting(SETTING_PAUTA_SESSION_EXPIRED)?;
@@ -1333,6 +1534,7 @@ async fn pauta_login(
     email: String,
     mut password: String,
 ) -> CmdResult<AuthResult> {
+    state.bump_scope();
     let sync = state.sync.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let out = sync.login(&api_base_url, &email, &password);
@@ -1347,6 +1549,7 @@ async fn pauta_login(
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))??;
 
+    state.bump_scope();
     let mut s = state.storage();
     s.set_setting(SETTING_PAUTA_API_URL, &res.api_base_url)?;
     s.delete_setting(SETTING_PAUTA_SESSION_EXPIRED)?;
@@ -1355,6 +1558,7 @@ async fn pauta_login(
 
 #[tauri::command]
 async fn pauta_logout(state: State<'_, AppState>) -> CmdResult<()> {
+    state.bump_scope();
     // Primeiro purga cópias remote_readonly e limpa preferências de workspace atomicamente
     // numa única transação SQLite: se falhar antes do commit, nenhum estado parcial é persistido
     // e a sessão remota permanece intacta.
@@ -1373,9 +1577,11 @@ async fn pauta_logout(state: State<'_, AppState>) -> CmdResult<()> {
     }
 
     let sync = state.sync.clone();
-    tauri::async_runtime::spawn_blocking(move || sync.logout())
+    let res = tauri::async_runtime::spawn_blocking(move || sync.logout())
         .await
-        .map_err(|_| CommandError::new("internal", "falha interna"))??;
+        .map_err(|_| CommandError::new("internal", "falha interna"));
+    state.bump_scope();
+    res??;
     Ok(())
 }
 
@@ -1388,6 +1594,7 @@ async fn pauta_list_workspaces(state: State<'_, AppState>) -> CmdResult<Vec<Work
     match res {
         Ok(list) => Ok(list),
         Err(SyncError::SessionExpired) => {
+            state.bump_scope();
             let _ = state
                 .storage()
                 .set_setting(SETTING_PAUTA_SESSION_EXPIRED, "true");
@@ -1409,6 +1616,7 @@ async fn pauta_create_workspace(
         .map_err(|_| CommandError::new("internal", "falha interna"))?;
     match res {
         Ok(ws) => {
+            state.bump_scope();
             let mut s = state.storage();
             s.apply_workspace_change_and_purge(
                 &[
@@ -1422,6 +1630,7 @@ async fn pauta_create_workspace(
             Ok(ws)
         }
         Err(SyncError::SessionExpired) => {
+            state.bump_scope();
             let _ = state
                 .storage()
                 .set_setting(SETTING_PAUTA_SESSION_EXPIRED, "true");
@@ -1439,6 +1648,7 @@ async fn pauta_select_workspace(
     let target_id = workspace_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    state.bump_scope();
 
     let Some(ws_id) = target_id else {
         // Retorna explicitamente ao modo 100% local (sem workspace ativo) e purga cópias remotas
@@ -1464,6 +1674,7 @@ async fn pauta_select_workspace(
         .into_iter()
         .find(|w| w.id == ws_id)
         .ok_or_else(|| CommandError::new("not_found", "Workspace não encontrado."))?;
+    state.bump_scope();
     let mut s = state.storage();
     // Atualiza o workspace ativo e remove cópias remote_readonly de outro workspace atomicamente.
     s.apply_workspace_change_and_purge(
@@ -1491,6 +1702,7 @@ async fn pauta_list_workspace_members(
     match res {
         Ok(members) => Ok(members),
         Err(SyncError::SessionExpired) => {
+            state.bump_scope();
             let _ = state
                 .storage()
                 .set_setting(SETTING_PAUTA_SESSION_EXPIRED, "true");
@@ -1516,6 +1728,7 @@ async fn pauta_add_workspace_member(
     match res {
         Ok(member) => Ok(member),
         Err(SyncError::SessionExpired) => {
+            state.bump_scope();
             let _ = state
                 .storage()
                 .set_setting(SETTING_PAUTA_SESSION_EXPIRED, "true");
@@ -1540,6 +1753,9 @@ async fn pauta_sync_now(state: State<'_, AppState>) -> CmdResult<SyncReport> {
 
     match res {
         Ok(report) => {
+            if report.purged_revoked > 0 || report.purged_deleted > 0 {
+                state.bump_scope();
+            }
             if report.connected {
                 let mut s = state.storage();
                 let _ = s.set_setting(SETTING_PAUTA_LAST_SYNCED_AT, &iso8601_utc(now_ms()));
@@ -1548,12 +1764,14 @@ async fn pauta_sync_now(state: State<'_, AppState>) -> CmdResult<SyncReport> {
             Ok(report)
         }
         Err(SyncError::SessionExpired) => {
+            state.bump_scope();
             let _ = state
                 .storage()
                 .set_setting(SETTING_PAUTA_SESSION_EXPIRED, "true");
             Err(SyncError::SessionExpired.into())
         }
         Err(SyncError::WorkspaceAccessRevoked) => {
+            state.bump_scope();
             let mut s = state.storage();
             let _ = s.delete_setting(SETTING_PAUTA_WORKSPACE_ID);
             let _ = s.delete_setting(SETTING_PAUTA_WORKSPACE_NAME);
@@ -1582,6 +1800,7 @@ async fn pauta_update_meeting_sharing(
     match res {
         Ok(updated) => Ok(updated),
         Err(SyncError::SessionExpired) => {
+            state.bump_scope();
             let _ = state
                 .storage()
                 .set_setting(SETTING_PAUTA_SESSION_EXPIRED, "true");
@@ -1661,6 +1880,8 @@ pub fn run() {
             list_summary_templates,
             save_custom_template,
             generate_meeting_summary,
+            ask_meeting_question,
+            revalidate_meeting_citation,
             update_action_item,
             update_decision_status,
             pauta_get_account_status,

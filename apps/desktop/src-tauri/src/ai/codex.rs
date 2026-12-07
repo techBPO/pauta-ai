@@ -78,6 +78,8 @@ pub enum CodexError {
     Timeout,
     #[error("o processo codex app-server falhou")]
     ProcessFailed,
+    #[error("o turno foi cancelado após mudança de sessão")]
+    Cancelled,
 }
 
 impl CodexError {
@@ -92,6 +94,7 @@ impl CodexError {
             CodexError::InvalidOutput => "codex_invalid_output",
             CodexError::Timeout => "codex_timeout",
             CodexError::ProcessFailed => "codex_process_failed",
+            CodexError::Cancelled => "codex_cancelled",
         }
     }
 }
@@ -177,6 +180,54 @@ pub fn run_codex_summary(
     allowed_segment_ids: &HashSet<String>,
     logger: &Logger,
 ) -> Result<MeetingSummaryOutput, CodexError> {
+    let result = run_codex_turn(cfg, creds, prompt, &summary_json_schema())
+        .and_then(|raw| validate_summary_json(&raw, allowed_segment_ids));
+
+    match &result {
+        Ok(out) => logger.info(
+            "codex.summary_completed",
+            &[
+                ("decisions", LogValue::from(out.decisions.len())),
+                ("action_items", LogValue::from(out.action_items.len())),
+            ],
+        ),
+        Err(e) => logger.warn(
+            "codex.summary_failed",
+            &[("code", LogValue::Code(e.code()))],
+        ),
+    }
+
+    result
+}
+
+/// Transporte comum: um turno numa thread efêmera, `read-only`, sem ferramentas e com
+/// `outputSchema` estrito. Devolve o texto bruto da última mensagem do agente; quem chama
+/// valida o JSON. Não registra logs (cada fluxo registra só seus próprios códigos).
+pub fn run_codex_turn(
+    cfg: &CodexRunnerConfig,
+    creds: &CodexCredentials,
+    prompt: &str,
+    output_schema: &Value,
+) -> Result<String, CodexError> {
+    run_codex_turn_while(cfg, creds, prompt, output_schema, || true)
+}
+
+/// Cancela pelo caminho de encerramento do processo quando o escopo do turno muda.
+pub fn run_codex_turn_while(
+    cfg: &CodexRunnerConfig,
+    creds: &CodexCredentials,
+    prompt: &str,
+    output_schema: &Value,
+    is_current: impl Fn() -> bool,
+) -> Result<String, CodexError> {
+    let check_scope = || {
+        if is_current() {
+            Ok(())
+        } else {
+            Err(CodexError::Cancelled)
+        }
+    };
+    check_scope()?;
     let base = std::env::temp_dir().join(format!("pauta-codex-{}", uuid::Uuid::now_v7()));
     let codex_home = base.join("codex-home");
     let cwd = base.join("cwd");
@@ -208,6 +259,7 @@ pub fn run_codex_summary(
     cmd.env("CODEX_HOME", &codex_home);
     cmd.env("ACCESS_TOKEN", &creds.access_token);
 
+    check_scope()?;
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CodexError::BinaryNotFound
@@ -256,6 +308,7 @@ pub fn run_codex_summary(
                          turn_error: &mut Option<CodexError>|
      -> Result<Value, CodexError> {
         loop {
+            check_scope()?;
             let now = Instant::now();
             if now >= deadline {
                 return Err(CodexError::Timeout);
@@ -310,7 +363,7 @@ pub fn run_codex_summary(
         }
     };
 
-    let result: Result<MeetingSummaryOutput, CodexError> = (|| {
+    let result: Result<String, CodexError> = (|| {
         // 1. initialize
         let init_id = next_id;
         next_id += 1;
@@ -370,6 +423,7 @@ pub fn run_codex_summary(
             .to_owned();
 
         // 4. turn/start com outputSchema estrito
+        check_scope()?;
         let turn_req_id = next_id;
         send_json(
             &mut stdin,
@@ -379,7 +433,7 @@ pub fn run_codex_summary(
                 "params": {
                     "threadId": thread_id,
                     "input": [{ "type": "text", "text": prompt, "text_elements": [] }],
-                    "outputSchema": summary_json_schema()
+                    "outputSchema": output_schema
                 }
             }),
         )?;
@@ -399,6 +453,7 @@ pub fn run_codex_summary(
 
         // 5. Aguarda turn/completed
         while !turn_completed {
+            check_scope()?;
             let now = Instant::now();
             if now >= deadline {
                 return Err(CodexError::Timeout);
@@ -440,34 +495,20 @@ pub fn run_codex_summary(
             }
         }
 
+        check_scope()?;
         if tool_blocked {
             return Err(CodexError::ToolAttemptBlocked);
         }
         if let Some(err) = turn_error {
             return Err(err);
         }
-        let raw_output = final_message.ok_or(CodexError::InvalidOutput)?;
-        validate_summary_json(&raw_output, allowed_segment_ids)
+        final_message.ok_or(CodexError::InvalidOutput)
     })();
 
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader_handle.join();
-
-    match &result {
-        Ok(out) => logger.info(
-            "codex.summary_completed",
-            &[
-                ("decisions", LogValue::from(out.decisions.len())),
-                ("action_items", LogValue::from(out.action_items.len())),
-            ],
-        ),
-        Err(e) => logger.warn(
-            "codex.summary_failed",
-            &[("code", LogValue::Code(e.code()))],
-        ),
-    }
 
     result
 }

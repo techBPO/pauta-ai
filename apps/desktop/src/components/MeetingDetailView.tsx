@@ -18,6 +18,7 @@ import {
   type ActionItemStatus,
   extractErrorCode,
   extractErrorMessage,
+  type MeetingAnswer,
   type MeetingDetailDto,
   type MeetingVisibility,
   type SummaryTemplate,
@@ -31,6 +32,7 @@ import {
   formatStatusLabel,
   formatTranscriptForCopy,
 } from "../lib/format.ts";
+import { MeetingQuestionPanel } from "./MeetingQuestionPanel.tsx";
 import { ShareDialog } from "./ShareDialog.tsx";
 import { SummaryPanel } from "./SummaryPanel.tsx";
 import { TranscriptFeed } from "./TranscriptFeed.tsx";
@@ -71,6 +73,10 @@ interface MeetingDetailViewProps {
     id: string,
     status: ActionItemStatus,
   ) => Promise<void>;
+  /** Escopo (conta + workspace + geração) quando a reunião aceita perguntas; `null` oculta. */
+  questionScopeKey?: string | null;
+  onAskQuestion?: (meetingId: string, question: string) => Promise<MeetingAnswer>;
+  onRevalidateCitation?: (meetingId: string, segmentId: string) => Promise<void>;
 }
 
 export function MeetingDetailView({
@@ -89,6 +95,9 @@ export function MeetingDetailView({
   onSaveCustomTemplate,
   onUpdateActionItem,
   onUpdateDecisionStatus,
+  questionScopeKey = null,
+  onAskQuestion,
+  onRevalidateCitation,
 }: MeetingDetailViewProps) {
   const { meeting, segments, gaps, notes: initialNotes, latestSummary } = detail;
   const isReadOnly = Boolean(meeting.remoteReadonly);
@@ -471,6 +480,18 @@ export function MeetingDetailView({
         {/* Coluna principal (rolável): Resumo estruturado + Anotações manuais */}
         <div className="min-w-0 flex-1 overflow-y-auto px-6 py-6">
           <div className="mx-auto max-w-[700px] space-y-6">
+            {questionScopeKey !== null && onAskQuestion && (
+              <MeetingQuestionPanel
+                meetingId={meeting.id}
+                scopeKey={questionScopeKey}
+                codexConnected={codexConnected}
+                segmentIds={segments.map((s) => s.id)}
+                onAsk={onAskQuestion}
+                onRevalidateCitation={onRevalidateCitation}
+                onSelectCitation={handleSelectEvidence}
+                onOpenSettings={onOpenSettings}
+              />
+            )}
             {isReadOnly ? (
               <section className="rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-xs)]">
                 <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">
