@@ -20,11 +20,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::ai::chat::{
     ChatEnvironment, ChatError, ChatScope, MeetingAnswer, answer_meeting_question,
+    revalidate_meeting_citation as confirm_citation,
 };
 use crate::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary, run_codex_turn};
 use crate::ai::oauth::{
-    OAuthError, build_siwc_authorize_url, compute_s256_challenge, exchange_code_for_tokens,
-    generate_pkce_verifier, is_token_expired, parse_oauth_callback, refresh_codex_token,
+    CodexSessionGate, OAuthError, build_siwc_authorize_url, compute_s256_challenge,
+    exchange_code_for_tokens, generate_pkce_verifier, parse_oauth_callback, refresh_codex_token,
 };
 use crate::ai::{
     ActionItemStatus, CodexStatus, SummaryTemplate, SummaryVersion, build_summary_prompt,
@@ -34,7 +35,7 @@ use crate::capture::temp;
 use crate::capture::windows_wasapi::{self, AudioDevice, WasapiBackend};
 use crate::capture::{AudioSource, CaptureGap};
 use crate::logging::{LogValue, Logger};
-use crate::secrets::{CodexCredentials, SecretError, SecretStore, WindowsCredentialStore};
+use crate::secrets::{SecretError, SecretStore, WindowsCredentialStore};
 use crate::session::{RecordingSession, SessionConfig, SessionError, SessionObserver};
 use crate::state::{FailureStage, MeetingEvent, MeetingStatus, TranscriptionMode};
 use crate::storage::{
@@ -47,7 +48,7 @@ use crate::stt::model::{DownloadProgress, ModelError, ModelStatus, ModelStore, S
 use crate::stt::whisper::WhisperCli;
 use crate::stt::{DeepgramRegion, SttProvider, TranscriptSegment};
 use crate::sync::{
-    AuthResult, PautaAccountStatus, SearchHit, SearchSourceRef, SharingUpdateResult, SyncClient,
+    AuthResult, PautaAccountStatus, SearchAccount, SearchHit, SearchSourceRef, SharingUpdateResult, SyncClient,
     SyncError, SyncReport, WorkspaceMemberDto, WorkspaceSummary,
 };
 
@@ -152,6 +153,7 @@ pub struct AppState {
     /// Geração do escopo Pauta (conta, workspace, exclusões). Toda mudança incrementa,
     /// descartando respostas de chat em voo mesmo em A → B → A (Spec 006).
     scope_epoch: Arc<AtomicU64>,
+    codex_session: Arc<CodexSessionGate>,
     logger: Logger,
 }
 
@@ -186,6 +188,7 @@ impl AppState {
             download_cancel: Arc::new(AtomicBool::new(false)),
             downloading: Arc::new(AtomicBool::new(false)),
             scope_epoch: Arc::new(AtomicU64::new(0)),
+            codex_session: Arc::new(CodexSessionGate::default()),
             logger,
         })
     }
@@ -1034,8 +1037,8 @@ fn get_codex_status(state: State<'_, AppState>) -> CmdResult<CodexStatus> {
 
 #[tauri::command]
 fn disconnect_codex(state: State<'_, AppState>) -> CmdResult<()> {
+    state.codex_session.disconnect(state.secrets.as_ref())?;
     state.bump_scope();
-    state.secrets.delete_codex_credentials()?;
     state.logger.info("codex.disconnected", &[]);
     Ok(())
 }
@@ -1043,6 +1046,7 @@ fn disconnect_codex(state: State<'_, AppState>) -> CmdResult<()> {
 /// Fluxo oficial "Sign in with ChatGPT" (SIWC OSS) com PKCE S256 e callback loopback.
 #[tauri::command]
 async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus> {
+    let generation = state.codex_session.generation();
     let ext_host_id = {
         let mut s = state.storage();
         if let Some(existing) = s.get_setting(SETTING_CODEX_HOST_ID)? {
@@ -1061,6 +1065,7 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
     let authorize_url = build_siwc_authorize_url(&oauth_state, &nonce, &challenge, &ext_host_id);
 
     let secrets = state.secrets.clone();
+    let codex_session = state.codex_session.clone();
     let logger = state.logger.clone();
 
     let creds = tauri::async_runtime::spawn_blocking(move || -> Result<crate::secrets::CodexCredentials, OAuthError> {
@@ -1117,14 +1122,13 @@ async fn start_codex_login(state: State<'_, AppState>) -> CmdResult<CodexStatus>
         };
 
         let creds = exchange_code_for_tokens(&cb.client_id, &cb.code, &verifier, &nonce, &ext_host_id)?;
-        secrets
-            .set_codex_credentials(&creds)
-            .map_err(|_| OAuthError::TokenExchangeFailed)?;
+        codex_session.connect(secrets.as_ref(), generation, &creds)?;
         logger.info("codex.connected", &[]);
         Ok(creds)
     })
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))??;
+    state.bump_scope();
 
     Ok(CodexStatus {
         connected: true,
@@ -1170,21 +1174,18 @@ async fn generate_meeting_summary(
     meeting_id: String,
     template_id: String,
 ) -> CmdResult<SummaryVersion> {
-    let mut creds = state
-        .secrets
-        .get_codex_credentials()?
-        .ok_or(CodexError::NotConnected)?;
-
-    if is_token_expired(&creds, crate::storage::now_ms()) {
-        let refreshed = tauri::async_runtime::spawn_blocking({
-            let current = creds.clone();
-            move || refresh_codex_token(&current)
-        })
-        .await
-        .map_err(|_| CommandError::new("internal", "falha interna"))??;
-        state.secrets.set_codex_credentials(&refreshed)?;
-        creds = refreshed;
-    }
+    let codex_session = state.codex_session.clone();
+    let generation = codex_session.generation();
+    let secrets = state.secrets.clone();
+    let creds = tauri::async_runtime::spawn_blocking(move || {
+        codex_session.ready(secrets.as_ref(), generation, now_ms(), refresh_codex_token)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?
+    .map_err(|error| match error {
+        OAuthError::AccessDenied => CommandError::from(CodexError::NotConnected),
+        error => error.into(),
+    })?;
 
     let (detail, template) = {
         let mut s = state.storage();
@@ -1262,7 +1263,22 @@ struct DesktopChatEnv {
     storage: Arc<Mutex<Storage>>,
     scope_epoch: Arc<AtomicU64>,
     runner: CodexRunnerConfig,
-    codex_creds: Option<CodexCredentials>,
+    codex_session: Arc<CodexSessionGate>,
+    codex_generation: u64,
+}
+
+impl DesktopChatEnv {
+    fn new(state: &AppState) -> Self {
+        Self {
+            sync: state.sync.clone(),
+            secrets: state.secrets.clone(),
+            storage: state.storage.clone(),
+            scope_epoch: state.scope_epoch.clone(),
+            runner: resolve_codex_runner(),
+            codex_session: state.codex_session.clone(),
+            codex_generation: state.codex_session.generation(),
+        }
+    }
 }
 
 impl ChatEnvironment for DesktopChatEnv {
@@ -1278,15 +1294,27 @@ impl ChatEnvironment for DesktopChatEnv {
             .ok()
             .flatten()
             .filter(|w| !w.trim().is_empty())?;
+        if self.scope_epoch.load(Ordering::SeqCst) != epoch
+            || self.codex_session.generation() != self.codex_generation
+        {
+            return None;
+        }
         Some(ChatScope {
-            user_id: session.user_id.clone(),
+            account: SearchAccount {
+                user_id: session.user_id.clone(),
+                api_base_url: session.api_base_url.clone(),
+            },
             workspace_id,
             epoch,
         })
     }
 
     fn codex_connected(&self) -> bool {
-        self.codex_creds.is_some()
+        self.secrets
+            .get_codex_credentials()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     fn synced_meeting_workspace(&self, meeting_id: &str) -> Option<String> {
@@ -1311,20 +1339,38 @@ impl ChatEnvironment for DesktopChatEnv {
         question: &str,
     ) -> Result<Vec<SearchHit>, SyncError> {
         self.sync
-            .search_meeting(&scope.workspace_id, meeting_id, question)
+            .search_meeting(&scope.account, &scope.workspace_id, meeting_id, question)
     }
 
     fn revalidate(&self, scope: &ChatScope, sources: &[SearchSourceRef]) -> Result<(), SyncError> {
-        self.sync.revalidate_sources(&scope.workspace_id, sources)
+        self.sync.revalidate_sources(&scope.account, &scope.workspace_id, sources)
     }
 
     fn run_codex(
         &self,
+        scope: &ChatScope,
         prompt: &str,
         output_schema: &serde_json::Value,
-    ) -> Result<String, CodexError> {
-        let creds = self.codex_creds.as_ref().ok_or(CodexError::NotConnected)?;
-        run_codex_turn(&self.runner, creds, prompt, output_schema)
+    ) -> Result<String, ChatError> {
+        if self.scope().as_ref() != Some(scope) {
+            return Err(ChatError::ScopeChanged);
+        }
+        let creds = self
+            .codex_session
+            .ready(
+                self.secrets.as_ref(),
+                self.codex_generation,
+                now_ms(),
+                refresh_codex_token,
+            )
+            .map_err(|error| match error {
+                OAuthError::AccessDenied => ChatError::ScopeChanged,
+                error => ChatError::OAuth(error),
+            })?;
+        if self.scope().as_ref() != Some(scope) {
+            return Err(ChatError::ScopeChanged);
+        }
+        run_codex_turn(&self.runner, &creds, prompt, output_schema).map_err(ChatError::Codex)
     }
 }
 
@@ -1336,33 +1382,7 @@ async fn ask_meeting_question(
     meeting_id: String,
     question: String,
 ) -> CmdResult<MeetingAnswer> {
-    // Checagens locais antes de qualquer rede (inclusive o refresh do token do Codex).
-    if !state.is_sync_opted_in() {
-        return Err(ChatError::PautaNotConnected.into());
-    }
-    let mut creds = state
-        .secrets
-        .get_codex_credentials()?
-        .ok_or(ChatError::CodexNotConnected)?;
-    if is_token_expired(&creds, crate::storage::now_ms()) {
-        let refreshed = tauri::async_runtime::spawn_blocking({
-            let current = creds.clone();
-            move || refresh_codex_token(&current)
-        })
-        .await
-        .map_err(|_| CommandError::new("internal", "falha interna"))??;
-        state.secrets.set_codex_credentials(&refreshed)?;
-        creds = refreshed;
-    }
-
-    let env = DesktopChatEnv {
-        sync: state.sync.clone(),
-        secrets: state.secrets.clone(),
-        storage: state.storage.clone(),
-        scope_epoch: state.scope_epoch.clone(),
-        runner: resolve_codex_runner(),
-        codex_creds: Some(creds),
-    };
+    let env = DesktopChatEnv::new(&state);
     let logger = state.logger.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         answer_meeting_question(&env, &meeting_id, &question, &logger)
@@ -1381,6 +1401,27 @@ async fn ask_meeting_question(
         }
         Err(err) => Err(err.into()),
     }
+}
+
+#[tauri::command]
+async fn revalidate_meeting_citation(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    segment_id: String,
+) -> CmdResult<()> {
+    let env = DesktopChatEnv::new(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_citation(
+            &env,
+            SearchSourceRef {
+                meeting_id,
+                segment_id,
+            },
+        )
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))??;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1833,6 +1874,7 @@ pub fn run() {
             save_custom_template,
             generate_meeting_summary,
             ask_meeting_question,
+            revalidate_meeting_citation,
             update_action_item,
             update_decision_status,
             pauta_get_account_status,

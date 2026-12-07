@@ -2132,6 +2132,8 @@ describe("Pauta Desktop UI (Spec 006 — pergunta com citação)", () => {
     const { backend } = createMockBackend(CONNECTED_STATUS, [syncedMeeting()]);
     const ask = vi.fn(async () => structuredClone(ANSWERED));
     backend.askMeetingQuestion = ask;
+    const revalidate = vi.fn(async () => undefined);
+    Object.assign(backend, { revalidateMeetingCitation: revalidate });
     render(<App backend={backend} />);
 
     await user.click(await screen.findByText("Renovação do contrato"));
@@ -2156,12 +2158,35 @@ describe("Pauta Desktop UI (Spec 006 — pergunta com citação)", () => {
     try {
       await user.click(screen.getByRole("button", { name: /^Transcrição/i }));
       await user.click(source);
+      expect(revalidate).toHaveBeenCalledWith("m-sync-1", "seg-prazo");
       const node = document.querySelector('[data-segment-id="seg-prazo"]');
       expect(node).toHaveAttribute("data-highlighted", "true");
       expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
     } finally {
       HTMLElement.prototype.scrollIntoView = original;
     }
+  });
+
+  it("ao perder acesso à citação, descarta a resposta mesmo com o trecho em cache", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(CONNECTED_STATUS, [syncedMeeting()]);
+    backend.askMeetingQuestion = vi.fn(async () => structuredClone(ANSWERED));
+    const revalidate = vi.fn(async () => {
+      throw { code: "not_found", message: "Reunião não encontrada." };
+    });
+    Object.assign(backend, { revalidateMeetingCitation: revalidate });
+
+    render(<App backend={backend} />);
+    await user.click(await screen.findByText("Renovação do contrato"));
+    await user.type(await screen.findByLabelText(/Pergunta sobre a reunião/i), "Qual é o prazo?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    await user.click(await screen.findByRole("button", { name: /Fonte S1 01:05/i }));
+
+    expect(revalidate).toHaveBeenCalledWith("m-sync-1", "seg-prazo");
+    expect(screen.queryByText("O prazo ficou para quinze de março.")).toBeNull();
+    expect(
+      document.querySelector('[data-segment-id="seg-prazo"][data-highlighted="true"]'),
+    ).toBeNull();
   });
 
   it("mostra insuficiência de evidência e erros 429/403 sem alterar a transcrição", async () => {

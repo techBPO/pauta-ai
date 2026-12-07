@@ -15,6 +15,7 @@ interface MeetingQuestionPanelProps {
   /** Segmentos do detalhe autorizado aberto; citações fora dele não navegam. */
   segmentIds: string[];
   onAsk: (meetingId: string, question: string) => Promise<MeetingAnswer>;
+  onRevalidateCitation?: (meetingId: string, segmentId: string) => Promise<void>;
   onSelectCitation: (segmentIds: string[]) => void;
   onOpenSettings: () => void;
 }
@@ -29,6 +30,7 @@ export function MeetingQuestionPanel({
   codexConnected,
   segmentIds,
   onAsk,
+  onRevalidateCitation,
   onSelectCitation,
   onOpenSettings,
 }: MeetingQuestionPanelProps) {
@@ -54,6 +56,7 @@ export function MeetingQuestionPanel({
     scopeRef.current = `${scopeKey}::${meetingId}`;
     requestSeqRef.current += 1;
     setPending(false);
+    setQuestion("");
     setAnswer(null);
     setError(null);
     setCitationNotice(null);
@@ -82,12 +85,32 @@ export function MeetingQuestionPanel({
     }
   };
 
-  const handleCitation = (citation: MeetingCitation) => {
-    if (citation.meetingId !== meetingId || !segmentIds.includes(citation.segmentId)) {
+  const handleCitation = async (citation: MeetingCitation) => {
+    if (
+      !onRevalidateCitation ||
+      citation.meetingId !== meetingId ||
+      !segmentIds.includes(citation.segmentId)
+    ) {
       setCitationNotice("Trecho indisponível nesta cópia da reunião. Sincronize e tente de novo.");
       return;
     }
+    const seq = requestSeqRef.current;
+    const startScope = scopeRef.current;
+    const isCurrent = () =>
+      mountedRef.current && seq === requestSeqRef.current && startScope === scopeRef.current;
     setCitationNotice(null);
+    try {
+      await onRevalidateCitation(citation.meetingId, citation.segmentId);
+    } catch {
+      if (isCurrent()) {
+        setAnswer(null);
+        setCitationNotice(
+          "Não foi possível confirmar o acesso ao trecho. Sincronize e tente de novo.",
+        );
+      }
+      return;
+    }
+    if (!isCurrent()) return;
     onSelectCitation([citation.segmentId]);
   };
 
@@ -175,7 +198,7 @@ export function MeetingQuestionPanel({
                         type="button"
                         aria-label={`Fonte ${c.label} ${time} — ${c.meetingTitle}`}
                         title={c.meetingTitle}
-                        onClick={() => handleCitation(c)}
+                        onClick={() => void handleCitation(c)}
                         className="font-mono-tabular inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-[background-color,border-color,color,transform] duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] active:scale-[0.97]"
                       >
                         <Clock className="h-2.5 w-2.5 opacity-70" />

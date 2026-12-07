@@ -4,9 +4,11 @@
 //!   `http://127.0.0.1:1455/auth/callback`.
 //! - Nunca lê `~/.codex/auth.json` nem credenciais de outros aplicativos.
 
+use std::sync::Mutex;
+
 use sha2::{Digest, Sha256};
 
-use crate::secrets::CodexCredentials;
+use crate::secrets::{CodexCredentials, SecretStore};
 
 pub const SIWC_CLIENT_ID: &str = "dynamic_agent_client";
 pub const SIWC_ISSUER: &str = "https://auth.openai.com";
@@ -48,6 +50,77 @@ impl OAuthError {
             OAuthError::TokenExchangeFailed => "oauth_token_exchange_failed",
             OAuthError::Timeout => "oauth_timeout",
         }
+    }
+}
+
+/// Serializa mudanças de sessão e separa a renovação de token das operações no cofre.
+#[derive(Default)]
+pub struct CodexSessionGate {
+    generation: Mutex<u64>,
+    refresh: Mutex<()>,
+}
+
+impl CodexSessionGate {
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn disconnect(&self, secrets: &dyn SecretStore) -> Result<(), OAuthError> {
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        secrets
+            .delete_codex_credentials()
+            .map_err(|_| OAuthError::TokenExchangeFailed)?;
+        *generation = generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn connect(
+        &self,
+        secrets: &dyn SecretStore,
+        expected: u64,
+        credentials: &CodexCredentials,
+    ) -> Result<(), OAuthError> {
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *generation != expected {
+            return Err(OAuthError::AccessDenied);
+        }
+        secrets
+            .set_codex_credentials(credentials)
+            .map_err(|_| OAuthError::TokenExchangeFailed)?;
+        *generation = generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn ready(
+        &self,
+        secrets: &dyn SecretStore,
+        expected: u64,
+        now_ms: u64,
+        refresh: impl FnOnce(&CodexCredentials) -> Result<CodexCredentials, OAuthError>,
+    ) -> Result<CodexCredentials, OAuthError> {
+        let _flight = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+        let credentials = {
+            let generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            if *generation != expected {
+                return Err(OAuthError::AccessDenied);
+            }
+            secrets
+                .get_codex_credentials()
+                .map_err(|_| OAuthError::TokenExchangeFailed)?
+                .ok_or(OAuthError::AccessDenied)?
+        };
+        if !is_token_expired(&credentials, now_ms) {
+            return Ok(credentials);
+        }
+        let credentials = refresh(&credentials)?;
+        let generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *generation != expected {
+            return Err(OAuthError::AccessDenied);
+        }
+        secrets
+            .set_codex_credentials(&credentials)
+            .map_err(|_| OAuthError::TokenExchangeFailed)?;
+        Ok(credentials)
     }
 }
 

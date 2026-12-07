@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ai::codex::CodexError;
+use crate::ai::oauth::OAuthError;
 use crate::logging::{LogValue, Logger};
-use crate::sync::{SearchHit, SearchSourceRef, SyncError};
+use crate::sync::{SearchAccount, SearchHit, SearchSourceRef, SyncError};
 
 /// Mesmo teto de `SEARCH_QUERY_MAX_CHARS` no contrato compartilhado.
 pub const CHAT_QUESTION_MAX_CHARS: usize = 500;
@@ -30,7 +31,7 @@ pub const CHAT_TOTAL_MAX_BYTES: usize = 8_000;
 /// workspace ou exclusão local, o que detecta inclusive a sequência A → B → A.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatScope {
-    pub user_id: String,
+    pub account: SearchAccount,
     pub workspace_id: String,
     pub epoch: u64,
 }
@@ -50,7 +51,12 @@ pub trait ChatEnvironment {
     ) -> Result<Vec<SearchHit>, SyncError>;
     fn revalidate(&self, scope: &ChatScope, sources: &[SearchSourceRef]) -> Result<(), SyncError>;
     /// Roda um turno do Codex e devolve o texto bruto da resposta.
-    fn run_codex(&self, prompt: &str, output_schema: &Value) -> Result<String, CodexError>;
+    fn run_codex(
+        &self,
+        scope: &ChatScope,
+        prompt: &str,
+        output_schema: &Value,
+    ) -> Result<String, ChatError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +112,8 @@ pub enum ChatError {
     Sync(SyncError),
     #[error(transparent)]
     Codex(CodexError),
+    #[error(transparent)]
+    OAuth(OAuthError),
 }
 
 impl ChatError {
@@ -119,6 +127,7 @@ impl ChatError {
             ChatError::SourcesUnavailable => "chat_sources_unavailable",
             ChatError::Sync(e) => e.code(),
             ChatError::Codex(e) => e.code(),
+            ChatError::OAuth(e) => e.code(),
         }
     }
 }
@@ -309,6 +318,31 @@ fn is_not_found(err: &SyncError) -> bool {
     matches!(err, SyncError::Api { status: 404, .. })
 }
 
+fn revalidate_chat_sources(
+    env: &dyn ChatEnvironment,
+    scope: &ChatScope,
+    sources: &[SearchSourceRef],
+) -> Result<(), ChatError> {
+    ensure_same_scope(env, scope)?;
+    env.revalidate(scope, sources).map_err(|e| match e {
+        e if is_not_found(&e) => ChatError::SourcesUnavailable,
+        e => ChatError::Sync(e),
+    })?;
+    ensure_same_scope(env, scope)
+}
+
+/// Confirma a leitura da fonte antes de destacar uma citação no detalhe local.
+pub fn revalidate_meeting_citation(
+    env: &dyn ChatEnvironment,
+    source: SearchSourceRef,
+) -> Result<(), ChatError> {
+    let scope = env.scope().ok_or(ChatError::PautaNotConnected)?;
+    if env.synced_meeting_workspace(&source.meeting_id).as_deref() != Some(&scope.workspace_id) {
+        return Err(ChatError::MeetingNotAvailable);
+    }
+    revalidate_chat_sources(env, &scope, &[source])
+}
+
 fn answer_inner(
     env: &dyn ChatEnvironment,
     meeting_id: &str,
@@ -346,13 +380,10 @@ fn answer_inner(
     }
 
     let prompt = build_chat_prompt(question, &hits);
-    let raw = env
-        .run_codex(&prompt, &chat_answer_json_schema())
-        .map_err(ChatError::Codex)?;
+    let raw = env.run_codex(&scope, &prompt, &chat_answer_json_schema())?;
     let output = validate_chat_answer_json(&raw, hits.len()).map_err(ChatError::Codex)?;
 
     // Revalida o turno inteiro após o Codex; o escopo é conferido antes e depois.
-    ensure_same_scope(env, &scope)?;
     let sources: Vec<SearchSourceRef> = hits
         .iter()
         .map(|h| SearchSourceRef {
@@ -360,11 +391,7 @@ fn answer_inner(
             segment_id: h.segment_id.clone(),
         })
         .collect();
-    env.revalidate(&scope, &sources).map_err(|e| match e {
-        e if is_not_found(&e) => ChatError::SourcesUnavailable,
-        e => ChatError::Sync(e),
-    })?;
-    ensure_same_scope(env, &scope)?;
+    revalidate_chat_sources(env, &scope, &sources)?;
 
     let answer = if output.status == "answered" {
         let citations = output

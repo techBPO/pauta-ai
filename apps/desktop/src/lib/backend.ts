@@ -255,6 +255,7 @@ export interface DesktopBackend {
   ): Promise<SummaryTemplate>;
   generateMeetingSummary(meetingId: string, templateId: string): Promise<SummaryVersion>;
   askMeetingQuestion?(meetingId: string, question: string): Promise<MeetingAnswer>;
+  revalidateMeetingCitation?(meetingId: string, segmentId: string): Promise<void>;
   updateActionItem(
     id: string,
     title: string,
@@ -365,6 +366,8 @@ export function createTauriBackend(): DesktopBackend {
       invoke<SummaryVersion>("generate_meeting_summary", { meetingId, templateId }),
     askMeetingQuestion: (meetingId, question) =>
       invoke<MeetingAnswer>("ask_meeting_question", { meetingId, question }),
+    revalidateMeetingCitation: (meetingId, segmentId) =>
+      invoke<void>("revalidate_meeting_citation", { meetingId, segmentId }),
     updateActionItem: (id, title, assignee, dueDate, status) =>
       invoke<void>("update_action_item", { id, title, assignee, dueDate, status }),
     updateDecisionStatus: (id, status) => invoke<void>("update_decision_status", { id, status }),

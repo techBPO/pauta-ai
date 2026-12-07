@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use pauta_desktop::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary};
 use pauta_desktop::ai::oauth::{
-    JwksDocument, OAuthCallback, OAuthError, SIWC_CLIENT_ID, SIWC_ISSUER, base64url_encode,
-    build_siwc_authorize_url, compute_s256_challenge, generate_pkce_verifier, is_token_expired,
-    is_valid_siwc_issuer, parse_oauth_callback, validate_id_token,
+    CodexSessionGate, JwksDocument, OAuthCallback, OAuthError, SIWC_CLIENT_ID, SIWC_ISSUER,
+    base64url_encode, build_siwc_authorize_url, compute_s256_challenge, generate_pkce_verifier,
+    is_token_expired, is_valid_siwc_issuer, parse_oauth_callback, validate_id_token,
 };
 use pauta_desktop::ai::{
     SummaryTemplate, SummaryTemplateKind, build_summary_prompt, is_valid_iso_date,
@@ -19,7 +19,7 @@ use pauta_desktop::ai::{
 };
 use pauta_desktop::capture::AudioSource;
 use pauta_desktop::logging::{LogSink, Logger};
-use pauta_desktop::secrets::CodexCredentials;
+use pauta_desktop::secrets::{CodexCredentials, MemorySecretStore, SecretStore};
 use pauta_desktop::stt::TranscriptSegment;
 use proptest::prelude::*;
 
@@ -52,6 +52,26 @@ fn test_creds(token: &str) -> CodexCredentials {
         client_id: SIWC_CLIENT_ID.into(),
         ext_agent_host_id: "urn:uuid:00000000-0000-7000-8000-000000000042".into(),
         account_label: Some("ChatGPT plan".into()),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+    #[test]
+    fn refresh_em_voo_nao_restabelece_credencial_desconectada(token in "[a-z]{1,30}") {
+        let gate = CodexSessionGate::default();
+        let secrets = MemorySecretStore::default();
+        let mut expired = test_creds(&token);
+        expired.expires_at_ms = 0;
+        secrets.set_codex_credentials(&expired).unwrap();
+
+        let result = gate.ready(&secrets, gate.generation(), 1_000, |_| {
+            gate.disconnect(&secrets).unwrap();
+            Ok(test_creds("renovado"))
+        });
+
+        prop_assert_eq!(result, Err(OAuthError::AccessDenied));
+        prop_assert!(secrets.get_codex_credentials().unwrap().is_none());
     }
 }
 
@@ -656,12 +676,12 @@ mod chat {
     use super::*;
     use pauta_desktop::ai::chat::{
         AnswerStatus, CHAT_EXCERPT_MAX_BYTES, CHAT_MAX_EXCERPTS, CHAT_QUESTION_MAX_CHARS,
-        CHAT_TOTAL_MAX_BYTES, ChatEnvironment, ChatScope, answer_meeting_question,
+        CHAT_TOTAL_MAX_BYTES, ChatEnvironment, ChatError, ChatScope, answer_meeting_question,
         build_chat_prompt, chat_answer_json_schema, enforce_excerpt_budget,
         validate_chat_answer_json,
     };
     use pauta_desktop::ai::codex::run_codex_turn;
-    use pauta_desktop::sync::{SearchHit, SearchSourceRef, SyncError};
+    use pauta_desktop::sync::{SearchAccount, SearchHit, SearchSourceRef, SyncError};
     use serde_json::Value;
 
     const MEETING: &str = "0193a000-0000-7000-8000-00000000c0de";
@@ -688,7 +708,10 @@ mod chat {
 
     fn scope(user: &str, epoch: u64) -> ChatScope {
         ChatScope {
-            user_id: user.into(),
+            account: SearchAccount {
+                user_id: user.into(),
+                api_base_url: "http://127.0.0.1:3000".into(),
+            },
             workspace_id: WORKSPACE.into(),
             epoch,
         }
@@ -777,7 +800,12 @@ mod chat {
             }
             Ok(())
         }
-        fn run_codex(&self, prompt: &str, output_schema: &Value) -> Result<String, CodexError> {
+        fn run_codex(
+            &self,
+            _scope: &ChatScope,
+            prompt: &str,
+            output_schema: &Value,
+        ) -> Result<String, ChatError> {
             assert_eq!(output_schema, &chat_answer_json_schema());
             self.calls.lock().unwrap().push("codex");
             self.prompts.lock().unwrap().push(prompt.to_owned());
@@ -789,6 +817,7 @@ mod chat {
                 .unwrap()
                 .take()
                 .expect("um turno por pergunta")
+                .map_err(ChatError::Codex)
         }
     }
 
@@ -968,9 +997,8 @@ mod chat {
             // Troca de workspace ativo.
             Box::new(|env: &FakeEnv| {
                 *env.scope.lock().unwrap() = Some(ChatScope {
-                    user_id: USER_A.into(),
                     workspace_id: "00000000-0000-7000-8000-0000000000bb".into(),
-                    epoch: 2,
+                    ..scope(USER_A, 2)
                 })
             }),
             // Troca de conta para B.

@@ -569,6 +569,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   };
 
   const handleDisconnectCodex = async () => {
+    setScopeGeneration((g) => g + 1);
     await backend.disconnectCodex();
     setAppStatus((prev) =>
       prev ? { ...prev, codexConnected: false, codexAccountLabel: null } : prev,
@@ -778,7 +779,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     if (!account.userId || !account.activeWorkspaceId) return null;
     if (meeting.workspaceId !== account.activeWorkspaceId) return null;
     if (!meeting.syncedAt && !meeting.remoteReadonly) return null;
-    return `${account.userId}|${account.activeWorkspaceId}#${scopeGeneration}`;
+    return `${account.userId}|${account.activeWorkspaceId}|${appStatus.codexConnected}#${scopeGeneration}`;
   };
 
   const handleAskQuestion = async (meetingId: string, question: string) => {
@@ -961,6 +962,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             onUpdateDecisionStatus={handleUpdateDecisionStatus}
             questionScopeKey={questionScopeKeyFor(selectedDetail.meeting)}
             onAskQuestion={handleAskQuestion}
+            onRevalidateCitation={backend.revalidateMeetingCitation}
           />
         ) : (
           <div className="animate-surface-in flex flex-1 flex-col items-center justify-center p-8 text-center">

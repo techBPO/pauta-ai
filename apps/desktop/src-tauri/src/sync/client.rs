@@ -43,6 +43,8 @@ pub enum SyncError {
     NotConnected,
     #[error("sua sessão expirou; entre novamente para retomar a sincronização (seus dados locais foram preservados)")]
     SessionExpired,
+    #[error("a conta Pauta mudou durante a operação")]
+    AccountChanged,
     #[error("acesso ao workspace ativo foi revogado")]
     WorkspaceAccessRevoked,
     #[error("um trecho ou lacuna da reunião excede o limite de tamanho da sincronização")]
@@ -69,6 +71,7 @@ impl SyncError {
             SyncError::InvalidBaseUrl => "invalid_base_url",
             SyncError::NotConnected => "not_connected",
             SyncError::SessionExpired => "session_expired",
+            SyncError::AccountChanged => "chat_scope_changed",
             SyncError::WorkspaceAccessRevoked => "workspace_access_revoked",
             SyncError::PayloadTooLarge => "payload_too_large",
             SyncError::Api { status, code, .. } => match (status, code.as_str()) {
@@ -604,10 +607,32 @@ struct SharingApiResponse {
     sync_revision: u64,
 }
 
+/// Identidade da sessão para requisições que carregam o conteúdo de um turno.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchAccount {
+    pub user_id: String,
+    pub api_base_url: String,
+}
+
+impl SearchAccount {
+    fn require_current(
+        expected: Option<&Self>,
+        actual: &PautaSessionCredentials,
+    ) -> Result<(), SyncError> {
+        if expected.is_some_and(|account| {
+            account.user_id != actual.user_id || account.api_base_url != actual.api_base_url
+        }) {
+            return Err(SyncError::AccountChanged);
+        }
+        Ok(())
+    }
+}
+
 /// Cliente HTTP do Pauta com refresh serializado (single-flight) e opt-in estrito (INV-04).
 pub struct SyncClient {
     secrets: Arc<dyn SecretStore>,
     refresh_mutex: Arc<Mutex<()>>,
+    session_write_mutex: Mutex<()>,
     logger: Logger,
     agent: ureq::Agent,
 }
@@ -621,6 +646,7 @@ impl SyncClient {
             .build();
         Self {
             secrets,
+            session_write_mutex: Mutex::new(()),
             refresh_mutex: Arc::new(Mutex::new(())),
             logger,
             agent: ureq::Agent::new_with_config(config),
@@ -738,14 +764,36 @@ impl SyncClient {
         &self,
         stale_access_token: &str,
     ) -> Result<PautaSessionCredentials, SyncError> {
-        let _guard = self
-            .refresh_mutex
+        self.refresh_session_for(stale_access_token, None)
+    }
+
+    fn session_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.session_write_mutex
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn require_unchanged_session(
+        &self,
+        original: &PautaSessionCredentials,
+    ) -> Result<(), SyncError> {
+        if self.secrets.get_pauta_session()?.as_ref() != Some(original) {
+            return Err(SyncError::AccountChanged);
+        }
+        Ok(())
+    }
+
+    fn refresh_session_for(
+        &self,
+        stale_access_token: &str,
+        expected: Option<&SearchAccount>,
+    ) -> Result<PautaSessionCredentials, SyncError> {
+        let _guard = self.refresh_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let current = self
             .secrets
             .get_pauta_session()?
             .ok_or(SyncError::SessionExpired)?;
+        SearchAccount::require_current(expected, &current)?;
         if current.access_token != stale_access_token
             && current.expires_at_ms > now_ms().saturating_add(REFRESH_SKEW_MS)
         {
@@ -765,6 +813,8 @@ impl SyncClient {
 
         if status == 401 {
             zero_string(&mut text);
+            let _write = self.session_write();
+            self.require_unchanged_session(&current)?;
             let _ = self.secrets.delete_pauta_session();
             return Err(SyncError::SessionExpired);
         }
@@ -788,6 +838,8 @@ impl SyncClient {
             user_email: current.user_email.clone(),
             user_name: current.user_name.clone(),
         };
+        let _write = self.session_write();
+        self.require_unchanged_session(&current)?;
         self.secrets.set_pauta_session(&updated)?;
         Ok(updated)
     }
@@ -798,22 +850,35 @@ impl SyncClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, String, PautaSessionCredentials), SyncError> {
+        self.authed_request_for(method, path, body, None)
+    }
+
+    fn authed_request_for(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        expected: Option<&SearchAccount>,
+    ) -> Result<(u16, String, PautaSessionCredentials), SyncError> {
         let mut creds = self
             .secrets
             .get_pauta_session()?
             .ok_or(SyncError::NotConnected)?;
+        SearchAccount::require_current(expected, &creds)?;
         if creds.expires_at_ms <= now_ms().saturating_add(REFRESH_SKEW_MS) {
-            creds = self.refresh_session_single_flight(&creds.access_token)?;
+            creds = self.refresh_session_for(&creds.access_token, expected)?;
         }
 
         let url = format!("{}{path}", creds.api_base_url);
         let (status, text) = self.send_raw(method, &url, Some(&creds.access_token), body)?;
         if status == 401 {
-            let refreshed = self.refresh_session_single_flight(&creds.access_token)?;
+            let refreshed = self.refresh_session_for(&creds.access_token, expected)?;
             let retry_url = format!("{}{path}", refreshed.api_base_url);
             let (retry_status, retry_text) =
                 self.send_raw(method, &retry_url, Some(&refreshed.access_token), body)?;
             if retry_status == 401 {
+                let _write = self.session_write();
+                self.require_unchanged_session(&refreshed)?;
                 let _ = self.secrets.delete_pauta_session();
                 return Err(SyncError::SessionExpired);
             }
@@ -894,7 +959,10 @@ impl SyncClient {
             user_email: parsed.user.email.clone(),
             user_name: parsed.user.name.clone(),
         };
-        self.secrets.set_pauta_session(&creds)?;
+        {
+            let _write = self.session_write();
+            self.secrets.set_pauta_session(&creds)?;
+        }
         let workspaces = self.list_workspaces().unwrap_or_default();
         Ok(AuthResult {
             user_id: parsed.user.id,
@@ -906,11 +974,16 @@ impl SyncClient {
     }
 
     pub fn logout(&self) -> Result<(), SyncError> {
-        if let Some(creds) = self.secrets.get_pauta_session()? {
+        let removed = {
+            let _write = self.session_write();
+            let credentials = self.secrets.get_pauta_session()?;
+            self.secrets.delete_pauta_session()?;
+            credentials
+        };
+        if let Some(creds) = removed {
             let url = format!("{}/v1/auth/logout", creds.api_base_url);
             let _ = self.send_raw("POST", &url, Some(&creds.access_token), None);
         }
-        self.secrets.delete_pauta_session()?;
         self.logger.info("sync.auth_logout", &[]);
         Ok(())
     }
@@ -1022,6 +1095,7 @@ impl SyncClient {
     /// A pergunta segue só no corpo; nem ela nem os trechos entram em logs.
     pub fn search_meeting(
         &self,
+        account: &SearchAccount,
         workspace_id: &str,
         meeting_id: &str,
         query: &str,
@@ -1031,7 +1105,8 @@ impl SyncClient {
             "meetingIds": [meeting_id],
             "query": query,
         });
-        let (status, mut text, _) = self.authed_request("POST", "/v1/search", Some(&payload))?;
+        let (status, mut text, _) =
+            self.authed_request_for("POST", "/v1/search", Some(&payload), Some(account))?;
         self.logger
             .info("sync.search", &[("status", LogValue::from(status as u64))]);
         if !(200..300).contains(&status) {
@@ -1047,12 +1122,17 @@ impl SyncClient {
     /// `POST /v1/search/revalidate`: `Ok` só quando a API confirma (`204`) todas as fontes.
     pub fn revalidate_sources(
         &self,
+        account: &SearchAccount,
         workspace_id: &str,
         sources: &[SearchSourceRef],
     ) -> Result<(), SyncError> {
         let payload = json!({ "workspaceId": workspace_id, "sources": sources });
-        let (status, mut text, _) =
-            self.authed_request("POST", "/v1/search/revalidate", Some(&payload))?;
+        let (status, mut text, _) = self.authed_request_for(
+            "POST",
+            "/v1/search/revalidate",
+            Some(&payload),
+            Some(account),
+        )?;
         self.logger.info(
             "sync.search_revalidate",
             &[("status", LogValue::from(status as u64))],
@@ -1353,8 +1433,7 @@ impl SyncClient {
         detail: &crate::storage::MeetingDetail,
     ) -> Result<PushOutcome, SyncError> {
         // Valida os lotes antes de qualquer chamada HTTP para evitar envio parcial ou > 256 KiB.
-        let segment_batches =
-            split_segments_and_gaps_into_batches(&detail.segments, &detail.gaps)?;
+        let segment_batches = split_segments_and_gaps_into_batches(&detail.segments, &detail.gaps)?;
 
         let m = &detail.meeting;
         let title = if m.title.trim().is_empty() {
@@ -1381,8 +1460,11 @@ impl SyncClient {
             meeting_body["baseRevision"] = json!(m.sync_revision);
         }
 
-        let (m_status, m_text, _) =
-            self.authed_request("PUT", &format!("/v1/meetings/{}", m.id), Some(&meeting_body))?;
+        let (m_status, m_text, _) = self.authed_request(
+            "PUT",
+            &format!("/v1/meetings/{}", m.id),
+            Some(&meeting_body),
+        )?;
         if m_status == 410 {
             return Ok(PushOutcome::DeletedRemote);
         }
@@ -1575,7 +1657,8 @@ fn convert_remote_detail(remote: RemoteMeetingDetailApiResponse) -> Option<Remot
                 id: d.id,
                 text: d.text,
                 segment_ids: d.segment_ids,
-                status: ActionItemStatus::parse(&d.status).unwrap_or(ActionItemStatus::PendingReview),
+                status: ActionItemStatus::parse(&d.status)
+                    .unwrap_or(ActionItemStatus::PendingReview),
             })
             .collect();
         let action_items = s

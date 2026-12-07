@@ -1191,12 +1191,19 @@ fn apply_workspace_change_and_purge_e_atomico_em_erro_e_sucesso() {
 
 mod search {
     use super::*;
-    use pauta_desktop::sync::SearchSourceRef;
+    use pauta_desktop::sync::{SearchAccount, SearchSourceRef};
 
     const WS: &str = "00000000-0000-7000-8000-0000000000aa";
     const MEETING: &str = "0193a000-0000-7000-8000-00000000c0de";
     const QUERY_CANARY: &str = "consultacanaria5531";
     const TEXT_CANARY: &str = "segmentocanario8802";
+
+    fn account(server: &MockServer) -> SearchAccount {
+        SearchAccount {
+            user_id: "00000000-0000-7000-8000-000000000001".into(),
+            api_base_url: server.base_url.clone(),
+        }
+    }
 
     fn connected_client(server: &MockServer) -> (SyncClient, Arc<MemoryLogSink>) {
         let secrets = Arc::new(MemorySecretStore::new());
@@ -1239,7 +1246,9 @@ mod search {
         });
         let (client, sink) = connected_client(&server);
         let question = format!("Qual é o prazo? {QUERY_CANARY}");
-        let hits = client.search_meeting(WS, MEETING, &question).unwrap();
+        let hits = client
+            .search_meeting(&account(&server), WS, MEETING, &question)
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].segment_id, "seg-prazo");
         assert_eq!(hits[0].start_ms, 65_000);
@@ -1273,11 +1282,12 @@ mod search {
         let secrets = Arc::new(MemorySecretStore::new());
         let offline = SyncClient::new(secrets, Logger::new(Arc::new(MemoryLogSink::default())));
         assert!(matches!(
-            offline.search_meeting(WS, MEETING, "prazo"),
+            offline.search_meeting(&account(&server), WS, MEETING, "prazo"),
             Err(SyncError::NotConnected)
         ));
         assert!(matches!(
             offline.revalidate_sources(
+                &account(&server),
                 WS,
                 &[SearchSourceRef {
                     meeting_id: MEETING.into(),
@@ -1289,7 +1299,9 @@ mod search {
         assert!(server.requests().is_empty());
 
         let (client, _) = connected_client(&server);
-        let err = client.search_meeting(WS, MEETING, "prazo").unwrap_err();
+        let err = client
+            .search_meeting(&account(&server), WS, MEETING, "prazo")
+            .unwrap_err();
         assert_eq!(err.code(), "not_found");
     }
 
@@ -1320,7 +1332,9 @@ mod search {
                 segment_id: "seg-orcamento".into(),
             },
         ];
-        client.revalidate_sources(WS, &sources).unwrap();
+        client
+            .revalidate_sources(&account(&server), WS, &sources)
+            .unwrap();
         let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
         assert_eq!(
             body,
@@ -1335,7 +1349,10 @@ mod search {
 
         *status.lock().unwrap() = 404;
         assert_eq!(
-            client.revalidate_sources(WS, &sources).unwrap_err().code(),
+            client
+                .revalidate_sources(&account(&server), WS, &sources)
+                .unwrap_err()
+                .code(),
             "not_found"
         );
     }
@@ -1346,8 +1363,33 @@ mod search {
             MockServer::start(|_| (200, json!({ "items": [{ "meetingId": 1 }] }).to_string()));
         let (client, _) = connected_client(&server);
         assert!(matches!(
-            client.search_meeting(WS, MEETING, "prazo"),
+            client.search_meeting(&account(&server), WS, MEETING, "prazo"),
             Err(SyncError::InvalidResponse)
         ));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 16, failure_persistence: None, ..ProptestConfig::default() })]
+        #[test]
+        fn busca_nao_envia_conteudo_para_conta_ou_endpoint_substituido(question in "[a-z]{1,40}") {
+            let server = MockServer::start(|_| (200, hits_body(MEETING)));
+            let (client, _) = connected_client(&server);
+            let mut changed_user = account(&server);
+            changed_user.user_id = "00000000-0000-7000-8000-000000000002".into();
+            let mut changed_server = account(&server);
+            changed_server.api_base_url.push_str("/other");
+
+            for stale_account in [changed_user, changed_server] {
+                prop_assert!(matches!(
+                    client.search_meeting(&stale_account, WS, MEETING, &question),
+                    Err(SyncError::AccountChanged)
+                ));
+                let result = client.revalidate_sources(&stale_account, WS, &[SearchSourceRef {
+                        meeting_id: MEETING.into(), segment_id: "seg-prazo".into()
+                    }]);
+                prop_assert!(matches!(result, Err(SyncError::AccountChanged)));
+            }
+            prop_assert!(server.requests().is_empty());
+        }
     }
 }

@@ -76,6 +76,7 @@ interface MeetingDetailViewProps {
   /** Escopo (conta + workspace + geração) quando a reunião aceita perguntas; `null` oculta. */
   questionScopeKey?: string | null;
   onAskQuestion?: (meetingId: string, question: string) => Promise<MeetingAnswer>;
+  onRevalidateCitation?: (meetingId: string, segmentId: string) => Promise<void>;
 }
 
 export function MeetingDetailView({
@@ -96,6 +97,7 @@ export function MeetingDetailView({
   onUpdateDecisionStatus,
   questionScopeKey = null,
   onAskQuestion,
+  onRevalidateCitation,
 }: MeetingDetailViewProps) {
   const { meeting, segments, gaps, notes: initialNotes, latestSummary } = detail;
   const isReadOnly = Boolean(meeting.remoteReadonly);
@@ -485,6 +487,7 @@ export function MeetingDetailView({
                 codexConnected={codexConnected}
                 segmentIds={segments.map((s) => s.id)}
                 onAsk={onAskQuestion}
+                onRevalidateCitation={onRevalidateCitation}
                 onSelectCitation={handleSelectEvidence}
                 onOpenSettings={onOpenSettings}
               />
