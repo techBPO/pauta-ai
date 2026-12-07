@@ -2,18 +2,24 @@ import { Prisma, type PrismaClient } from "@pauta/database";
 import {
   applySnippetBudget,
   createApiError,
+  EMBEDDING_MODEL,
+  formatPgVector,
   normalizeMeetingSelection,
+  type SafeLogger,
   SEARCH_LIMIT_DEFAULT,
   SEARCH_LIMIT_MAX,
   SEARCH_MEETING_SELECTION_MAX,
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_REVALIDATE_MAX_SOURCES,
+  SEARCH_RRF_K,
+  SEARCH_SEMANTIC_MIN_COSINE,
   SEARCH_SNIPPET_MAX_BYTES,
   SEARCH_TOTAL_MAX_BYTES,
   type SearchHit,
 } from "@pauta/shared";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { type EmbeddingProvider, embeddingErrorCode, embedValidated } from "../lib/embeddings.ts";
 import type { createRequireAuth } from "../plugins/auth.ts";
 
 // Mesmo formato aceito pelas rotas de reunião e segmento (Spec 005).
@@ -85,6 +91,82 @@ function authorizedMeetingsSql(
       )`;
 }
 
+/**
+ * Ordenação textual da Fatia 1/2: lexemas em comum, correspondência completa, `ts_rank_cd`.
+ * A pontuação só depende do próprio segmento (sem estatística do corpus).
+ */
+const TEXT_SCORED_SQL = Prisma.sql`
+  SELECT a.*,
+         cardinality(ARRAY(
+           SELECT unnest(tsvector_to_array(a.doc))
+           INTERSECT
+           SELECT unnest(q.lexemes)
+         )) AS matched,
+         (a.doc @@ q.full_query) AS full_match,
+         ts_rank_cd(a.doc, q.full_query) AS full_rank
+  FROM authorized_segments a CROSS JOIN q`;
+
+/**
+ * Busca híbrida (Fatia 3). Os ranks textual e semântico são calculados só dentro de
+ * `authorized_segments` e combinados por Reciprocal Rank Fusion; a distância vetorial é
+ * exata (`<=>`) e usa apenas vetores da versão de modelo vigente cujo hash ainda confere
+ * com o texto atual. Abaixo do cosseno mínimo, um trecho só entra pela evidência textual.
+ * O desempate termina em `start_ms ASC, id ASC` e o limite vem depois da fusão.
+ */
+function hybridHitsSql(queryVector: string, modelVersion: string, limit: number) {
+  return Prisma.sql`
+      text_ranked AS (
+        SELECT id, row_number() OVER (
+                 ORDER BY matched DESC, full_match DESC, full_rank DESC, start_ms ASC, id ASC
+               ) AS rank
+        FROM (${TEXT_SCORED_SQL}) t
+        WHERE matched > 0
+      ),
+      semantic_scored AS (
+        SELECT a.id, a.start_ms,
+               1 - (se.embedding <=> ${queryVector}::vector(384)) AS cosine
+        FROM authorized_segments a
+        JOIN segment_embeddings se
+          ON se.segment_id = a.id
+         AND se.model_version = ${modelVersion}
+         AND se.content_sha256 = encode(sha256(convert_to(a.text, 'UTF8')), 'hex')
+      ),
+      semantic_ranked AS (
+        SELECT id, row_number() OVER (ORDER BY cosine DESC, start_ms ASC, id ASC) AS rank
+        FROM semantic_scored
+        WHERE cosine >= ${SEARCH_SEMANTIC_MIN_COSINE}::float8
+      ),
+      fused AS (
+        SELECT a.*,
+               COALESCE(1::numeric / (${SEARCH_RRF_K}::int + t.rank), 0)
+             + COALESCE(1::numeric / (${SEARCH_RRF_K}::int + v.rank), 0) AS score
+        FROM authorized_segments a
+        LEFT JOIN text_ranked t ON t.id = a.id
+        LEFT JOIN semantic_ranked v ON v.id = a.id
+        WHERE t.id IS NOT NULL OR v.id IS NOT NULL
+      ),
+      hits AS (
+        SELECT *, row_number() OVER (ORDER BY score DESC, start_ms ASC, id ASC) AS ord
+        FROM fused
+        ORDER BY ord
+        LIMIT ${limit}
+      )`;
+}
+
+function textHitsSql(limit: number) {
+  return Prisma.sql`
+      scored AS (${TEXT_SCORED_SQL}),
+      hits AS (
+        SELECT *, row_number() OVER (
+                    ORDER BY matched DESC, full_match DESC, full_rank DESC, start_ms ASC, id ASC
+                  ) AS ord
+        FROM scored
+        WHERE matched > 0
+        ORDER BY ord
+        LIMIT ${limit}
+      )`;
+}
+
 interface SearchRow {
   is_member: boolean;
   authorized_meetings: number;
@@ -102,9 +184,27 @@ export function registerSearchRoutes(
   deps: {
     prisma: PrismaClient;
     requireAuth: ReturnType<typeof createRequireAuth>;
+    /** Motor local de embeddings; ausente ou falhando, a busca segue só pelo texto. */
+    embeddingProvider?: EmbeddingProvider | null;
+    logger?: SafeLogger;
   },
 ): void {
-  const { prisma, requireAuth } = deps;
+  const { prisma, requireAuth, logger } = deps;
+  const embeddingProvider = deps.embeddingProvider ?? null;
+
+  /** Vetor da consulta pelo caminho local, ou `null` (busca só textual). Nunca loga a consulta. */
+  async function embedQuery(query: string): Promise<string | null> {
+    if (!embeddingProvider) return null;
+    try {
+      const [vector] = await embedValidated(embeddingProvider, [
+        `${EMBEDDING_MODEL.queryPrefix}${query}`,
+      ]);
+      return vector ? formatPgVector(vector) : null;
+    } catch (err) {
+      logger?.warn("search.semantic.unavailable", { errorCode: embeddingErrorCode(err) });
+      return null;
+    }
+  }
 
   // POST /v1/search — a pergunta fica no corpo; nunca na URL nem nos logs.
   app.post("/v1/search", async (req, reply) => {
@@ -116,10 +216,15 @@ export function registerSearchRoutes(
       return reply.code(400).send(createApiError("validation_error", "Busca inválida."));
     }
     const { workspaceId, meetingIds, query, limit } = parsed.data;
+    const queryVector = await embedQuery(query);
+    const hitsSql =
+      queryVector === null
+        ? textHitsSql(limit)
+        : hybridHitsSql(queryVector, embeddingProvider?.modelVersion ?? "", limit);
 
-    // Uma única consulta: autorização materializada antes da correspondência textual, do
-    // ranking e do limite. Pontuação só depende do próprio segmento (sem estatística do corpus),
-    // então segmentos inacessíveis nunca alteram os hits do ator.
+    // Uma única consulta: autorização materializada antes da correspondência textual, da
+    // distância vetorial, da fusão, do limiar e do limite. Pontuações e ranks só dependem de
+    // segmentos autorizados, então conteúdo inacessível nunca altera os hits do ator.
     const rows = await prisma.$queryRaw<SearchRow[]>`
       WITH authorized_meetings AS MATERIALIZED (
         ${authorizedMeetingsSql(auth.userId, workspaceId, meetingIds)}
@@ -136,23 +241,7 @@ export function registerSearchRoutes(
         SELECT plainto_tsquery('portuguese', ${query}) AS full_query,
                tsvector_to_array(to_tsvector('portuguese', ${query})) AS lexemes
       ),
-      scored AS (
-        SELECT a.*,
-               cardinality(ARRAY(
-                 SELECT unnest(tsvector_to_array(a.doc))
-                 INTERSECT
-                 SELECT unnest(q.lexemes)
-               )) AS matched,
-               (a.doc @@ q.full_query) AS full_match,
-               ts_rank_cd(a.doc, q.full_query) AS full_rank
-        FROM authorized_segments a CROSS JOIN q
-      ),
-      hits AS (
-        SELECT * FROM scored
-        WHERE matched > 0
-        ORDER BY matched DESC, full_match DESC, full_rank DESC, start_ms ASC, id ASC
-        LIMIT ${limit}
-      )
+      ${hitsSql}
       SELECT EXISTS (
                SELECT 1 FROM memberships mb
                WHERE mb.workspace_id = ${workspaceId}::uuid AND mb.user_id = ${auth.userId}::uuid
@@ -162,9 +251,9 @@ export function registerSearchRoutes(
              h.id AS segment_id, h.start_ms, h.end_ms, h.text
       FROM (SELECT 1) AS one
       LEFT JOIN LATERAL (
-        SELECT * FROM hits
-        ORDER BY matched DESC, full_match DESC, full_rank DESC, start_ms ASC, id ASC
-      ) h ON true`;
+        SELECT * FROM hits ORDER BY ord
+      ) h ON true
+      ORDER BY h.ord`;
 
     // Inexistente e inacessível recebem a mesma resposta (precedência 404, INV-07): sem
     // membership atual no workspace, ou seleção explícita com qualquer reunião fora do

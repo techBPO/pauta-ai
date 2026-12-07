@@ -22,6 +22,7 @@ import {
 } from "@pauta/shared";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import type { EmbeddingIndexer } from "../lib/embedding-indexer.ts";
 import {
   decodeMeetingCursor,
   encodeMeetingCursor,
@@ -392,9 +393,12 @@ export function registerMeetingRoutes(
   deps: {
     prisma: PrismaClient;
     requireAuth: ReturnType<typeof createRequireAuth>;
+    /** Indexação incremental dos vetores locais (Spec 006); `null` sem modelo. */
+    embeddingIndexer?: EmbeddingIndexer | null;
   },
 ): void {
   const { prisma, requireAuth } = deps;
+  const embeddingIndexer = deps.embeddingIndexer ?? null;
 
   // GET /v1/meetings?workspaceId=<uuid>&cursor=<b64>&limit=<1..50>
   app.get("/v1/meetings", async (req, reply) => {
@@ -872,7 +876,7 @@ export function registerMeetingRoutes(
     }
 
     let outcome:
-      | { kind: "ok"; segmentCount: number; gapCount: number }
+      | { kind: "ok"; segmentCount: number; gapCount: number; newFinalSegments: number }
       | { kind: "error"; status: number; code: string; message: string };
     try {
       outcome = await prisma.$transaction(async (tx) => {
@@ -993,7 +997,12 @@ export function registerMeetingRoutes(
           tx.captureGap.count({ where: { meetingId } }),
         ]);
 
-        return { kind: "ok" as const, segmentCount, gapCount };
+        return {
+          kind: "ok" as const,
+          segmentCount,
+          gapCount,
+          newFinalSegments: newSegments.filter((s) => s.final).length,
+        };
       });
     } catch (err) {
       if (isPrismaUniqueViolation(err)) {
@@ -1006,6 +1015,12 @@ export function registerMeetingRoutes(
 
     if (outcome.kind === "error") {
       return reply.code(outcome.status).send(createApiError(outcome.code, outcome.message));
+    }
+
+    // Indexação incremental fora da transação e da resposta: falha de vetorização nunca
+    // falha o sync nem apaga a transcrição; o pendente fica para a próxima passada.
+    if (outcome.newFinalSegments > 0) {
+      embeddingIndexer?.schedule(meetingId);
     }
 
     return reply.code(200).send({
