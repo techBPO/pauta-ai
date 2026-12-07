@@ -18,6 +18,7 @@ const schemaPath = resolve(pkgDir, "prisma", "schema.prisma");
 const generatedClientPath = resolve(distDir, "generated", "prisma", "client.ts");
 const sentinelPath = resolve(distDir, ".prisma-generated.ok");
 const lockPath = resolve(distDir, ".prisma-generate.lock");
+const recoverLockPath = resolve(distDir, ".prisma-generate-recover.lock");
 const lockToken = randomUUID();
 
 function isClientFresh() {
@@ -42,9 +43,9 @@ function isProcessAlive(pid) {
   }
 }
 
-function readLockMetadata() {
+function readLockMetadata(targetPath = lockPath) {
   try {
-    const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+    const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
     if (
       typeof parsed === "object" &&
       parsed !== null &&
@@ -63,6 +64,49 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/**
+ * Remove um lock órfão e adquire o novo lock sob um lock exclusivo de recuperação,
+ * revalidando o token observado para eliminar a corrida ABA entre dois processos.
+ */
+function tryRecoverAndAcquireStaleLock(observedStaleMeta) {
+  let recoverFd = null;
+  try {
+    recoverFd = openSync(recoverLockPath, "wx");
+  } catch {
+    return null;
+  }
+
+  try {
+    const current = readLockMetadata(lockPath);
+    if (!current || current.token !== observedStaleMeta.token || isProcessAlive(current.pid)) {
+      return null;
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      return null;
+    }
+    try {
+      const fd = openSync(lockPath, "wx");
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, token: lockToken }), "utf8");
+      return fd;
+    } catch {
+      return null;
+    }
+  } finally {
+    try {
+      closeSync(recoverFd);
+    } catch {
+      // ignore
+    }
+    try {
+      unlinkSync(recoverLockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 mkdirSync(distDir, { recursive: true });
 
 let lockFd = null;
@@ -74,13 +118,12 @@ while (lockFd === null) {
     writeFileSync(lockFd, JSON.stringify({ pid: process.pid, token: lockToken }), "utf8");
   } catch (err) {
     if (err && typeof err === "object" && "code" in err && err.code === "EEXIST") {
-      const meta = readLockMetadata();
+      const meta = readLockMetadata(lockPath);
       if (meta && !isProcessAlive(meta.pid)) {
-        try {
-          unlinkSync(lockPath);
-          continue;
-        } catch {
-          // Outro processo já removeu/recriou.
+        const recoveredFd = tryRecoverAndAcquireStaleLock(meta);
+        if (recoveredFd !== null) {
+          lockFd = recoveredFd;
+          break;
         }
       }
       if (Date.now() > deadline) {
@@ -132,7 +175,7 @@ try {
     // ignore
   }
   // Remove o arquivo de lock somente se ainda pertencermos a ele (mesmo token).
-  const currentMeta = readLockMetadata();
+  const currentMeta = readLockMetadata(lockPath);
   if (currentMeta?.token === lockToken) {
     try {
       unlinkSync(lockPath);
