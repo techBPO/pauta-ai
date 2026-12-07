@@ -19,6 +19,21 @@ use crate::storage::{
 use crate::stt::{SttProvider, TranscriptSegment};
 
 const REFRESH_SKEW_MS: u64 = 30_000;
+/// Limite seguro por requisição `PUT /v1/meetings/:id/segments` (API aceita até 5.000 segmentos,
+/// 2.000 lacunas e 1 MiB de corpo; 250 itens / 256 KiB mantém folga ampla).
+pub const MAX_SEGMENTS_PER_BATCH: usize = 250;
+pub const MAX_GAPS_PER_BATCH: usize = 250;
+pub const MAX_SEGMENTS_BATCH_BYTES: usize = 256 * 1024;
+const MAX_RECONCILE_PAGES: usize = 500;
+
+fn zero_string(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -30,11 +45,11 @@ pub enum SyncError {
     SessionExpired,
     #[error("acesso ao workspace ativo foi revogado")]
     WorkspaceAccessRevoked,
-    #[error("erro na API ({code}): {message}")]
+    #[error("{message}")]
     Api {
         status: u16,
         code: String,
-        message: String,
+        message: &'static str,
     },
     #[error("não foi possível conectar ao servidor do Pauta")]
     Network,
@@ -53,13 +68,18 @@ impl SyncError {
             SyncError::NotConnected => "not_connected",
             SyncError::SessionExpired => "session_expired",
             SyncError::WorkspaceAccessRevoked => "workspace_access_revoked",
-            SyncError::Api { status, .. } => match *status {
-                400 => "validation_error",
-                401 => "unauthorized",
-                403 => "forbidden",
-                404 => "not_found",
-                409 => "conflict",
-                410 => "meeting_deleted",
+            SyncError::Api { status, code, .. } => match (status, code.as_str()) {
+                (_, "stale_revision") => "stale_revision",
+                (_, "meeting_deleted") => "meeting_deleted",
+                (_, "email_already_registered") => "email_already_registered",
+                (_, "invalid_credentials") => "invalid_credentials",
+                (_, "slug_conflict") => "slug_conflict",
+                (400, _) => "validation_error",
+                (401, _) => "unauthorized",
+                (403, _) => "forbidden",
+                (404, _) => "not_found",
+                (409, _) => "conflict",
+                (410, _) => "meeting_deleted",
                 _ => "api_error",
             },
             SyncError::Network => "network_error",
@@ -67,6 +87,25 @@ impl SyncError {
             SyncError::Secret(e) => e.code(),
             SyncError::Storage(e) => e.code(),
         }
+    }
+}
+
+fn static_api_error_message(status: u16, code: &str) -> &'static str {
+    match (status, code) {
+        (_, "invalid_credentials") => "E-mail ou senha inválidos.",
+        (_, "email_already_registered") => "Este e-mail já está cadastrado.",
+        (_, "slug_conflict") => "Este identificador (slug) de workspace já está em uso.",
+        (_, "stale_revision") => "Existe uma revisão mais recente no servidor para este item.",
+        (_, "meeting_deleted") => "Esta reunião já foi excluída permanentemente no servidor.",
+        (400, _) => "Os dados enviados foram recusados pelo servidor (validação).",
+        (401, _) => "Autenticação recusada pelo servidor.",
+        (403, _) => "Sem permissão para executar esta operação no workspace.",
+        (404, _) => "Recurso não encontrado no servidor.",
+        (409, _) => "Conflito detectado ao sincronizar com o servidor.",
+        (410, _) => "Esta reunião já foi excluída permanentemente no servidor.",
+        (413, _) => "O lote enviado excede o limite de tamanho do servidor.",
+        (429, _) => "Muitas requisições ao servidor; aguarde e tente novamente.",
+        _ => "Erro inesperado ao comunicar com o servidor do Pauta.",
     }
 }
 
@@ -107,6 +146,58 @@ pub fn validate_api_base_url(raw: &str) -> Result<String, SyncError> {
         }
     }
     Err(SyncError::InvalidBaseUrl)
+}
+
+fn estimate_segment_bytes(seg: &TranscriptSegment) -> usize {
+    // Estimativa conservadora (considera escape JSON e chaves fixas).
+    160 + seg.id.len() + seg.text.len().saturating_mul(2) + seg.speaker_id.as_deref().map_or(0, str::len)
+}
+
+fn estimate_gap_bytes(gap: &CaptureGap) -> usize {
+    160 + gap.id.len() + gap.reason.len().saturating_mul(2)
+}
+
+/// Divide segmentos e lacunas em lotes compatíveis com os limites da API (contagem e bytes),
+/// preservando a ordem exata de entrada (requisito de monotonicidade INV-02).
+pub fn split_segments_and_gaps_into_batches<'a>(
+    segments: &'a [TranscriptSegment],
+    gaps: &'a [CaptureGap],
+) -> Vec<(&'a [TranscriptSegment], &'a [CaptureGap])> {
+    let mut batches: Vec<(&'a [TranscriptSegment], &'a [CaptureGap])> = Vec::new();
+
+    let mut seg_start = 0usize;
+    while seg_start < segments.len() {
+        let mut seg_end = seg_start;
+        let mut bytes = 64usize;
+        while seg_end < segments.len() && (seg_end - seg_start) < MAX_SEGMENTS_PER_BATCH {
+            let item_bytes = estimate_segment_bytes(&segments[seg_end]);
+            if seg_end > seg_start && bytes.saturating_add(item_bytes) > MAX_SEGMENTS_BATCH_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(item_bytes);
+            seg_end += 1;
+        }
+        batches.push((&segments[seg_start..seg_end], &[]));
+        seg_start = seg_end;
+    }
+
+    let mut gap_start = 0usize;
+    while gap_start < gaps.len() {
+        let mut gap_end = gap_start;
+        let mut bytes = 64usize;
+        while gap_end < gaps.len() && (gap_end - gap_start) < MAX_GAPS_PER_BATCH {
+            let item_bytes = estimate_gap_bytes(&gaps[gap_end]);
+            if gap_end > gap_start && bytes.saturating_add(item_bytes) > MAX_SEGMENTS_BATCH_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(item_bytes);
+            gap_end += 1;
+        }
+        batches.push((&[], &gaps[gap_start..gap_end]));
+        gap_start = gap_end;
+    }
+
+    batches
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +265,25 @@ pub struct SyncReport {
     pub pending_remaining: u64,
 }
 
+#[derive(Serialize)]
+struct RegisterRequestBody<'a> {
+    name: &'a str,
+    email: &'a str,
+    password: &'a str,
+}
+
+#[derive(Serialize)]
+struct LoginRequestBody<'a> {
+    email: &'a str,
+    password: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshRequestBody<'a> {
+    refresh_token: &'a str,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiErrorEnvelope {
@@ -184,7 +294,6 @@ struct ApiErrorEnvelope {
 #[serde(rename_all = "camelCase")]
 struct ApiErrorBody {
     code: String,
-    message: String,
 }
 
 #[derive(Deserialize)]
@@ -398,25 +507,26 @@ impl SyncClient {
         }
     }
 
-    fn send_raw(
+    fn send_json_string(
         &self,
         method: &str,
         url: &str,
         bearer: Option<&str>,
-        body: Option<&Value>,
+        mut json_body: Option<String>,
     ) -> Result<(u16, String), SyncError> {
+        let mut auth_header = bearer.map(|tok| format!("Bearer {tok}"));
         let res = match method {
             "GET" => {
                 let mut req = self.agent.get(url);
-                if let Some(tok) = bearer {
-                    req = req.header("authorization", &format!("Bearer {tok}"));
+                if let Some(ref hdr) = auth_header {
+                    req = req.header("authorization", hdr.as_str());
                 }
                 req.call()
             }
             "DELETE" => {
                 let mut req = self.agent.delete(url);
-                if let Some(tok) = bearer {
-                    req = req.header("authorization", &format!("Bearer {tok}"));
+                if let Some(ref hdr) = auth_header {
+                    req = req.header("authorization", hdr.as_str());
                 }
                 req.call()
             }
@@ -425,15 +535,11 @@ impl SyncClient {
                     .agent
                     .post(url)
                     .header("content-type", "application/json");
-                if let Some(tok) = bearer {
-                    req = req.header("authorization", &format!("Bearer {tok}"));
+                if let Some(ref hdr) = auth_header {
+                    req = req.header("authorization", hdr.as_str());
                 }
-                match body {
-                    Some(v) => {
-                        let json_str =
-                            serde_json::to_string(v).map_err(|_| SyncError::InvalidResponse)?;
-                        req.send(json_str)
-                    }
+                match json_body.as_deref() {
+                    Some(raw) => req.send(raw),
                     None => req.send_empty(),
                 }
             }
@@ -442,20 +548,31 @@ impl SyncClient {
                     .agent
                     .put(url)
                     .header("content-type", "application/json");
-                if let Some(tok) = bearer {
-                    req = req.header("authorization", &format!("Bearer {tok}"));
+                if let Some(ref hdr) = auth_header {
+                    req = req.header("authorization", hdr.as_str());
                 }
-                match body {
-                    Some(v) => {
-                        let json_str =
-                            serde_json::to_string(v).map_err(|_| SyncError::InvalidResponse)?;
-                        req.send(json_str)
-                    }
+                match json_body.as_deref() {
+                    Some(raw) => req.send(raw),
                     None => req.send_empty(),
                 }
             }
-            _ => return Err(SyncError::InvalidResponse),
+            _ => {
+                if let Some(ref mut b) = json_body {
+                    zero_string(b);
+                }
+                if let Some(ref mut h) = auth_header {
+                    zero_string(h);
+                }
+                return Err(SyncError::InvalidResponse);
+            }
         };
+
+        if let Some(ref mut b) = json_body {
+            zero_string(b);
+        }
+        if let Some(ref mut h) = auth_header {
+            zero_string(h);
+        }
 
         let mut response = res.map_err(|_| SyncError::Network)?;
         let status = response.status().as_u16();
@@ -466,19 +583,31 @@ impl SyncClient {
         Ok((status, text))
     }
 
+    fn send_raw(
+        &self,
+        method: &str,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<(u16, String), SyncError> {
+        let serialized = match body {
+            Some(v) => Some(serde_json::to_string(v).map_err(|_| SyncError::InvalidResponse)?),
+            None => None,
+        };
+        self.send_json_string(method, url, bearer, serialized)
+    }
+
+    /// Mapeia erros da API usando apenas código estruturado + mensagens estáticas locais,
+    /// nunca exibindo nem persistindo texto arbitrário vindo de um servidor remoto.
     fn parse_api_error(status: u16, body: &str) -> SyncError {
-        if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(body) {
-            SyncError::Api {
-                status,
-                code: env.error.code,
-                message: env.error.message,
-            }
-        } else {
-            SyncError::Api {
-                status,
-                code: format!("http_{status}"),
-                message: format!("Erro HTTP {status} no servidor do Pauta."),
-            }
+        let code = serde_json::from_str::<ApiErrorEnvelope>(body)
+            .map(|env| env.error.code)
+            .unwrap_or_else(|_| format!("http_{status}"));
+        let message = static_api_error_message(status, &code);
+        SyncError::Api {
+            status,
+            code,
+            message,
         }
     }
 
@@ -504,23 +633,30 @@ impl SyncClient {
         }
 
         let url = format!("{}/v1/auth/refresh", current.api_base_url);
-        let payload = json!({ "refreshToken": current.refresh_token });
-        let (status, text) = self.send_raw("POST", &url, None, Some(&payload))?;
+        let payload = serde_json::to_string(&RefreshRequestBody {
+            refresh_token: &current.refresh_token,
+        })
+        .map_err(|_| SyncError::InvalidResponse)?;
+        let (status, mut text) = self.send_json_string("POST", &url, None, Some(payload))?;
         self.logger.info(
             "sync.auth_refresh",
             &[("status", LogValue::from(status as u64))],
         );
 
         if status == 401 {
+            zero_string(&mut text);
             let _ = self.secrets.delete_pauta_session();
             return Err(SyncError::SessionExpired);
         }
         if !(200..300).contains(&status) {
-            return Err(Self::parse_api_error(status, &text));
+            let err = Self::parse_api_error(status, &text);
+            zero_string(&mut text);
+            return Err(err);
         }
 
-        let parsed: RefreshApiResponse =
-            serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+        let parsed_res = serde_json::from_str::<RefreshApiResponse>(&text);
+        zero_string(&mut text);
+        let parsed = parsed_res.map_err(|_| SyncError::InvalidResponse)?;
         let expires_at_ms = parse_iso8601_utc_ms(&parsed.expires_at)
             .unwrap_or_else(|| now_ms().saturating_add(15 * 60 * 1000));
         let updated = PautaSessionCredentials {
@@ -575,16 +711,25 @@ impl SyncClient {
     ) -> Result<AuthResult, SyncError> {
         let base = validate_api_base_url(api_base_url)?;
         let url = format!("{base}/v1/auth/register");
-        let payload = json!({ "name": name.trim(), "email": email.trim(), "password": password });
-        let (status, text) = self.send_raw("POST", &url, None, Some(&payload))?;
+        let payload = serde_json::to_string(&RegisterRequestBody {
+            name: name.trim(),
+            email: email.trim(),
+            password,
+        })
+        .map_err(|_| SyncError::InvalidResponse)?;
+        let (status, mut text) = self.send_json_string("POST", &url, None, Some(payload))?;
         self.logger.info(
             "sync.auth_register",
             &[("status", LogValue::from(status as u64))],
         );
         if !(200..300).contains(&status) {
-            return Err(Self::parse_api_error(status, &text));
+            let err = Self::parse_api_error(status, &text);
+            zero_string(&mut text);
+            return Err(err);
         }
-        self.persist_auth_response(&base, &text)
+        let res = self.persist_auth_response(&base, &text);
+        zero_string(&mut text);
+        res
     }
 
     pub fn login(
@@ -595,16 +740,24 @@ impl SyncClient {
     ) -> Result<AuthResult, SyncError> {
         let base = validate_api_base_url(api_base_url)?;
         let url = format!("{base}/v1/auth/login");
-        let payload = json!({ "email": email.trim(), "password": password });
-        let (status, text) = self.send_raw("POST", &url, None, Some(&payload))?;
+        let payload = serde_json::to_string(&LoginRequestBody {
+            email: email.trim(),
+            password,
+        })
+        .map_err(|_| SyncError::InvalidResponse)?;
+        let (status, mut text) = self.send_json_string("POST", &url, None, Some(payload))?;
         self.logger.info(
             "sync.auth_login",
             &[("status", LogValue::from(status as u64))],
         );
         if !(200..300).contains(&status) {
-            return Err(Self::parse_api_error(status, &text));
+            let err = Self::parse_api_error(status, &text);
+            zero_string(&mut text);
+            return Err(err);
         }
-        self.persist_auth_response(&base, &text)
+        let res = self.persist_auth_response(&base, &text);
+        zero_string(&mut text);
+        res
     }
 
     fn persist_auth_response(&self, base_url: &str, text: &str) -> Result<AuthResult, SyncError> {
@@ -696,14 +849,15 @@ impl SyncClient {
 
     pub fn update_meeting_sharing(
         &self,
-        storage: &mut Storage,
+        storage: &Mutex<Storage>,
         meeting_id: &str,
         visibility: MeetingVisibility,
         shared_with_user_ids: &[String],
     ) -> Result<SharingUpdateResult, SyncError> {
-        let meeting = storage
-            .meeting(meeting_id)?
-            .ok_or(StorageError::NotFound)?;
+        let meeting = {
+            let s = storage.lock().unwrap_or_else(|e| e.into_inner());
+            s.meeting(meeting_id)?.ok_or(StorageError::NotFound)?
+        };
         if meeting.remote_readonly {
             return Err(StorageError::ReadOnly.into());
         }
@@ -717,7 +871,8 @@ impl SyncClient {
         let path = format!("/v1/meetings/{meeting_id}/sharing");
         let (status, text, creds) = self.authed_request("PUT", &path, Some(&payload))?;
         if status == 410 {
-            let _ = storage.delete_meeting(meeting_id);
+            let mut s = storage.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.delete_meeting(meeting_id);
             return Err(Self::parse_api_error(status, &text));
         }
         if !(200..300).contains(&status) {
@@ -727,7 +882,8 @@ impl SyncClient {
             serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
         let vis = MeetingVisibility::parse(&parsed.visibility).unwrap_or(visibility);
         if let Some(ws_id) = meeting.workspace_id.as_deref() {
-            storage.mark_meeting_synced(
+            let mut s = storage.lock().unwrap_or_else(|e| e.into_inner());
+            s.mark_meeting_synced(
                 meeting_id,
                 ws_id,
                 meeting.owner_id.as_deref().unwrap_or(&creds.user_id),
@@ -742,27 +898,36 @@ impl SyncClient {
         })
     }
 
-    /// Executa um ciclo completo de sincronização opt-in (INV-04):
+    /// Executa um ciclo completo de sincronização opt-in (INV-04) SEM segurar o mutex do SQLite
+    /// durante chamadas HTTP (evitando travar gravações locais ativas):
     /// - Sem sessão ou sem workspace ativo: retorna imediatamente com ZERO chamadas de rede.
     /// - Drena `sync_queue` em ordem FIFO por `meeting_id` (trata `410` e `409`).
-    /// - Reconcilia listagem remota, baixa cópias `remote_readonly` de outros membros e
-    ///   purga imediatamente com `secure_delete` cópias revogadas/ausentes (R4.2).
+    /// - Reconcilia listagem remota completa (`next_cursor == None`), baixa cópias `remote_readonly`
+    ///   de outros membros e só purga cópias revogadas após confirmar leitura de todas as páginas.
     pub fn sync_now(
         &self,
-        storage: &mut Storage,
+        storage: &Mutex<Storage>,
         active_workspace_id: Option<&str>,
     ) -> Result<SyncReport, SyncError> {
         let Some(ws_id) = active_workspace_id.filter(|s| !s.trim().is_empty()) else {
+            let pending = storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .count_sync_queue()?;
             return Ok(SyncReport {
                 connected: false,
-                pending_remaining: storage.count_sync_queue()?,
+                pending_remaining: pending,
                 ..SyncReport::default()
             });
         };
         if self.secrets.get_pauta_session()?.is_none() {
+            let pending = storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .count_sync_queue()?;
             return Ok(SyncReport {
                 connected: false,
-                pending_remaining: storage.count_sync_queue()?,
+                pending_remaining: pending,
                 ..SyncReport::default()
             });
         }
@@ -772,7 +937,7 @@ impl SyncClient {
             ..SyncReport::default()
         };
 
-        // 1. Confirma membership ativa e papel atual no workspace.
+        // 1. Confirma membership ativa e papel atual no workspace (sem lock no SQLite).
         let (me_status, me_text, _) = self.authed_request("GET", "/v1/auth/me", None)?;
         if !(200..300).contains(&me_status) {
             return Err(Self::parse_api_error(me_status, &me_text));
@@ -781,7 +946,10 @@ impl SyncClient {
             serde_json::from_str(&me_text).map_err(|_| SyncError::InvalidResponse)?;
         let Some(active_ws) = me.workspaces.iter().find(|w| w.id == ws_id) else {
             // Ex-membro: purga imediatamente todas as cópias remote_readonly deste workspace.
-            let purged = storage.purge_revoked_remote_readonly(None, &HashSet::new())?;
+            let purged = storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .purge_revoked_remote_readonly(None, &HashSet::new())?;
             self.logger.info(
                 "sync.workspace_revoked",
                 &[("purged_readonly", LogValue::from(purged.len()))],
@@ -789,15 +957,18 @@ impl SyncClient {
             return Err(SyncError::WorkspaceAccessRevoked);
         };
 
-        // 2. Enfileira histórico local próprio ainda não sincronizado (quando não for viewer).
-        if active_ws.role != "viewer" {
-            for id in storage.list_unsynced_local_meeting_ids()? {
-                storage.enqueue_sync_upsert(&id)?;
+        // 2. Enfileira histórico local próprio ainda não sincronizado e lê fila FIFO.
+        let queue = {
+            let mut s = storage.lock().unwrap_or_else(|e| e.into_inner());
+            if active_ws.role != "viewer" {
+                for id in s.list_unsynced_local_meeting_ids()? {
+                    s.enqueue_sync_upsert(&id)?;
+                }
             }
-        }
+            s.list_sync_queue()?
+        };
 
         // 3. Drena sync_queue em ordem estritamente FIFO por meeting_id.
-        let queue = storage.list_sync_queue()?;
         let mut blocked_meetings: HashSet<String> = HashSet::new();
 
         for item in queue {
@@ -808,38 +979,56 @@ impl SyncClient {
                 SyncOperation::DeleteMeeting => {
                     let path = format!("/v1/meetings/{}", item.meeting_id);
                     match self.authed_request("DELETE", &path, None) {
-                        Ok((status, text, _)) if status == 204 || status == 404 => {
-                            storage.complete_sync_queue_item(item.id)?;
+                        Ok((status, _text, _)) if status == 204 || status == 404 => {
+                            storage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .complete_sync_queue_item(item.id)?;
                             report.deleted_remote += 1;
-                            let _ = text;
                         }
                         Ok((status, text, _)) => {
                             let err = Self::parse_api_error(status, &text);
-                            storage.record_sync_queue_failure(item.id, &err.to_string())?;
+                            storage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_sync_queue_failure(item.id, err.code())?;
                             blocked_meetings.insert(item.meeting_id.clone());
                         }
                         Err(SyncError::SessionExpired) => return Err(SyncError::SessionExpired),
                         Err(err) => {
-                            storage.record_sync_queue_failure(item.id, &err.to_string())?;
+                            storage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_sync_queue_failure(item.id, err.code())?;
                             blocked_meetings.insert(item.meeting_id.clone());
                         }
                     }
                 }
                 SyncOperation::UpsertMeeting => {
                     if active_ws.role == "viewer" {
-                        storage.record_sync_queue_failure(
-                            item.id,
-                            "Papel viewer não permite enviar alterações.",
-                        )?;
+                        storage
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_sync_queue_failure(item.id, "forbidden")?;
                         blocked_meetings.insert(item.meeting_id.clone());
                         continue;
                     }
-                    let Some(detail) = storage.meeting_detail(&item.meeting_id)? else {
-                        storage.complete_sync_queue_item(item.id)?;
+                    let detail = {
+                        let s = storage.lock().unwrap_or_else(|e| e.into_inner());
+                        s.meeting_detail(&item.meeting_id)?
+                    };
+                    let Some(detail) = detail else {
+                        storage
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .complete_sync_queue_item(item.id)?;
                         continue;
                     };
                     if detail.meeting.remote_readonly {
-                        storage.complete_sync_queue_item(item.id)?;
+                        storage
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .complete_sync_queue_item(item.id)?;
                         continue;
                     }
                     if detail
@@ -854,25 +1043,33 @@ impl SyncClient {
 
                     match self.push_meeting_detail(storage, ws_id, &me.user.id, &detail) {
                         Ok(PushOutcome::Synced) => {
-                            storage.complete_sync_queue_item(item.id)?;
+                            storage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .complete_sync_queue_item(item.id)?;
                             report.pushed_meetings += 1;
                         }
                         Ok(PushOutcome::DeletedRemote) => {
                             // 410 Gone (meeting_deleted): descarta da fila e remove cópia local obsoleta (R4.2).
-                            storage.complete_sync_queue_item(item.id)?;
-                            let _ = storage.delete_meeting(&item.meeting_id);
+                            let mut s = storage.lock().unwrap_or_else(|e| e.into_inner());
+                            s.complete_sync_queue_item(item.id)?;
+                            let _ = s.delete_meeting(&item.meeting_id);
                             report.purged_deleted += 1;
                         }
                         Ok(PushOutcome::Conflict(msg)) => {
                             // 409 Conflict (stale_revision): registra conflito sem sobrescrever silenciosamente (R4.2).
-                            storage.set_meeting_sync_conflict(&item.meeting_id, Some(&msg))?;
-                            storage.record_sync_queue_failure(item.id, &msg)?;
+                            let mut s = storage.lock().unwrap_or_else(|e| e.into_inner());
+                            s.set_meeting_sync_conflict(&item.meeting_id, Some(msg))?;
+                            s.record_sync_queue_failure(item.id, "stale_revision")?;
                             blocked_meetings.insert(item.meeting_id.clone());
                             report.conflicts += 1;
                         }
                         Err(SyncError::SessionExpired) => return Err(SyncError::SessionExpired),
                         Err(err) => {
-                            storage.record_sync_queue_failure(item.id, &err.to_string())?;
+                            storage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_sync_queue_failure(item.id, err.code())?;
                             blocked_meetings.insert(item.meeting_id.clone());
                         }
                     }
@@ -880,18 +1077,24 @@ impl SyncClient {
             }
         }
 
-        // 4. Reconciliação remota: pagina GET /v1/meetings, baixa cópias remote_readonly
-        //    de outros membros e purga imediatamente cópias revogadas/ausentes (R4.2).
+        // 4. Reconciliação remota: pagina GET /v1/meetings até next_cursor == None, baixa cópias
+        //    remote_readonly e só executa purga de revogadas se todas as páginas foram lidas.
         let mut active_remote_ids: HashSet<String> = HashSet::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
-        for _page in 0..100 {
+        let mut reached_end = false;
+
+        for _page in 0..MAX_RECONCILE_PAGES {
             let path = match &cursor {
                 Some(c) => format!("/v1/meetings?workspaceId={ws_id}&limit=50&cursor={c}"),
                 None => format!("/v1/meetings?workspaceId={ws_id}&limit=50"),
             };
             let (status, text, _) = self.authed_request("GET", &path, None)?;
             if status == 404 {
-                let _ = storage.purge_revoked_remote_readonly(None, &HashSet::new())?;
+                storage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .purge_revoked_remote_readonly(None, &HashSet::new())?;
                 return Err(SyncError::WorkspaceAccessRevoked);
             }
             if !(200..300).contains(&status) {
@@ -915,20 +1118,40 @@ impl SyncClient {
                         serde_json::from_str::<RemoteMeetingDetailApiResponse>(&d_text)
                         && let Some(snap) = convert_remote_detail(remote_detail)
                     {
-                        storage.upsert_remote_readonly_meeting(&snap)?;
+                        storage
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .upsert_remote_readonly_meeting(&snap)?;
                         report.pulled_readonly += 1;
                     }
                 }
             }
             match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
+                Some(next) if !next.is_empty() => {
+                    if !seen_cursors.insert(next.clone()) {
+                        // Proteção contra cursor cíclico; não purga cópias em listagem incompleta.
+                        break;
+                    }
+                    cursor = Some(next);
+                }
+                _ => {
+                    reached_end = true;
+                    break;
+                }
             }
         }
 
-        let purged = storage.purge_revoked_remote_readonly(Some(ws_id), &active_remote_ids)?;
-        report.purged_revoked += purged.len() as u64;
-        report.pending_remaining = storage.count_sync_queue()?;
+        if reached_end {
+            let purged = storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .purge_revoked_remote_readonly(Some(ws_id), &active_remote_ids)?;
+            report.purged_revoked += purged.len() as u64;
+        }
+        report.pending_remaining = storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count_sync_queue()?;
 
         self.logger.info(
             "sync.completed",
@@ -940,6 +1163,7 @@ impl SyncClient {
                 ("purged_deleted", LogValue::from(report.purged_deleted)),
                 ("conflicts", LogValue::from(report.conflicts)),
                 ("pending", LogValue::from(report.pending_remaining)),
+                ("reconciled_full", LogValue::Bool(reached_end)),
             ],
         );
 
@@ -948,7 +1172,7 @@ impl SyncClient {
 
     fn push_meeting_detail(
         &self,
-        storage: &mut Storage,
+        storage: &Mutex<Storage>,
         workspace_id: &str,
         owner_id: &str,
         detail: &crate::storage::MeetingDetail,
@@ -985,7 +1209,7 @@ impl SyncClient {
         }
         if m_status == 409 {
             return Ok(PushOutcome::Conflict(
-                "Existe uma revisão mais recente no servidor para esta reunião.".into(),
+                "Existe uma revisão mais recente no servidor para esta reunião.",
             ));
         }
         if !(200..300).contains(&m_status) {
@@ -995,18 +1219,23 @@ impl SyncClient {
             serde_json::from_str(&m_text).map_err(|_| SyncError::InvalidResponse)?;
         let synced_vis =
             MeetingVisibility::parse(&m_resp.meeting.visibility).unwrap_or(m.visibility);
-        storage.mark_meeting_synced(
-            &m.id,
-            workspace_id,
-            owner_id,
-            synced_vis,
-            m_resp.meeting.sync_revision,
-        )?;
+        storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_meeting_synced(
+                &m.id,
+                workspace_id,
+                owner_id,
+                synced_vis,
+                m_resp.meeting.sync_revision,
+            )?;
 
-        // Segmentos e lacunas (aditivo/idempotente por ID).
-        if !detail.segments.is_empty() || !detail.gaps.is_empty() {
+        // Segmentos e lacunas em lotes limitados por contagem e bytes (aditivo/idempotente por ID).
+        for (seg_batch, gap_batch) in
+            split_segments_and_gaps_into_batches(&detail.segments, &detail.gaps)
+        {
             let segs_body = json!({
-                "segments": detail.segments.iter().map(|s| json!({
+                "segments": seg_batch.iter().map(|s| json!({
                     "id": s.id,
                     "startMs": s.start_ms,
                     "endMs": s.end_ms,
@@ -1015,7 +1244,7 @@ impl SyncClient {
                     "speakerId": s.speaker_id,
                     "final": s.is_final,
                 })).collect::<Vec<_>>(),
-                "gaps": detail.gaps.iter().map(|g| json!({
+                "gaps": gap_batch.iter().map(|g| json!({
                     "id": g.id,
                     "kind": g.kind.as_str(),
                     "source": g.source.as_str(),
@@ -1038,7 +1267,10 @@ impl SyncClient {
         }
 
         // Notas manuais (revisão otimista).
-        let note_rev = storage.get_note_sync_revision(&m.id)?;
+        let note_rev = storage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_note_sync_revision(&m.id)?;
         if !detail.notes.is_empty() || note_rev > 0 {
             let mut notes_body = json!({ "content": detail.notes });
             if note_rev > 0 {
@@ -1054,7 +1286,7 @@ impl SyncClient {
             }
             if n_status == 409 {
                 return Ok(PushOutcome::Conflict(
-                    "Existe uma revisão mais recente das anotações no servidor.".into(),
+                    "Existe uma revisão mais recente das anotações no servidor.",
                 ));
             }
             if !(200..300).contains(&n_status) {
@@ -1062,12 +1294,18 @@ impl SyncClient {
             }
             let n_resp: UpsertNoteApiResponse =
                 serde_json::from_str(&n_text).map_err(|_| SyncError::InvalidResponse)?;
-            storage.mark_note_synced(&m.id, n_resp.note.revision)?;
+            storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_note_synced(&m.id, n_resp.note.revision)?;
         }
 
         // Resumo mais recente (idempotente por summaryVersionId + revisão otimista).
         if let Some(summary) = &detail.latest_summary {
-            let sum_rev = storage.get_summary_sync_revision(&summary.id)?;
+            let sum_rev = storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_summary_sync_revision(&summary.id)?;
             let mut sum_body = json!({
                 "summaryVersionId": summary.id,
                 "templateId": summary.template_id,
@@ -1102,7 +1340,7 @@ impl SyncClient {
             }
             if r_status == 409 {
                 return Ok(PushOutcome::Conflict(
-                    "Existe uma revisão mais recente do resumo no servidor.".into(),
+                    "Existe uma revisão mais recente do resumo no servidor.",
                 ));
             }
             if !(200..300).contains(&r_status) {
@@ -1110,7 +1348,10 @@ impl SyncClient {
             }
             let r_resp: UpsertSummaryApiResponse =
                 serde_json::from_str(&r_text).map_err(|_| SyncError::InvalidResponse)?;
-            storage.mark_summary_synced(&summary.id, r_resp.summary.revision)?;
+            storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_summary_synced(&summary.id, r_resp.summary.revision)?;
         }
 
         Ok(PushOutcome::Synced)
@@ -1120,7 +1361,7 @@ impl SyncClient {
 enum PushOutcome {
     Synced,
     DeletedRemote,
-    Conflict(String),
+    Conflict(&'static str),
 }
 
 fn convert_remote_detail(remote: RemoteMeetingDetailApiResponse) -> Option<RemoteMeetingSnapshot> {

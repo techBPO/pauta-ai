@@ -95,6 +95,8 @@ export function MeetingDetailView({
   const canShare =
     !isReadOnly &&
     Boolean(meeting.syncedAt) &&
+    Boolean(currentUserId) &&
+    meeting.ownerId === currentUserId &&
     Boolean(onUpdateSharing) &&
     activeWorkspaceRole !== null &&
     activeWorkspaceRole !== "viewer";

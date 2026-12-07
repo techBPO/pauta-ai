@@ -11,6 +11,8 @@
 pub mod client;
 
 pub use client::{
-    AuthResult, PautaAccountStatus, SharingUpdateResult, SyncClient, SyncError, SyncReport,
-    WorkspaceMemberDto, WorkspaceSummary, validate_api_base_url,
+    AuthResult, MAX_GAPS_PER_BATCH, MAX_SEGMENTS_BATCH_BYTES, MAX_SEGMENTS_PER_BATCH,
+    PautaAccountStatus, SharingUpdateResult, SyncClient, SyncError, SyncReport,
+    WorkspaceMemberDto, WorkspaceSummary, split_segments_and_gaps_into_batches,
+    validate_api_base_url,
 };

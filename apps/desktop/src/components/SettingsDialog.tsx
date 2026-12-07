@@ -80,7 +80,7 @@ interface SettingsDialogProps {
   ) => Promise<void>;
   onPautaLogout?: () => Promise<void>;
   onCreateWorkspace?: (name: string, slug: string) => Promise<void>;
-  onSelectWorkspace?: (workspaceId: string) => Promise<void>;
+  onSelectWorkspace?: (workspaceId: string | null) => Promise<void>;
   onSyncNow?: () => Promise<SyncReport | null>;
   onThemeChange: (theme: ThemePreference) => void;
   onVerifyModel: () => void;
@@ -217,10 +217,10 @@ export function SettingsDialog({
       } else {
         await onPautaLogin(serverUrl.trim(), accountEmail.trim(), accountPassword);
       }
-      setAccountPassword("");
     } catch {
       // Erro exibido via errorMessage.
     } finally {
+      setAccountPassword("");
       setAccountBusy(false);
     }
   };
@@ -627,9 +627,9 @@ export function SettingsDialog({
                     disabled={accountBusy}
                     onChange={(e) => {
                       const id = e.target.value;
-                      if (!id || !onSelectWorkspace) return;
+                      if (!onSelectWorkspace) return;
                       setAccountBusy(true);
-                      void onSelectWorkspace(id).finally(() => setAccountBusy(false));
+                      void onSelectWorkspace(id ? id : null).finally(() => setAccountBusy(false));
                     }}
                     className="mt-1 h-9 w-full rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs text-[var(--text-primary)]"
                   >

@@ -1819,5 +1819,122 @@ describe("Pauta Desktop UI (Spec 005 — Conta, Workspaces, Sync e Compartilhame
       "user-bob",
     ]);
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    // 4. Selecionar "Nenhum workspace selecionado (modo local)" desativa sync e limpa detalhe readonly em memória
+    await user.click(screen.getByText("Design Review do Colega"));
+    expect(await screen.findByText("Notas do Bob")).toBeInTheDocument();
+    backend.pautaSelectWorkspace = vi.fn(async (wsId) => {
+      if (wsId === null) {
+        accountState = {
+          ...accountState,
+          activeWorkspaceId: null,
+          activeWorkspaceName: null,
+          activeWorkspaceRole: null,
+        };
+        store.delete(peerSharedMeeting.meeting.id);
+        return null;
+      }
+      return { id: wsId, name: "Time Produto", slug: "time-produto", role: "owner" as const };
+    });
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    await user.selectOptions(screen.getByLabelText(/Workspace ativo/i), "");
+    expect(backend.pautaSelectWorkspace).toHaveBeenCalledWith(null);
+    await user.click(screen.getByRole("button", { name: /^Fechar$/i }));
+    expect(screen.queryByText("Notas do Bob")).not.toBeInTheDocument();
+    expect(screen.queryByText("Design Review do Colega")).not.toBeInTheDocument();
+  });
+
+  it("Spec 005 regressão: não chama API no startup sem workspace, limpa senha após erro e oculta Compartilhar se ownerId !== currentUserId", async () => {
+    const user = userEvent.setup();
+    const foreignSyncedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-foreign-owner",
+        title: "Outro Dono",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T18:00:00Z",
+        endedAt: "2026-12-06T18:10:00Z",
+        durationMs: 600_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 0,
+        workspaceId: "ws-1",
+        ownerId: "user-other",
+        visibility: "workspace",
+        syncRevision: 1,
+        syncedAt: "2026-12-06T18:11:00Z",
+        remoteReadonly: false,
+      },
+      segments: [],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    };
+
+    const { backend } = createMockBackend(
+      {
+        ...READY_STATUS,
+        account: {
+          connected: true,
+          sessionExpired: false,
+          apiBaseUrl: "http://127.0.0.1:3001",
+          userId: "user-alice",
+          userEmail: "alice@example.com",
+          userName: "Alice",
+          activeWorkspaceId: null,
+          activeWorkspaceName: null,
+          activeWorkspaceRole: null,
+          pendingSyncCount: 0,
+          lastSyncedAt: null,
+        },
+      },
+      [foreignSyncedMeeting],
+    );
+    backend.pautaListWorkspaces = vi.fn(async () => []);
+    backend.pautaUpdateMeetingSharing = vi.fn();
+
+    render(<App backend={backend} />);
+    await screen.findByText("Outro Dono");
+    // Sem workspace ativo, nenhuma chamada HTTP no startup (INV-04)!
+    expect(backend.pautaListWorkspaces).not.toHaveBeenCalled();
+
+    // Mesmo com syncedAt e remoteReadonly=false, ownerId !== currentUserId não exibe Compartilhar (R4.3).
+    await user.click(screen.getByText("Outro Dono"));
+    expect(screen.queryByRole("button", { name: /^Compartilhar$/i })).not.toBeInTheDocument();
+
+    // Em caso de erro no login, o campo de senha é limpo imediatamente.
+    cleanup();
+    const { backend: b2 } = createMockBackend({
+      ...READY_STATUS,
+      account: {
+        connected: false,
+        sessionExpired: false,
+        apiBaseUrl: null,
+        userId: null,
+        userEmail: null,
+        userName: null,
+        activeWorkspaceId: null,
+        activeWorkspaceName: null,
+        activeWorkspaceRole: null,
+        pendingSyncCount: 0,
+        lastSyncedAt: null,
+      },
+    });
+    b2.pautaLogin = vi.fn(async () => {
+      throw { code: "invalid_credentials", message: "E-mail ou senha inválidos." };
+    });
+    b2.pautaRegister = vi.fn();
+    render(<App backend={b2} />);
+    await screen.findByText(/Nenhuma reunião gravada ainda/i);
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    await user.type(screen.getByLabelText(/E-mail da conta Pauta/i), "alice@example.com");
+    const pwdInput = screen.getByLabelText(/Senha da conta Pauta/i);
+    await user.type(pwdInput, "SenhaErrada123");
+    await user.click(screen.getByRole("button", { name: /Entrar na conta Pauta/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/inválidos/i);
+    expect(pwdInput).toHaveValue("");
   });
 });

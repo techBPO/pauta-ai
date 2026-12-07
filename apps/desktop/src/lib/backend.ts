@@ -270,7 +270,7 @@ export interface DesktopBackend {
   pautaLogout?(): Promise<void>;
   pautaListWorkspaces?(): Promise<WorkspaceSummary[]>;
   pautaCreateWorkspace?(name: string, slug: string): Promise<WorkspaceSummary>;
-  pautaSelectWorkspace?(workspaceId: string): Promise<WorkspaceSummary>;
+  pautaSelectWorkspace?(workspaceId: string | null): Promise<WorkspaceSummary | null>;
   pautaListWorkspaceMembers?(workspaceId: string): Promise<WorkspaceMember[]>;
   pautaAddWorkspaceMember?(
     workspaceId: string,
@@ -372,7 +372,7 @@ export function createTauriBackend(): DesktopBackend {
     pautaCreateWorkspace: (name, slug) =>
       invoke<WorkspaceSummary>("pauta_create_workspace", { name, slug }),
     pautaSelectWorkspace: (workspaceId) =>
-      invoke<WorkspaceSummary>("pauta_select_workspace", { workspaceId }),
+      invoke<WorkspaceSummary | null>("pauta_select_workspace", { workspaceId }),
     pautaListWorkspaceMembers: (workspaceId) =>
       invoke<WorkspaceMember[]>("pauta_list_workspace_members", { workspaceId }),
     pautaAddWorkspaceMember: (workspaceId, email, role) =>

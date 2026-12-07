@@ -157,7 +157,12 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         setMeetings(list);
         setDevices(mics);
         setTemplates(tpls);
-        if (status.account?.connected && backend.pautaListWorkspaces) {
+        // INV-04: sem workspace ativo selecionado, não dispara chamadas HTTP no startup.
+        if (
+          status.account?.connected &&
+          status.account.activeWorkspaceId &&
+          backend.pautaListWorkspaces
+        ) {
           void backend
             .pautaListWorkspaces()
             .then((wsList) => {
@@ -412,12 +417,32 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     }
   };
 
-  const handleSelectWorkspace = async (workspaceId: string) => {
+  const handleOpenSettings = () => {
+    setSettingsError(null);
+    setSettingsOpen(true);
+    if (appStatus.account?.connected && workspaces.length === 0 && backend.pautaListWorkspaces) {
+      void backend
+        .pautaListWorkspaces()
+        .then((wsList) => setWorkspaces(wsList))
+        .catch(() => {});
+    }
+  };
+
+  const handleSelectWorkspace = async (workspaceId: string | null) => {
     if (!backend.pautaSelectWorkspace) return;
     setSettingsError(null);
     try {
       await backend.pautaSelectWorkspace(workspaceId);
-      await Promise.all([refreshAppStatus(), refreshMeetings()]);
+      const [, list] = await Promise.all([refreshAppStatus(), backend.listMeetings()]);
+      setMeetings(list);
+      if (
+        selectedDetail &&
+        (selectedDetail.meeting.remoteReadonly ||
+          !list.some((m) => m.id === selectedDetail.meeting.id))
+      ) {
+        setSelectedDetail(null);
+        setView({ kind: "empty" });
+      }
     } catch (err) {
       setSettingsError(extractErrorMessage(err));
     }
@@ -817,10 +842,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         activeWorkspaceName={appStatus.account?.activeWorkspaceName ?? null}
         onNewMeeting={handleOpenNewMeeting}
         onSelectMeeting={(id) => void handleSelectMeeting(id)}
-        onOpenSettings={() => {
-          setSettingsError(null);
-          setSettingsOpen(true);
-        }}
+        onOpenSettings={handleOpenSettings}
       />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -894,10 +916,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             onRename={handleRename}
             onDelete={handleDelete}
             onSaveNotes={handleSaveNotes}
-            onOpenSettings={() => {
-              setSettingsError(null);
-              setSettingsOpen(true);
-            }}
+            onOpenSettings={handleOpenSettings}
             onGenerateSummary={handleGenerateSummary}
             onSaveCustomTemplate={handleSaveCustomTemplate}
             onUpdateActionItem={handleUpdateActionItem}

@@ -19,7 +19,11 @@ use pauta_desktop::storage::{
     now_ms, parse_iso8601_utc_ms,
 };
 use pauta_desktop::stt::{SttProvider, TranscriptSegment};
-use pauta_desktop::sync::{SyncClient, SyncError, validate_api_base_url};
+use pauta_desktop::sync::{
+    MAX_GAPS_PER_BATCH, MAX_SEGMENTS_PER_BATCH, SyncClient, SyncError,
+    split_segments_and_gaps_into_batches, validate_api_base_url,
+};
+use proptest::prelude::*;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -229,32 +233,40 @@ fn inv04_desconectado_faz_zero_chamadas_de_rede() {
     let secrets = Arc::new(MemorySecretStore::new());
     let sink = Arc::new(MemoryLogSink::default());
     let client = SyncClient::new(secrets.clone(), Logger::new(sink));
-    let mut storage = Storage::open_in_memory().unwrap();
-
-    let m = storage.create_meeting("Reunião Offline", TranscriptionMode::Live).unwrap();
-    storage.apply_event(&m.id, MeetingEvent::Start).unwrap();
-    storage.apply_event(&m.id, MeetingEvent::Finish).unwrap();
-    storage
-        .apply_event(&m.id, MeetingEvent::CompleteTranscription)
-        .unwrap();
+    let storage = Mutex::new(Storage::open_in_memory().unwrap());
+    {
+        let mut s = storage.lock().unwrap();
+        let m = s
+            .create_meeting("Reunião Offline", TranscriptionMode::Live)
+            .unwrap();
+        s.apply_event(&m.id, MeetingEvent::Start).unwrap();
+        s.apply_event(&m.id, MeetingEvent::Finish).unwrap();
+        s.apply_event(&m.id, MeetingEvent::CompleteTranscription)
+            .unwrap();
+    }
 
     // Sem sessão e sem workspace: zero chamadas HTTP!
-    let report = client.sync_now(&mut storage, None).unwrap();
+    let report = client.sync_now(&storage, None).unwrap();
     assert!(!report.connected);
     assert!(server.requests().is_empty());
 
     // Mesmo com workspace passado, sem sessão no cofre: zero chamadas HTTP!
     let report2 = client
-        .sync_now(&mut storage, Some("00000000-0000-7000-8000-000000000099"))
+        .sync_now(&storage, Some("00000000-0000-7000-8000-000000000099"))
         .unwrap();
     assert!(!report2.connected);
     assert!(server.requests().is_empty());
 
     // Com sessão mas sem workspace selecionado: zero chamadas HTTP!
     secrets
-        .set_pauta_session(&sample_creds(&server.base_url, "tok", "ref", now_ms() + 600_000))
+        .set_pauta_session(&sample_creds(
+            &server.base_url,
+            "tok",
+            "ref",
+            now_ms() + 600_000,
+        ))
         .unwrap();
-    let report3 = client.sync_now(&mut storage, None).unwrap();
+    let report3 = client.sync_now(&storage, None).unwrap();
     assert!(!report3.connected);
     assert!(server.requests().is_empty());
 }
@@ -377,21 +389,25 @@ fn refresh_single_flight_serializa_chamadas_concorrentes_e_401_preserva_dados_lo
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
 
     // Agora simula 401 irrecuperável no refresh: limpa sessão mas preserva reuniões e sync_queue locais!
-    let mut storage = Storage::open_in_memory().unwrap();
-    let m = storage.create_meeting("Preservada", TranscriptionMode::Live).unwrap();
-    storage.enqueue_sync_upsert(&m.id).unwrap();
+    let storage = Mutex::new(Storage::open_in_memory().unwrap());
+    let m_id = {
+        let mut s = storage.lock().unwrap();
+        let m = s.create_meeting("Preservada", TranscriptionMode::Live).unwrap();
+        s.enqueue_sync_upsert(&m.id).unwrap();
+        m.id
+    };
 
     secrets
         .set_pauta_session(&sample_creds(&server.base_url, "tok_bad", "ref_bad", 1000))
         .unwrap();
     let err = client
-        .sync_now(&mut storage, Some("00000000-0000-7000-8000-000000000099"))
+        .sync_now(&storage, Some("00000000-0000-7000-8000-000000000099"))
         .unwrap_err();
     assert!(matches!(err, SyncError::SessionExpired));
     assert!(secrets.get_pauta_session().unwrap().is_none());
     // Reunião local e item da sync_queue foram 100% preservados!
-    assert!(storage.meeting(&m.id).unwrap().is_some());
-    assert_eq!(storage.count_sync_queue().unwrap(), 1);
+    assert!(storage.lock().unwrap().meeting(&m_id).unwrap().is_some());
+    assert_eq!(storage.lock().unwrap().count_sync_queue().unwrap(), 1);
 }
 
 #[test]
@@ -572,7 +588,8 @@ fn ciclo_completo_sync_409_410_purga_revogada_e_zero_vazamento_em_logs() {
     let sink = Arc::new(MemoryLogSink::default());
     let client = SyncClient::new(secrets.clone(), Logger::new(sink.clone()));
 
-    let report1 = client.sync_now(&mut storage, Some(ws_id)).unwrap();
+    let storage = Mutex::new(storage);
+    let report1 = client.sync_now(&storage, Some(ws_id)).unwrap();
     assert!(report1.connected);
     assert_eq!(report1.pushed_meetings, 1);
     assert_eq!(report1.purged_deleted, 1);
@@ -591,29 +608,207 @@ fn ciclo_completo_sync_409_410_purga_revogada_e_zero_vazamento_em_logs() {
     );
 
     // m-ok sincronizada (sync_revision = 1); m-gone removida (410); m-conflict preservada com aviso de conflito (409)!
-    assert_eq!(storage.meeting("m-ok").unwrap().unwrap().sync_revision, 1);
-    assert!(storage.meeting("m-gone").unwrap().is_none());
-    let conflict_m = storage.meeting("m-conflict").unwrap().unwrap();
-    assert!(conflict_m.sync_conflict.is_some());
+    {
+        let s = storage.lock().unwrap();
+        assert_eq!(s.meeting("m-ok").unwrap().unwrap().sync_revision, 1);
+        assert!(s.meeting("m-gone").unwrap().is_none());
+        let conflict_m = s.meeting("m-conflict").unwrap().unwrap();
+        assert!(conflict_m.sync_conflict.is_some());
+        // sync_queue.last_error grava apenas código estruturado (nunca texto arbitrário do servidor).
+        let q = s.list_sync_queue().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].last_error.as_deref(), Some("stale_revision"));
 
-    // m-shared-peer baixada como remote_readonly!
-    let shared_m = storage.meeting("m-shared-peer").unwrap().unwrap();
-    assert!(shared_m.remote_readonly);
-    assert_eq!(shared_m.visibility, MeetingVisibility::Shared);
+        // m-shared-peer baixada como remote_readonly!
+        let shared_m = s.meeting("m-shared-peer").unwrap().unwrap();
+        assert!(shared_m.remote_readonly);
+        assert_eq!(shared_m.visibility, MeetingVisibility::Shared);
+    }
 
     // Agora o colega revoga o compartilhamento: ao reconectar e sincronizar, cópia remote_readonly é purgada imediatamente!
     remote_shared_visible.store(false, Ordering::SeqCst);
-    let report2 = client.sync_now(&mut storage, Some(ws_id)).unwrap();
+    let report2 = client.sync_now(&storage, Some(ws_id)).unwrap();
     assert_eq!(report2.purged_revoked, 1);
-    assert!(storage.meeting("m-shared-peer").unwrap().is_none());
+    assert!(storage.lock().unwrap().meeting("m-shared-peer").unwrap().is_none());
     // Verifica também que a reunião própria m-ok continua intacta!
-    assert!(storage.meeting("m-ok").unwrap().is_some());
+    assert!(storage.lock().unwrap().meeting("m-ok").unwrap().is_some());
 
     // INV-12: nenhum segredo, transcrição ou nota vazou nos logs!
     let all_logs = sink.lines.lock().unwrap().join("\n");
     assert!(!all_logs.contains(secret_transcript));
     assert!(!all_logs.contains(secret_note));
     assert!(!all_logs.contains(secret_token));
+}
+
+#[test]
+fn paginacao_incompleta_ciclica_nunca_purga_copias_autorizadas_e_lote_grande_e_dividido() {
+    let ws_id = "00000000-0000-7000-8000-000000000099";
+    let user_id = "00000000-0000-7000-8000-000000000001";
+    let seg_put_calls = Arc::new(AtomicUsize::new(0));
+    let seg_put_srv = seg_put_calls.clone();
+
+    let server = MockServer::start(move |req| {
+        if req.method == "GET" && req.path == "/v1/auth/me" {
+            return (
+                200,
+                json!({
+                    "user": { "id": user_id, "email": "alice@example.com", "name": "Alice" },
+                    "workspaces": [{ "id": ws_id, "name": "Time", "slug": "time", "role": "owner" }]
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "PUT" && req.path == "/v1/meetings/m-big" {
+            return (
+                201,
+                json!({
+                    "meeting": {
+                        "id": "m-big",
+                        "workspaceId": ws_id,
+                        "ownerId": user_id,
+                        "title": "Grande",
+                        "visibility": "private",
+                        "sttProvider": "local_whisper",
+                        "status": "transcribed",
+                        "failedStage": null,
+                        "startedAt": "2026-12-06T12:00:00.000Z",
+                        "endedAt": "2026-12-06T12:10:00.000Z",
+                        "durationMs": 600000,
+                        "billableDurationMs": 0,
+                        "interrupted": false,
+                        "syncRevision": 1
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "PUT" && req.path == "/v1/meetings/m-big/segments" {
+            seg_put_srv.fetch_add(1, Ordering::SeqCst);
+            return (200, json!({ "segmentCount": 1, "gapCount": 0 }).to_string());
+        }
+        if req.method == "GET" && req.path.starts_with("/v1/meetings?") {
+            // Simula cursor cíclico (paginação incompleta -> nunca deve purgar cópias existentes!).
+            return (
+                200,
+                json!({ "items": [], "nextCursor": "cyclic-cursor-token" }).to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("batch-test.sqlite3");
+    let mut storage = Storage::open(&db_path).unwrap();
+    // Reunião remota autorizada já existente no cache local.
+    storage
+        .upsert_remote_readonly_meeting(&RemoteMeetingSnapshot {
+            id: "rem-keep".into(),
+            workspace_id: ws_id.into(),
+            owner_id: "other".into(),
+            title: "Deve sobreviver a paginação incompleta".into(),
+            visibility: MeetingVisibility::Workspace,
+            stt_provider: SttProvider::LocalWhisper,
+            status: MeetingStatus::Transcribed,
+            failed_stage: None,
+            started_at_ms: 1_700_000_000_000,
+            ended_at_ms: None,
+            duration_ms: 0,
+            billable_duration_ms: 0,
+            interrupted: false,
+            sync_revision: 1,
+            segments: vec![],
+            gaps: vec![],
+            note: None,
+            latest_summary: None,
+        })
+        .unwrap();
+
+    // Insere reunião local com 600 segmentos (> MAX_SEGMENTS_PER_BATCH = 250 -> exige >= 3 lotes).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO meetings (id, title, status, mode, stt_provider, started_at_ms, duration_ms, updated_at_ms) \
+             VALUES ('m-big', 'Grande', 'transcribed', 'live', 'local_whisper', 1765022400000, 600000, 1765022400000)",
+            [],
+        )
+        .unwrap();
+    }
+    let big_segments: Vec<TranscriptSegment> = (0..600u64)
+        .map(|i| TranscriptSegment {
+            id: format!("seg-big-{i:04}"),
+            start_ms: i * 1000,
+            end_ms: i * 1000 + 800,
+            text: format!("Segmento número {i}"),
+            source: AudioSource::Microphone,
+            is_final: true,
+            speaker_id: None,
+        })
+        .collect();
+    storage.save_segments("m-big", &big_segments).unwrap();
+
+    let storage = Mutex::new(storage);
+    let secrets = Arc::new(MemorySecretStore::new());
+    secrets
+        .set_pauta_session(&sample_creds(&server.base_url, "tok", "ref", now_ms() + 600_000))
+        .unwrap();
+    let client = SyncClient::new(secrets, Logger::new(Arc::new(MemoryLogSink::default())));
+
+    let report = client.sync_now(&storage, Some(ws_id)).unwrap();
+    assert_eq!(report.pushed_meetings, 1);
+    assert_eq!(report.purged_revoked, 0);
+    // 600 segmentos divididos em pelo menos 3 lotes (250 + 250 + 100).
+    assert!(seg_put_calls.load(Ordering::SeqCst) >= 3);
+    // Paginação incompleta preservou cópia autorizada rem-keep!
+    assert!(storage.lock().unwrap().meeting("rem-keep").unwrap().is_some());
+}
+
+proptest! {
+    #[test]
+    fn propriedade_split_segments_and_gaps_preserva_ordem_e_respeita_limites(
+        seg_count in 0usize..620,
+        gap_count in 0usize..310,
+    ) {
+        let segments: Vec<TranscriptSegment> = (0..seg_count)
+            .map(|i| TranscriptSegment {
+                id: format!("s-{i}"),
+                start_ms: (i as u64) * 100,
+                end_ms: (i as u64) * 100 + 50,
+                text: "x".repeat((i % 7) * 50),
+                source: AudioSource::Microphone,
+                is_final: true,
+                speaker_id: None,
+            })
+            .collect();
+        let gaps: Vec<pauta_desktop::capture::CaptureGap> = (0..gap_count)
+            .map(|i| pauta_desktop::capture::CaptureGap {
+                id: format!("g-{i}"),
+                kind: pauta_desktop::capture::CaptureGapKind::StreamDrop,
+                source: AudioSource::System,
+                start_ms: (i as u64) * 200,
+                duration_ms: 100,
+                reason: "drop".into(),
+            })
+            .collect();
+
+        let batches = split_segments_and_gaps_into_batches(&segments, &gaps);
+        let mut flat_seg_ids = Vec::new();
+        let mut flat_gap_ids = Vec::new();
+        for (s_batch, g_batch) in batches {
+            prop_assert!(s_batch.len() <= MAX_SEGMENTS_PER_BATCH);
+            prop_assert!(g_batch.len() <= MAX_GAPS_PER_BATCH);
+            prop_assert!(!s_batch.is_empty() || !g_batch.is_empty());
+            for s in s_batch {
+                flat_seg_ids.push(s.id.clone());
+            }
+            for g in g_batch {
+                flat_gap_ids.push(g.id.clone());
+            }
+        }
+        let expected_segs: Vec<String> = segments.iter().map(|s| s.id.clone()).collect();
+        let expected_gaps: Vec<String> = gaps.iter().map(|g| g.id.clone()).collect();
+        prop_assert_eq!(flat_seg_ids, expected_segs);
+        prop_assert_eq!(flat_gap_ids, expected_gaps);
+    }
 }
 
 #[test]

@@ -860,6 +860,9 @@ fn retry_meeting(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdR
         .storage()
         .meeting(&id)?
         .ok_or(StorageError::NotFound)?;
+    if m.remote_readonly {
+        return Err(StorageError::ReadOnly.into());
+    }
     if m.status != MeetingStatus::Failed {
         return Err(CommandError::new(
             "invalid_transition",
@@ -1363,7 +1366,7 @@ async fn pauta_logout(state: State<'_, AppState>) -> CmdResult<()> {
     s.delete_setting(SETTING_PAUTA_WORKSPACE_ROLE)?;
     s.delete_setting(SETTING_PAUTA_SESSION_EXPIRED)?;
     // Purga cópias remote_readonly de outros membros ao sair da conta (mantém reuniões próprias locais).
-    let _ = s.purge_revoked_remote_readonly(None, &std::collections::HashSet::new());
+    s.purge_revoked_remote_readonly(None, &std::collections::HashSet::new())?;
     Ok(())
 }
 
@@ -1416,23 +1419,37 @@ async fn pauta_create_workspace(
 #[tauri::command]
 async fn pauta_select_workspace(
     state: State<'_, AppState>,
-    workspace_id: String,
-) -> CmdResult<WorkspaceSummary> {
+    workspace_id: Option<String>,
+) -> CmdResult<Option<WorkspaceSummary>> {
+    let target_id = workspace_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let Some(ws_id) = target_id else {
+        // Retorna explicitamente ao modo 100% local (sem workspace ativo) e purga cópias remotas.
+        let mut s = state.storage();
+        s.delete_setting(SETTING_PAUTA_WORKSPACE_ID)?;
+        s.delete_setting(SETTING_PAUTA_WORKSPACE_NAME)?;
+        s.delete_setting(SETTING_PAUTA_WORKSPACE_ROLE)?;
+        s.purge_revoked_remote_readonly(None, &std::collections::HashSet::new())?;
+        return Ok(None);
+    };
+
     let sync = state.sync.clone();
     let list = tauri::async_runtime::spawn_blocking(move || sync.list_workspaces())
         .await
         .map_err(|_| CommandError::new("internal", "falha interna"))??;
     let ws = list
         .into_iter()
-        .find(|w| w.id == workspace_id)
+        .find(|w| w.id == ws_id)
         .ok_or_else(|| CommandError::new("not_found", "Workspace não encontrado."))?;
     let mut s = state.storage();
     s.set_setting(SETTING_PAUTA_WORKSPACE_ID, &ws.id)?;
     s.set_setting(SETTING_PAUTA_WORKSPACE_NAME, &ws.name)?;
     s.set_setting(SETTING_PAUTA_WORKSPACE_ROLE, &ws.role)?;
     // Remove cópias remote_readonly de outro workspace ao trocar o workspace ativo.
-    let _ = s.purge_revoked_remote_readonly(Some(&ws.id), &std::collections::HashSet::new());
-    Ok(ws)
+    s.purge_revoked_remote_readonly(Some(&ws.id), &std::collections::HashSet::new())?;
+    Ok(Some(ws))
 }
 
 #[tauri::command]
@@ -1490,8 +1507,7 @@ async fn pauta_sync_now(state: State<'_, AppState>) -> CmdResult<SyncReport> {
     let sync = state.sync.clone();
     let storage = state.storage.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = storage.lock().unwrap_or_else(|e| e.into_inner());
-        sync.sync_now(&mut guard, active_ws.as_deref())
+        sync.sync_now(&storage, active_ws.as_deref())
     })
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))?;
@@ -1532,8 +1548,7 @@ async fn pauta_update_meeting_sharing(
     let sync = state.sync.clone();
     let storage = state.storage.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = storage.lock().unwrap_or_else(|e| e.into_inner());
-        sync.update_meeting_sharing(&mut guard, &meeting_id, visibility, &shared_with_user_ids)
+        sync.update_meeting_sharing(&storage, &meeting_id, visibility, &shared_with_user_ids)
     })
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))?;
