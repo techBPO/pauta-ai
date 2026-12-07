@@ -18,4 +18,4 @@ foreach ($model in @('e5', 'minilm', 'e5-base')) {
 }
 ```
 
-A preparação baixa cerca de 2,1 GB em pesos FP32 e tokenizers públicos, valida tamanho e SHA-256 e gera os artefatos QUInt8 em cache temporário. Reserve espaço também para os artefatos derivados e os arquivos temporários da quantização. O benchmark lê `corpus.json` e roda inferência local com os arquivos verificados do cache. As duas medições rodam em processos separados da preparação.
+A preparação baixa cerca de 2,1 GB em pesos FP32 e tokenizers públicos, valida tamanho e SHA-256 e gera os artefatos QUInt8 em cache temporário. Reserve espaço também para os artefatos derivados e os arquivos temporários da quantização. O benchmark lê `corpus.json` e roda inferência local. Para reproduzir as faixas de latência, execute cada comando de medição duas vezes. Cada medição roda em um processo separado da preparação.

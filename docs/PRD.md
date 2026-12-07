@@ -74,7 +74,7 @@ O desktop cuida da captura, da transcrição e da sessão individual do Codex. A
 | IA | Codex App Server, autenticação oficial do ChatGPT |
 | Backend | Fastify, Prisma |
 | Dados | PostgreSQL, pgvector; SQLite local |
-| Embeddings | Modelo multilíngue local (decisão em aberto) |
+| Embeddings | MiniLM multilíngue local em QUInt8, 384 dimensões ([decisão da Spec 006](../.specs/006-busca-chat/embeddings.md)) |
 | Jobs | Redis, BullMQ, outbox |
 | Integrações | SDK TypeScript próprio, MCP |
 | Infra | Docker Compose |
