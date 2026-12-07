@@ -2693,6 +2693,50 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
     expect(screen.getByRole("checkbox", { name: /Selecionar Reajuste anual/i })).toBeChecked();
   });
 
+  it.each(["network_error", "api_error"])(
+    "preserva a seleção e permite tentar a fonte novamente após falha temporária %s",
+    async (code) => {
+      const user = userEvent.setup();
+      const { backend } = createMockBackend(PAUTA_ONLY, [MEETING_A]);
+      backend.searchWorkspace = vi.fn(async () => structuredClone(HITS));
+      backend.getSearchSource = vi
+        .fn<NonNullable<DesktopBackend["getSearchSource"]>>()
+        .mockRejectedValueOnce({ code, message: "Falha temporária." })
+        .mockResolvedValueOnce(structuredClone(MEETING_B));
+
+      render(<App backend={backend} />);
+      await runSearch(user, "reajuste");
+      const selection = await screen.findByRole("checkbox", {
+        name: /Selecionar Kickoff do fornecedor/i,
+      });
+      await user.click(selection);
+      const source = screen.getByRole("button", { name: /Abrir trecho 00:30 — Kickoff/i });
+      await user.click(source);
+      expect(await screen.findByText(/Tente abrir o trecho novamente/i)).toBeInTheDocument();
+      expect(selection).toBeChecked();
+      expect(source).toBeInTheDocument();
+      await user.click(source);
+      expect(await screen.findByRole("heading", { name: "Kickoff do fornecedor" })).toBeVisible();
+    },
+  );
+
+  it("anuncia a busca em andamento e a quantidade de trechos encontrados", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(PAUTA_ONLY, [MEETING_A]);
+    const pending = deferred<SearchHit[]>();
+    backend.searchWorkspace = vi.fn(() => pending.promise);
+
+    render(<App backend={backend} />);
+    await runSearch(user, "reajuste");
+    expect(screen.getByRole("status", { name: "Resultados da busca" })).toHaveTextContent(
+      "Buscando trechos.",
+    );
+    await act(async () => pending.resolve(structuredClone(HITS)));
+    expect(screen.getByRole("status", { name: "Resultados da busca" })).toHaveTextContent(
+      "2 trechos encontrados.",
+    );
+  });
+
   it("descarta busca e navegação tardias ao trocar de workspace (A → B → A)", async () => {
     const user = userEvent.setup();
     let account = accountFor(WORKSPACE_ID);

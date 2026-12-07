@@ -1360,7 +1360,7 @@ rl.on("line", (line) => {{
                 (MEETING_B, "seg-b-reajuste", 30_000)
             ]
         );
-        assert_eq!(env.calls(), vec!["search"]);
+        assert_eq!(env.calls(), vec!["search", "revalidate"]);
         assert_eq!(env.selections.lock().unwrap().clone(), vec![None]);
         let logs = sink.lines().join("\n");
         assert!(logs.contains("search.workspace_completed"));
@@ -1433,6 +1433,23 @@ rl.on("line", (line) => {{
             env.during_search = Some(hook);
             let err = search_workspace_excerpts(&env, "reajuste", &logger).unwrap_err();
             assert_eq!(err.code(), "chat_scope_changed");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn busca_global_descarta_resultados_se_o_acesso_muda_antes_da_exibicao(
+            query in "[a-z]{1,40}",
+        ) {
+            let (logger, _) = Logger::memory();
+            let mut env = FakeEnv::new(two_meeting_hits(), Ok(answered("x", &["S1"])));
+            env.during_search = Some(Box::new(|env| *env.revalidate_fails.lock().unwrap() = true));
+
+            let result = search_workspace_excerpts(&env, &query, &logger);
+            prop_assert_eq!(result.err().map(|error| error.code()), Some("chat_sources_unavailable"));
+            prop_assert_eq!(env.calls(), vec!["search", "revalidate"]);
+            let revalidated = env.revalidated.into_inner().unwrap();
+            prop_assert_eq!(revalidated[0].len(), 2);
         }
     }
 

@@ -844,19 +844,18 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       searchScopeRef.current.key === start.key &&
       searchScopeRef.current.workspaceId === start.workspaceId;
     if (!stillCurrent()) return false;
-    let detail: MeetingDetailDto;
-    try {
-      detail = await backend.getSearchSource(meetingId, segmentId);
-    } catch {
-      return false;
-    }
+    const detail = await backend.getSearchSource(meetingId, segmentId).catch((error: unknown) => {
+      if (!stillCurrent()) return null;
+      throw error;
+    });
+    if (detail === null) return false;
     if (!stillCurrent()) return false;
     if (
       detail.meeting.workspaceId !== start.workspaceId ||
       detail.meeting.id !== meetingId ||
       !detail.segments.some((seg) => seg.id === segmentId && seg.final)
     ) {
-      return false;
+      throw { code: "not_found", message: "Trecho não encontrado." };
     }
     setGlobalError(null);
     setSelectedDetail(detail);

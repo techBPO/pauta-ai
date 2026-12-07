@@ -460,6 +460,24 @@ fn revalidate_chat_sources(
     ensure_same_scope(env, scope)
 }
 
+fn revalidate_hits(
+    env: &dyn ChatEnvironment,
+    scope: &ChatScope,
+    hits: &[SearchHit],
+) -> Result<(), ChatError> {
+    if hits.is_empty() {
+        return ensure_same_scope(env, scope);
+    }
+    let sources: Vec<SearchSourceRef> = hits
+        .iter()
+        .map(|hit| SearchSourceRef {
+            meeting_id: hit.meeting_id.clone(),
+            segment_id: hit.segment_id.clone(),
+        })
+        .collect();
+    revalidate_chat_sources(env, scope, &sources)
+}
+
 /// Confirma a leitura da fonte antes de destacar uma citação no detalhe local.
 pub fn revalidate_meeting_citation(
     env: &dyn ChatEnvironment,
@@ -519,14 +537,7 @@ fn answer_inner(
     let output = validate_chat_answer_json(&raw, hits.len()).map_err(ChatError::Codex)?;
 
     // Revalida o turno inteiro após o Codex; o escopo é conferido antes e depois.
-    let sources: Vec<SearchSourceRef> = hits
-        .iter()
-        .map(|h| SearchSourceRef {
-            meeting_id: h.meeting_id.clone(),
-            segment_id: h.segment_id.clone(),
-        })
-        .collect();
-    revalidate_chat_sources(env, &scope, &sources)?;
+    revalidate_hits(env, &scope, &hits)?;
 
     let answer = if output.status == "answered" {
         let citations = output
@@ -588,7 +599,9 @@ pub fn search_workspace_excerpts(
         ensure_same_scope(env, &scope)?;
         let pending_deletions = env.pending_local_deletions().map_err(ChatError::Sync)?;
         hits.retain(|hit| !pending_deletions.contains(&hit.meeting_id));
-        budget_hits(hits)
+        let hits = budget_hits(hits)?;
+        revalidate_hits(env, &scope, &hits)?;
+        Ok(hits)
     })();
     match &result {
         Ok(hits) => logger.info(

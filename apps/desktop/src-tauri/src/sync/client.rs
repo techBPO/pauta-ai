@@ -1188,17 +1188,21 @@ impl SyncClient {
         }
         let remote = serde_json::from_str::<RemoteMeetingDetailApiResponse>(&text);
         zero_string(&mut text);
-        let snapshot = remote
-            .ok()
-            .and_then(convert_remote_detail)
-            .filter(|meeting| {
-                meeting.id == source.meeting_id
-                    && meeting.workspace_id == workspace_id
-                    && meeting.segments.iter().any(|segment| {
-                        segment.id == source.segment_id && segment.is_final
-                    })
-            })
+        let snapshot = convert_remote_detail(remote.map_err(|_| SyncError::InvalidResponse)?)
             .ok_or(SyncError::InvalidResponse)?;
+        if snapshot.id != source.meeting_id
+            || snapshot.workspace_id != workspace_id
+            || !snapshot
+                .segments
+                .iter()
+                .any(|segment| segment.id == source.segment_id && segment.is_final)
+        {
+            return Err(SyncError::Api {
+                status: 404,
+                code: "not_found".into(),
+                message: static_api_error_message(404, "not_found"),
+            });
+        }
         self.revalidate_sources(account, workspace_id, std::slice::from_ref(source))?;
         Ok(MeetingDetailDto {
             meeting: MeetingDto {

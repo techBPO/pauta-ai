@@ -1,6 +1,7 @@
 import { Clock, MessageSquareText, Search, Send } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
+  extractErrorCode,
   extractErrorMessage,
   type MeetingAnswer,
   type MeetingCitation,
@@ -15,6 +16,7 @@ const SELECTION_MAX = 5;
 
 const SOURCE_UNAVAILABLE =
   "Não foi possível confirmar o acesso ao trecho. Sincronize e tente de novo.";
+const SOURCE_RETRY = "Não foi possível carregar a fonte agora. Tente abrir o trecho novamente.";
 
 interface SelectedMeeting {
   id: string;
@@ -28,7 +30,7 @@ interface WorkspaceSearchViewProps {
   codexConnected: boolean;
   onSearch: (query: string) => Promise<SearchHit[]>;
   onAsk: (meetingIds: string[], question: string) => Promise<MeetingAnswer>;
-  /** Confirma o acesso no servidor e abre o detalhe; `false` quando a fonte está indisponível. */
+  /** Confirma o acesso e abre o detalhe. Retorna false ao cancelar uma navegação. */
   onOpenSource: (meetingId: string, segmentId: string) => Promise<boolean>;
   onOpenSettings: () => void;
 }
@@ -136,6 +138,13 @@ export function WorkspaceSearchView({
       if (isCurrent()) {
         setResults(null);
         setSearchError(extractErrorMessage(err));
+        const code = extractErrorCode(err);
+        if (code === "chat_sources_unavailable" || code === "workspace_not_available") {
+          askSeqRef.current += 1;
+          setAsking(false);
+          setAnswer(null);
+          setSelected([]);
+        }
       }
     } finally {
       if (isCurrent()) setSearching(false);
@@ -186,14 +195,22 @@ export function WorkspaceSearchView({
   const openSource = async (meetingId: string, segmentId: string) => {
     const startScope = scopeRef.current;
     setNotice(null);
-    let opened = false;
     try {
-      opened = await onOpenSource(meetingId, segmentId);
-    } catch {
-      opened = false;
+      await onOpenSource(meetingId, segmentId);
+    } catch (error) {
+      if (!mountedRef.current || startScope !== scopeRef.current) return;
+      const code = extractErrorCode(error);
+      if (
+        code === "not_found" ||
+        code === "meeting_deleted" ||
+        code === "meeting_not_available" ||
+        code === "chat_sources_unavailable"
+      ) {
+        dropUnavailable(meetingId);
+      } else {
+        setNotice(SOURCE_RETRY);
+      }
     }
-    if (!mountedRef.current || startScope !== scopeRef.current) return;
-    if (!opened) dropUnavailable(meetingId);
   };
 
   const groups = results ? groupByMeeting(results) : [];
@@ -239,6 +256,16 @@ export function WorkspaceSearchView({
               {searching ? "Buscando…" : "Buscar"}
             </Button>
           </form>
+
+          <p role="status" aria-label="Resultados da busca" className="sr-only">
+            {searching
+              ? "Buscando trechos."
+              : results === null
+                ? ""
+                : results.length === 1
+                  ? "1 trecho encontrado."
+                  : `${results.length} trechos encontrados.`}
+          </p>
 
           {searchError && (
             <div
