@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
 import { MeetingQuestionPanel } from "./components/MeetingQuestionPanel.tsx";
+import { WorkspaceSearchView } from "./components/WorkspaceSearchView.tsx";
 import type {
   ActionItemStatus,
   AppStatus,
@@ -19,6 +20,7 @@ import type {
   ModelInfo,
   PartialEventPayload,
   ReconnectingEventPayload,
+  SearchHit,
   SegmentsEventPayload,
   SummaryTemplate,
   SummaryVersion,
@@ -2325,5 +2327,473 @@ describe("Pauta Desktop UI (Spec 006 — pergunta com citação)", () => {
     if (state === "em voo") await act(async () => resolveAsk(ANSWERED));
     expect(screen.queryByText("O prazo ficou para quinze de março.")).not.toBeInTheDocument();
     expect(screen.getByLabelText(/Pergunta sobre a reunião/i)).toHaveValue("");
+  });
+});
+
+describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniões)", () => {
+  const WORKSPACE_ID = "00000000-0000-7000-8000-0000000000aa";
+  const OTHER_WORKSPACE_ID = "00000000-0000-7000-8000-0000000000bb";
+  const USER_ID = "00000000-0000-7000-8000-00000000000a";
+
+  function accountFor(workspaceId: string | null) {
+    return {
+      connected: true,
+      sessionExpired: false,
+      apiBaseUrl: "http://127.0.0.1:3000",
+      userId: USER_ID,
+      userEmail: "dev@example.com",
+      userName: "Dev",
+      activeWorkspaceId: workspaceId,
+      activeWorkspaceName: workspaceId === OTHER_WORKSPACE_ID ? "Outro time" : "Time",
+      activeWorkspaceRole: "member" as const,
+      pendingSyncCount: 0,
+      lastSyncedAt: null,
+    };
+  }
+
+  const PAUTA_ONLY: AppStatus = { ...READY_STATUS, account: accountFor(WORKSPACE_ID) };
+  const WITH_CODEX: AppStatus = {
+    ...PAUTA_ONLY,
+    codexConnected: true,
+    codexAccountLabel: "dev@example.com",
+  };
+
+  function meeting(
+    id: string,
+    title: string,
+    segments: MeetingDetailDto["segments"],
+    overrides: Partial<MeetingDetailDto["meeting"]> = {},
+  ): MeetingDetailDto {
+    return {
+      meeting: {
+        id,
+        title,
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-07T10:00:00Z",
+        endedAt: "2026-12-07T10:30:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: segments.length,
+        workspaceId: WORKSPACE_ID,
+        visibility: "workspace",
+        ownerId: USER_ID,
+        syncRevision: 1,
+        syncedAt: "2026-12-07T10:31:00Z",
+        remoteReadonly: false,
+        ...overrides,
+      },
+      segments,
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    };
+  }
+
+  const MEETING_A = meeting("m-sync-a", "Reajuste anual", [
+    {
+      id: "seg-a-abertura",
+      source: "microphone",
+      startMs: 0,
+      endMs: 4_000,
+      text: "Bom dia.",
+      final: true,
+    },
+    {
+      id: "seg-a-reajuste",
+      source: "microphone",
+      startMs: 12_000,
+      endMs: 16_000,
+      text: "A cláusula de reajuste será revista em março.",
+      final: true,
+    },
+  ]);
+  const MEETING_B = meeting(
+    "m-sync-b",
+    "Kickoff do fornecedor",
+    [
+      {
+        id: "seg-b-reajuste",
+        source: "system",
+        startMs: 30_000,
+        endMs: 34_000,
+        text: "A cláusula de reajuste fica atrelada ao IPCA.",
+        final: true,
+      },
+    ],
+    { ownerId: "00000000-0000-7000-8000-00000000000b", remoteReadonly: true },
+  );
+
+  const HITS: SearchHit[] = [
+    {
+      meetingId: "m-sync-a",
+      meetingTitle: "Reajuste anual",
+      meetingStartedAt: "2026-12-07T10:00:00.000Z",
+      segmentId: "seg-a-reajuste",
+      startMs: 12_000,
+      endMs: 16_000,
+      text: "A cláusula de reajuste será revista em março.",
+      truncated: false,
+    },
+    {
+      meetingId: "m-sync-b",
+      meetingTitle: "Kickoff do fornecedor",
+      meetingStartedAt: "2026-12-07T10:00:00.000Z",
+      segmentId: "seg-b-reajuste",
+      startMs: 30_000,
+      endMs: 34_000,
+      text: "A cláusula de reajuste fica atrelada ao IPCA.",
+      truncated: false,
+    },
+  ];
+
+  const TWO_SOURCES: MeetingAnswer = {
+    status: "answered",
+    answer: "O reajuste será revisto em março e fica atrelado ao IPCA.",
+    citations: [
+      {
+        label: "S1",
+        meetingId: "m-sync-a",
+        meetingTitle: "Reajuste anual",
+        segmentId: "seg-a-reajuste",
+        startMs: 12_000,
+        endMs: 16_000,
+      },
+      {
+        label: "S2",
+        meetingId: "m-sync-b",
+        meetingTitle: "Kickoff do fornecedor",
+        segmentId: "seg-b-reajuste",
+        startMs: 30_000,
+        endMs: 34_000,
+      },
+    ],
+  };
+
+  function deferred<T>() {
+    let resolve: (value: T) => void = () => {};
+    let reject: (err: unknown) => void = () => {};
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function runSearch(user: ReturnType<typeof userEvent.setup>, query: string) {
+    await user.click(await screen.findByRole("button", { name: /Buscar nas reuniões/i }));
+    await user.type(await screen.findByLabelText(/^Buscar trechos/i), query);
+    await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
+  }
+
+  it("sem sessão Codex, busca só ao clicar, lista trechos das duas reuniões e o resultado abre o detalhe autorizado no timestamp", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(PAUTA_ONLY, [MEETING_A, MEETING_B]);
+    const searchWorkspace = vi.fn(async () => structuredClone(HITS));
+    const askMany = vi.fn(async () => structuredClone(TWO_SOURCES));
+    const revalidate = vi.fn(async () => undefined);
+    Object.assign(backend, {
+      searchWorkspace,
+      askMeetingsQuestion: askMany,
+      revalidateMeetingCitation: revalidate,
+    });
+    render(<App backend={backend} />);
+
+    await user.click(await screen.findByRole("button", { name: /Buscar nas reuniões/i }));
+    await user.type(await screen.findByLabelText(/^Buscar trechos/i), "cláusula de reajuste");
+    expect(searchWorkspace).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
+    expect(searchWorkspace).toHaveBeenCalledWith("cláusula de reajuste");
+
+    expect(
+      await screen.findByText("A cláusula de reajuste fica atrelada ao IPCA."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("A cláusula de reajuste será revista em março.")).toBeInTheDocument();
+    // Pergunta exige ChatGPT; a busca não.
+    expect(screen.getByRole("button", { name: /^Perguntar$/i })).toBeDisabled();
+    expect(screen.getByText(/Conecte sua conta ChatGPT/i)).toBeInTheDocument();
+    expect(askMany).not.toHaveBeenCalled();
+
+    await user.click(
+      screen.getByRole("button", { name: /Abrir trecho 00:30 — Kickoff do fornecedor/i }),
+    );
+    expect(revalidate).toHaveBeenCalledWith("m-sync-b", "seg-b-reajuste");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Kickoff do fornecedor" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(document.querySelector('[data-segment-id="seg-b-reajuste"]')).toHaveAttribute(
+        "data-highlighted",
+        "true",
+      ),
+    );
+  });
+
+  it("seleciona duas reuniões, pergunta só por clique com aviso do ChatGPT e cada citação abre a reunião e o timestamp corretos", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(WITH_CODEX, [MEETING_A, MEETING_B]);
+    const askMany = vi.fn(async () => structuredClone(TWO_SOURCES));
+    const revalidate = vi.fn(async () => undefined);
+    Object.assign(backend, {
+      searchWorkspace: vi.fn(async () => structuredClone(HITS)),
+      askMeetingsQuestion: askMany,
+      revalidateMeetingCitation: revalidate,
+    });
+    render(<App backend={backend} />);
+    await runSearch(user, "reajuste");
+
+    await user.click(await screen.findByRole("checkbox", { name: /Selecionar Reajuste anual/i }));
+    await user.click(screen.getByRole("checkbox", { name: /Selecionar Kickoff do fornecedor/i }));
+    expect(screen.getByText(/2 de 5 reuniões selecionadas/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /trechos autorizados recuperados das reuniões selecionadas são enviados ao ChatGPT/i,
+      ),
+    ).toBeInTheDocument();
+    await user.type(
+      screen.getByLabelText(/Pergunta sobre as reuniões selecionadas/i),
+      "Como fica o reajuste?",
+    );
+    expect(askMany).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    expect(askMany).toHaveBeenCalledTimes(1);
+    expect(askMany).toHaveBeenCalledWith(["m-sync-a", "m-sync-b"], "Como fica o reajuste?");
+
+    expect(
+      await screen.findByText("O reajuste será revisto em março e fica atrelado ao IPCA."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Fonte S1 00:12 — Reajuste anual/i }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /Fonte S2 00:30 — Kickoff do fornecedor/i }),
+    );
+    expect(revalidate).toHaveBeenCalledWith("m-sync-b", "seg-b-reajuste");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Kickoff do fornecedor" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(document.querySelector('[data-segment-id="seg-b-reajuste"]')).toHaveAttribute(
+        "data-highlighted",
+        "true",
+      ),
+    );
+    expect(document.querySelector('[data-segment-id="seg-a-reajuste"]')).toBeNull();
+  });
+
+  it("revogação antes do clique: não abre detalhe, não destaca trecho em cache e descarta a resposta", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(WITH_CODEX, [MEETING_A, MEETING_B]);
+    const revalidate = vi.fn(async () => {
+      throw { code: "not_found", message: "Reunião não encontrada." };
+    });
+    Object.assign(backend, {
+      searchWorkspace: vi.fn(async () => structuredClone(HITS)),
+      askMeetingsQuestion: vi.fn(async () => structuredClone(TWO_SOURCES)),
+      revalidateMeetingCitation: revalidate,
+    });
+    render(<App backend={backend} />);
+    await runSearch(user, "reajuste");
+    await user.click(await screen.findByRole("checkbox", { name: /Selecionar Reajuste anual/i }));
+    await user.click(screen.getByRole("checkbox", { name: /Selecionar Kickoff do fornecedor/i }));
+    await user.type(screen.getByLabelText(/Pergunta sobre as reuniões selecionadas/i), "Reajuste?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    await user.click(await screen.findByRole("button", { name: /Fonte S2 00:30/i }));
+
+    expect(revalidate).toHaveBeenCalledWith("m-sync-b", "seg-b-reajuste");
+    expect(
+      await screen.findByText(/Não foi possível confirmar o acesso ao trecho/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("O reajuste será revisto em março e fica atrelado ao IPCA."),
+    ).toBeNull();
+    // O resultado da reunião revogada sai da lista; o outro permanece.
+    expect(screen.queryByText("A cláusula de reajuste fica atrelada ao IPCA.")).toBeNull();
+    expect(screen.getByText("A cláusula de reajuste será revista em março.")).toBeInTheDocument();
+    expect(backend.getMeeting).not.toHaveBeenCalledWith("m-sync-b");
+    expect(screen.queryByRole("heading", { name: "Kickoff do fornecedor" })).toBeNull();
+    expect(document.querySelector('[data-highlighted="true"]')).toBeNull();
+  });
+
+  it("trata offline e 403/429 com estados estáveis, sem perder resultados nem seleção", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(WITH_CODEX, [MEETING_A, MEETING_B]);
+    const searchWorkspace = vi
+      .fn<NonNullable<typeof backend.searchWorkspace>>()
+      .mockRejectedValueOnce({ code: "network", message: "sem conexão com a API do Pauta" })
+      .mockResolvedValueOnce(structuredClone(HITS));
+    const askMany = vi
+      .fn<NonNullable<typeof backend.askMeetingsQuestion>>()
+      .mockRejectedValueOnce({
+        code: "subscription_sharing_usage_limit_exceeded",
+        message: "limite de uso do plano ChatGPT atingido (429); tente novamente mais tarde",
+      })
+      .mockRejectedValueOnce({
+        code: "subscription_sharing_user_not_eligible",
+        message: "sua conta ChatGPT não está elegível para o uso via Codex App Server (403)",
+      });
+    Object.assign(backend, { searchWorkspace, askMeetingsQuestion: askMany });
+    render(<App backend={backend} />);
+
+    await runSearch(user, "reajuste");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/sem conexão/i);
+    await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
+    expect(
+      await screen.findByText("A cláusula de reajuste será revista em março."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await user.click(screen.getByRole("checkbox", { name: /Selecionar Reajuste anual/i }));
+    await user.type(screen.getByLabelText(/Pergunta sobre as reuniões selecionadas/i), "Reajuste?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/429/);
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/403/));
+    expect(screen.getByText("A cláusula de reajuste será revista em março.")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /Selecionar Reajuste anual/i })).toBeChecked();
+  });
+
+  it("descarta busca e navegação tardias ao trocar de workspace (A → B → A)", async () => {
+    const user = userEvent.setup();
+    let account = accountFor(WORKSPACE_ID);
+    const { backend } = createMockBackend(WITH_CODEX, [MEETING_A, MEETING_B]);
+    backend.getAppStatus = vi.fn(async () => ({ ...WITH_CODEX, account: { ...account } }));
+    backend.pautaListWorkspaces = vi.fn(async () => [
+      { id: WORKSPACE_ID, name: "Time", slug: "time", role: "member" as const },
+      { id: OTHER_WORKSPACE_ID, name: "Outro time", slug: "outro", role: "member" as const },
+    ]);
+    backend.pautaSelectWorkspace = vi.fn(async (id: string | null) => {
+      account = accountFor(id);
+      return null;
+    });
+    const pendingSearch = deferred<SearchHit[]>();
+    const searchWorkspace = vi
+      .fn<NonNullable<typeof backend.searchWorkspace>>()
+      .mockImplementationOnce(() => pendingSearch.promise)
+      .mockImplementation(async () => structuredClone(HITS));
+    const pendingRevalidate = deferred<void>();
+    Object.assign(backend, {
+      searchWorkspace,
+      askMeetingsQuestion: vi.fn(async () => structuredClone(TWO_SOURCES)),
+      revalidateMeetingCitation: vi.fn(() => pendingRevalidate.promise),
+    });
+    render(<App backend={backend} />);
+
+    const switchWorkspace = async (id: string) => {
+      await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+      const select = (await screen.findByLabelText(/Workspace ativo/i)) as HTMLSelectElement;
+      await user.selectOptions(select, id);
+      await waitFor(() => expect(select.value).toBe(id));
+      await user.keyboard("{Escape}");
+    };
+
+    // Busca em voo atravessa A → B → A: o resultado tardio nunca aparece.
+    await runSearch(user, "reajuste");
+    await switchWorkspace(OTHER_WORKSPACE_ID);
+    await switchWorkspace(WORKSPACE_ID);
+    await act(async () => pendingSearch.resolve(structuredClone(HITS)));
+    expect(screen.queryByText("A cláusula de reajuste será revista em março.")).toBeNull();
+
+    // Navegação em voo: a revalidação termina depois da troca de escopo e não abre o detalhe.
+    await user.type(screen.getByLabelText(/^Buscar trechos/i), "reajuste");
+    await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
+    await user.click(
+      await screen.findByRole("button", { name: /Abrir trecho 00:12 — Reajuste anual/i }),
+    );
+    await switchWorkspace(OTHER_WORKSPACE_ID);
+    await act(async () => pendingRevalidate.resolve());
+    expect(backend.getMeeting).not.toHaveBeenCalledWith("m-sync-a");
+    expect(screen.queryByDisplayValue("Reajuste anual")).toBeNull();
+    expect(document.querySelector('[data-highlighted="true"]')).toBeNull();
+  });
+
+  it("limita a seleção a 5 reuniões e descarta resultado e resposta tardios na troca de escopo do componente", async () => {
+    const user = userEvent.setup();
+    const many: SearchHit[] = Array.from({ length: 6 }, (_, i) => ({
+      ...HITS[0],
+      meetingId: `m-${i}`,
+      meetingTitle: `Reunião ${i}`,
+      segmentId: `seg-${i}`,
+    })) as SearchHit[];
+    let resolveSearch: (hits: SearchHit[]) => void = () => {};
+    let resolveAsk: (a: MeetingAnswer) => void = () => {};
+    const props = {
+      codexConnected: true,
+      onSearch: vi.fn(
+        () =>
+          new Promise<SearchHit[]>((resolve) => {
+            resolveSearch = resolve;
+          }),
+      ),
+      onAsk: vi.fn(
+        () =>
+          new Promise<MeetingAnswer>((resolve) => {
+            resolveAsk = resolve;
+          }),
+      ),
+      onOpenSource: vi.fn(async () => true),
+      onOpenSettings: vi.fn(),
+    };
+    const { rerender } = render(<WorkspaceSearchView {...props} scopeKey="A|ws#1" />);
+    await user.type(screen.getByLabelText(/^Buscar trechos/i), "reajuste");
+    await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
+    await act(async () => resolveSearch(structuredClone(many)));
+    for (let i = 0; i < 5; i++) {
+      await user.click(
+        screen.getByRole("checkbox", { name: new RegExp(`Selecionar Reunião ${i}$`) }),
+      );
+    }
+    expect(screen.getByRole("checkbox", { name: /Selecionar Reunião 5$/ })).toBeDisabled();
+    expect(screen.getByText(/5 de 5 reuniões selecionadas/i)).toBeInTheDocument();
+
+    // Resposta em voo atravessa A → B → A: descartada; resultados e seleção também.
+    await user.type(screen.getByLabelText(/Pergunta sobre as reuniões selecionadas/i), "Reajuste?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    rerender(<WorkspaceSearchView {...props} scopeKey="B|ws#2" />);
+    rerender(<WorkspaceSearchView {...props} scopeKey="A|ws#3" />);
+    await act(async () => resolveAsk(structuredClone(TWO_SOURCES)));
+    expect(
+      screen.queryByText("O reajuste será revisto em março e fica atrelado ao IPCA."),
+    ).toBeNull();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+
+    // Busca em voo também é descartada após a troca.
+    await user.type(screen.getByLabelText(/^Buscar trechos/i), "reajuste");
+    await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
+    rerender(<WorkspaceSearchView {...props} scopeKey="A|ws#4" />);
+    await act(async () => resolveSearch(structuredClone(many)));
+    expect(screen.queryByRole("checkbox")).toBeNull();
+
+    // Desconectar o Codex limpa a resposta exibida, mas mantém os resultados da busca.
+    await user.type(screen.getByLabelText(/^Buscar trechos/i), "reajuste");
+    await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
+    await act(async () => resolveSearch(structuredClone(HITS)));
+    await user.click(screen.getByRole("checkbox", { name: /Selecionar Reajuste anual/i }));
+    await user.type(screen.getByLabelText(/Pergunta sobre as reuniões selecionadas/i), "Reajuste?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    await act(async () => resolveAsk(structuredClone(TWO_SOURCES)));
+    expect(
+      screen.getByText("O reajuste será revisto em março e fica atrelado ao IPCA."),
+    ).toBeInTheDocument();
+    rerender(<WorkspaceSearchView {...props} scopeKey="A|ws#4" codexConnected={false} />);
+    expect(
+      screen.queryByText("O reajuste será revisto em março e fica atrelado ao IPCA."),
+    ).toBeNull();
+    expect(screen.getByText("A cláusula de reajuste será revista em março.")).toBeInTheDocument();
+  });
+
+  it("não oferece a busca sem conta Pauta ou sem workspace ativo", async () => {
+    for (const status of [READY_STATUS, { ...READY_STATUS, account: accountFor(null) }]) {
+      const { backend } = createMockBackend(status, [MEETING_A]);
+      Object.assign(backend, { searchWorkspace: vi.fn(async () => structuredClone(HITS)) });
+      render(<App backend={backend} />);
+      expect(await screen.findByText("Reajuste anual")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Buscar nas reuniões/i })).toBeNull();
+      cleanup();
+    }
   });
 });
