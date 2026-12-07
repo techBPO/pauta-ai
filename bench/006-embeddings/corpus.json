@@ -1,0 +1,158 @@
+{
+  "segments": {
+    "s01": "A homologação do cadastro vai começar na terça-feira. A Bianca vai preparar a massa de teste sintética até segunda.",
+    "s02": "Combinamos repetir a medição de memória na máquina de oito gigabytes antes de publicar o instalador.",
+    "s03": "O relatório de despesas de novembro ficou para a Elisa. A entrega é dia 12, antes da reunião financeira.",
+    "s04": "O relatório de presença da oficina ficou com o Daniel. Ele envia a planilha na quinta à tarde.",
+    "s05": "A gente deixa a migração para depois do feriado. A janela da manhã foi cancelada porque o suporte estará reduzido.",
+    "s06": "O novo formulário vai subir às dez da manhã. A equipe de suporte confirmou que estará de plantão.",
+    "s07": "Para o fornecedor, vamos pedir parcelamento em três vezes sem juros. A primeira cobrança fica para janeiro.",
+    "s08": "O reembolso da viagem sai em parcela única no quinto dia útil. Os recibos precisam estar no portal.",
+    "s09": "O acesso de consulta da consultoria vence em 30 dias. Depois disso a equipe externa perde a permissão de leitura.",
+    "s10": "A senha de demonstração tem validade de uma semana. Vamos desativar a conta de teste após a oficina.",
+    "s11": "Fechamos a contratação de duas pessoas para atendimento, uma para cada turno. A publicação da vaga começa na segunda.",
+    "s12": "Foi aprovada a compra de dois monitores para a sala de treinamento. O pedido fica com a equipe de patrimônio.",
+    "s13": "O Wi-Fi do galpão cai durante a troca de turno. Vamos instalar um repetidor perto da doca de carga.",
+    "s14": "O sensor da doca parou de registrar abertura. A manutenção vai substituir a pilha amanhã cedo.",
+    "s15": "O cliente preferiu receber os comprovantes por e-mail em um único PDF, todo fim de mês.",
+    "s16": "O inventário vai em CSV no portal interno, dividido por filial. A atualização será semanal.",
+    "s17": "A taxa de desistência no cadastro caiu de oito para cinco por cento depois que removemos o campo de telefone.",
+    "s18": "A carga do servidor caiu de setenta para cinquenta por cento depois que os relatórios passaram para a madrugada.",
+    "s19": "No piloto da filial leste, cada atendente deverá registrar manualmente os pedidos cancelados até o sistema de devolução ficar pronto.",
+    "s20": "No piloto da filial norte, vamos importar o catálogo por lote. Os preços já estão conferidos.",
+    "s21": "A cópia de segurança vai ficar por sete dias no ambiente de teste. Depois o processo de limpeza remove tudo.",
+    "s22": "O ambiente de treinamento vai ficar disponível por quinze dias. As contas serão apagadas no fim do período.",
+    "s23": "O aceite da integração ficou condicionado ao processamento de 500 notas fiscais sintéticas em menos de dois minutos.",
+    "s24": "A importação do catálogo tem 500 produtos. O teste de aceitação verifica a foto e o código de cada item.",
+    "s25": "A demonstração comercial mudou para videoconferência porque a sala ficou indisponível. O convite continua no mesmo horário.",
+    "s26": "A reunião de orçamento mudou para a sala do térreo. O link antigo de videoconferência foi removido do convite.",
+    "s27": "O jurídico devolveu o contrato pela cláusula de renovação automática. A negociação volta depois que ela for retirada.",
+    "s28": "A equipe financeira devolveu a nota porque o valor do frete saiu duplicado. O fornecedor prepara a correção.",
+    "s29": "O time vai desativar a versão antiga do aplicativo quando 95 por cento das instalações estiverem na versão nova.",
+    "s30": "O serviço antigo de correio fica ativo até a última filial transferir as caixas postais.",
+    "s31": "Em caso de falha no caixa, a saída provisória é anotar as vendas em papel e lançar no sistema quando voltar.",
+    "s32": "Se a impressora de etiquetas falhar, o depósito usa os rolos já preparados até terminar o reparo."
+  },
+  "queries": [
+    { "id": "q01", "text": "Em que dia começa a validação do novo cadastro?", "relevant": ["s01"] },
+    {
+      "id": "q02",
+      "text": "O que precisa ser medido de novo num computador com pouca RAM antes do lançamento?",
+      "relevant": ["s02"]
+    },
+    {
+      "id": "q03",
+      "text": "Quem deve entregar o fechamento dos gastos do mês anterior?",
+      "relevant": ["s03"]
+    },
+    {
+      "id": "q04",
+      "text": "Quem reúne a lista de participantes do treinamento?",
+      "relevant": ["s04"]
+    },
+    {
+      "id": "q05",
+      "text": "Por que adiaram a transferência para o novo sistema?",
+      "relevant": ["s05"]
+    },
+    { "id": "q06", "text": "Quando pretendem colocar a nova ficha online?", "relevant": ["s06"] },
+    {
+      "id": "q07",
+      "text": "De que jeito querem dividir o pagamento ao parceiro comercial?",
+      "relevant": ["s07"]
+    },
+    {
+      "id": "q08",
+      "text": "Quando o empregado recebe de volta o que gastou no deslocamento?",
+      "relevant": ["s08"]
+    },
+    {
+      "id": "q09",
+      "text": "Quanto tempo os consultores de fora poderão ver o conteúdo?",
+      "relevant": ["s09"]
+    },
+    {
+      "id": "q10",
+      "text": "Quantas vagas foram liberadas para lidar com os clientes?",
+      "relevant": ["s11"]
+    },
+    {
+      "id": "q11",
+      "text": "Qual solução decidiram para a rede sem fio que vive desconectando perto da expedição?",
+      "relevant": ["s13"]
+    },
+    {
+      "id": "q12",
+      "text": "Como o comprador quer a remessa mensal dos documentos que comprovam os pagamentos?",
+      "relevant": ["s15"]
+    },
+    {
+      "id": "q13",
+      "text": "Qual alteração fez mais gente terminar a inscrição?",
+      "relevant": ["s17"]
+    },
+    {
+      "id": "q14",
+      "text": "Como a unidade do leste vai controlar desistências de compras enquanto falta a funcionalidade definitiva?",
+      "relevant": ["s19"]
+    },
+    {
+      "id": "q15",
+      "text": "Depois de quanto tempo a rotina apaga o backup de testes?",
+      "relevant": ["s21"]
+    },
+    {
+      "id": "q16",
+      "text": "Até quando dá para usar o sistema destinado à capacitação?",
+      "relevant": ["s22"]
+    },
+    {
+      "id": "q17",
+      "text": "Que vazão mínima o conector tem que provar no ensaio de documentos fiscais?",
+      "relevant": ["s23"]
+    },
+    {
+      "id": "q18",
+      "text": "Por que a apresentação de vendas passou a acontecer à distância?",
+      "relevant": ["s25"]
+    },
+    { "id": "q19", "text": "Qual trecho do acordo impediu o aval jurídico?", "relevant": ["s27"] },
+    {
+      "id": "q20",
+      "text": "Qual o limite de adoção da versão nova para desligar a anterior?",
+      "relevant": ["s29"]
+    },
+    {
+      "id": "q21",
+      "text": "Como manter o registro de vendas quando o terminal parar de funcionar?",
+      "relevant": ["s31"]
+    },
+    {
+      "id": "q22",
+      "text": "Quais são os prazos do backup do ambiente de teste e do acesso à capacitação?",
+      "relevant": ["s21", "s22"]
+    },
+    {
+      "id": "q23",
+      "text": "Quando serão enviados o fechamento de despesas e a lista de presença?",
+      "relevant": ["s03", "s04"]
+    },
+    {
+      "id": "q24",
+      "text": "Qual o nome da entidade escolhida para receber a doação?",
+      "relevant": []
+    },
+    {
+      "id": "q25",
+      "text": "Que moeda foi adotada para faturar os contratos na Argentina?",
+      "relevant": []
+    },
+    { "id": "q26", "text": "Qual marca foi escolhida para o repetidor do galpão?", "relevant": [] },
+    { "id": "q27", "text": "Qual é a política de retenção do backup de produção?", "relevant": [] },
+    {
+      "id": "q28",
+      "text": "Qual a taxa de juros se o fornecedor recusar o parcelamento?",
+      "relevant": []
+    }
+  ]
+}
