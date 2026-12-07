@@ -63,25 +63,43 @@ export function createEmbeddingIndexer(deps: {
   let closed = false;
   let pendingAll = false;
   const pendingMeetings = new Set<string>();
-  let worker: Promise<void> | null = null;
-  const activePasses = new Set<Promise<unknown>>();
+  let workerScheduled = false;
+  let queueTail: Promise<void> = Promise.resolve();
+  let activeCount = 0;
+  const idleWaiters = new Set<() => void>();
 
-  function trackPass<T>(promise: Promise<T>): Promise<T> {
-    activePasses.add(promise);
-    const cleanup = () => {
-      activePasses.delete(promise);
-    };
-    promise.then(cleanup, cleanup);
-    return promise;
+  function notifyIdleIfEmpty(): void {
+    if (activeCount === 0 && !workerScheduled && !pendingAll && pendingMeetings.size === 0) {
+      for (const resolve of idleWaiters) resolve();
+      idleWaiters.clear();
+    }
   }
 
-  async function waitActiveWork(): Promise<void> {
-    while (worker || activePasses.size > 0) {
-      if (worker) await worker;
-      if (activePasses.size > 0) {
-        await Promise.allSettled([...activePasses]);
+  function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    activeCount += 1;
+    const run = queueTail.then(task);
+    const done = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    queueTail = done;
+    done.then(() => {
+      activeCount -= 1;
+      if (activeCount === 0 && !closed && (pendingAll || pendingMeetings.size > 0)) {
+        scheduleWorkerTurn();
       }
+      notifyIdleIfEmpty();
+    });
+    return run;
+  }
+
+  function waitIdle(): Promise<void> {
+    if (activeCount === 0 && !workerScheduled && !pendingAll && pendingMeetings.size === 0) {
+      return Promise.resolve();
     }
+    return new Promise<void>((resolve) => {
+      idleWaiters.add(resolve);
+    });
   }
 
   function safeLog(emit: () => void): void {
@@ -200,40 +218,40 @@ export function createEmbeddingIndexer(deps: {
     return result;
   }
 
-  function startWorker(): void {
-    if (worker || closed) return;
-    worker = (async () => {
-      while (!closed && (pendingAll || pendingMeetings.size > 0)) {
-        let scope: string | null;
-        if (pendingAll) {
-          pendingAll = false;
-          pendingMeetings.clear();
-          scope = null;
-        } else {
-          const next = pendingMeetings.values().next().value as string;
-          pendingMeetings.delete(next);
-          scope = next;
-        }
-        try {
-          const result = await runPass(scope);
-          if (result.indexed > 0 || result.failed > 0) {
-            safeLog(() => logger.info("embedding.index.completed", { ...result, modelVersion }));
+  function scheduleWorkerTurn(): void {
+    if (workerScheduled || closed) return;
+    workerScheduled = true;
+    enqueue(async () => {
+      try {
+        while (!closed && (pendingAll || pendingMeetings.size > 0)) {
+          let scope: string | null;
+          if (pendingAll) {
+            pendingAll = false;
+            pendingMeetings.clear();
+            scope = null;
+          } else {
+            const next = pendingMeetings.values().next().value as string;
+            pendingMeetings.delete(next);
+            scope = next;
           }
-        } catch (err) {
-          // Erro de banco na passada: registra e segue; a próxima passada retoma o pendente.
-          safeLog(() =>
-            logger.error("embedding.index.error", { errorCode: embeddingErrorCode(err) }),
-          );
+          try {
+            const result = await runPass(scope);
+            if (result.indexed > 0 || result.failed > 0) {
+              safeLog(() => logger.info("embedding.index.completed", { ...result, modelVersion }));
+            }
+          } catch (err) {
+            // Erro de banco na passada: registra e segue; a próxima passada retoma o pendente.
+            safeLog(() =>
+              logger.error("embedding.index.error", { errorCode: embeddingErrorCode(err) }),
+            );
+          }
         }
+      } finally {
+        workerScheduled = false;
       }
-    })()
-      .catch(() => {
-        // Garantia terminal contra unhandledRejection em qualquer caminho inesperado.
-      })
-      .finally(() => {
-        worker = null;
-        if (!closed && (pendingAll || pendingMeetings.size > 0)) startWorker();
-      });
+    }).catch(() => {
+      // Garantia terminal contra unhandledRejection em qualquer caminho inesperado.
+    });
   }
 
   return {
@@ -241,30 +259,23 @@ export function createEmbeddingIndexer(deps: {
       if (closed) return;
       if (meetingId === undefined) pendingAll = true;
       else pendingMeetings.add(meetingId);
-      startWorker();
+      scheduleWorkerTurn();
     },
     backfill() {
       if (closed) return Promise.resolve({ indexed: 0, skipped: 0, failed: 0 });
-      // Captura o trabalho já registrado e insere esta passada em `activePasses` sincronamente
-      // antes do primeiro `await`, garantindo que `whenIdle()`/`close()` no mesmo turno aguardem
-      // esta execução e que dois `backfill()` simultâneos rodem em série.
-      const prevWorker = worker;
-      const prevPasses = [...activePasses];
-      const run = (async () => {
-        if (prevWorker) await prevWorker;
-        if (prevPasses.length > 0) await Promise.allSettled(prevPasses);
-        while (worker) await worker;
+      return enqueue(async () => {
         if (closed) return { indexed: 0, skipped: 0, failed: 0 };
         return runPass(null);
-      })();
-      return trackPass(run);
+      });
     },
-    async whenIdle() {
-      await waitActiveWork();
+    whenIdle() {
+      return waitIdle();
     },
     async close() {
       closed = true;
-      await waitActiveWork();
+      pendingAll = false;
+      pendingMeetings.clear();
+      await waitIdle();
     },
   };
 }
