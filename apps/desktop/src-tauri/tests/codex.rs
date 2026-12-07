@@ -679,7 +679,8 @@ mod chat {
         CHAT_QUESTION_MAX_CHARS, CHAT_TOTAL_MAX_BYTES, ChatEnvironment, ChatError, ChatScope,
         answer_meeting_question, answer_meetings_question, build_chat_prompt,
         chat_answer_json_schema, enforce_excerpt_budget, enforce_selection_budget,
-        normalize_meeting_selection, search_workspace_excerpts, validate_chat_answer_json,
+        normalize_meeting_selection, revalidate_meeting_citation, search_workspace_excerpts,
+        validate_chat_answer_json,
     };
     use pauta_desktop::ai::codex::{run_codex_turn, run_codex_turn_while};
     use pauta_desktop::sync::{SearchAccount, SearchHit, SearchSourceRef, SyncError};
@@ -1437,6 +1438,57 @@ rl.on("line", (line) => {{
     }
 
     proptest! {
+        #[test]
+        fn exclusao_local_pendente_bloqueia_busca_pergunta_e_revalidacao_da_fonte(
+            other_deletions in proptest::collection::vec(any::<bool>(), 1..5),
+            rotation in 0usize..5,
+        ) {
+            let (logger, _) = Logger::memory();
+            let mut deletions = vec![true];
+            deletions.extend(other_deletions);
+            let count = deletions.len();
+            deletions.rotate_left(rotation % count);
+
+            let mut env = FakeEnv::new(Vec::new(), Ok(answered("x", &["S1"])));
+            let mut hits = Vec::new();
+            let mut expected = Vec::new();
+            for (index, pending) in deletions.into_iter().enumerate() {
+                let meeting_id = format!("meeting-{index}");
+                let segment_id = format!("segment-{index}");
+                hits.push(hit_in(&meeting_id, "Reajuste", &segment_id, 12_000, "Trecho de reajuste."));
+                let source = SearchSourceRef {
+                    meeting_id: meeting_id.clone(),
+                    segment_id,
+                };
+                if pending {
+                    env.pending_deletions.insert(meeting_id);
+                    let result = revalidate_meeting_citation(&env, source);
+                    prop_assert_eq!(result.err().map(|error| error.code()), Some("meeting_not_available"));
+                } else {
+                    expected.push(source);
+                }
+            }
+
+            let selection: Vec<_> = hits.iter().map(|hit| hit.meeting_id.clone()).collect();
+            let answer = answer_meetings_question(&env, &selection, "Reajuste?", &logger);
+            prop_assert_eq!(answer.err().map(|error| error.code()), Some("meeting_not_available"));
+            prop_assert!(env.calls().is_empty());
+
+            *env.hits.lock().unwrap() = Some(Ok(hits));
+            let results = search_workspace_excerpts(&env, "reajuste", &logger).unwrap();
+            let returned: Vec<_> = results
+                .into_iter()
+                .map(|hit| SearchSourceRef {
+                    meeting_id: hit.meeting_id,
+                    segment_id: hit.segment_id,
+                })
+                .collect();
+            prop_assert_eq!(&returned, &expected);
+            let revalidated = env.revalidated.into_inner().unwrap();
+            let expected_requests = if expected.is_empty() { vec![] } else { vec![expected] };
+            prop_assert_eq!(revalidated, expected_requests);
+        }
+
         #[test]
         fn busca_global_descarta_resultados_se_o_acesso_muda_antes_da_exibicao(
             query in "[a-z]{1,40}",
