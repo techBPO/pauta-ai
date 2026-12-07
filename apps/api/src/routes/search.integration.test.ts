@@ -435,7 +435,7 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
     const base = { workspaceId: s.workspaceId, meetingIds: [s.openMeetingId], query: "prazo" };
     for (const invalid of [
       { ...base, meetingIds: [] },
-      { ...base, meetingIds: [s.openMeetingId, s.privateMeetingId] },
+      { ...base, meetingIds: Array.from({ length: 6 }, () => createLocalId()) },
       { ...base, query: "   " },
       { ...base, query: "a".repeat(501) },
       { ...base, limit: 13 },
@@ -592,6 +592,363 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
           await db.prisma.transcriptSegment.updateMany({
             where: { meetingId: { in: inaccessibleMeetings } },
             data: { text: "prazo do contrato prazo do contrato" },
+          });
+          try {
+            const res = await search(s.viewer.accessToken, request);
+            expect(res.statusCode).toBe(200);
+            expect(res.json()).toEqual(baseline);
+          } finally {
+            await db.prisma.transcriptSegment.deleteMany({ where: { id: { in: ids } } });
+          }
+        },
+      ),
+      { numRuns: 15 },
+    );
+  });
+  /**
+   * Fatia 2: duas reuniões autorizadas e várias inacessíveis com termos idênticos.
+   * O viewer lê `A` (aberta ao workspace, do membro) e `B` (aberta, da dona); não lê a
+   * privada do membro, o outro tenant, nem o workspace paralelo em que também é membro.
+   */
+  async function seedGlobalScenario() {
+    const s = await seedScenario();
+    const meetingA = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Reajuste anual",
+      "workspace",
+      [
+        {
+          id: "seg-a-reajuste",
+          startMs: 12_000,
+          text: "A cláusula de reajuste será revista em março.",
+        },
+        { id: "seg-a-outro", startMs: 20_000, text: "Encerramos a pauta de hoje." },
+        {
+          id: "seg-a-parcial",
+          startMs: 25_000,
+          text: "A cláusula de reajuste parcial.",
+          final: false,
+        },
+      ],
+    );
+    const meetingB = await putMeeting(
+      s.owner.accessToken,
+      s.workspaceId,
+      "Kickoff do fornecedor",
+      "workspace",
+      [
+        {
+          id: "seg-b-reajuste",
+          startMs: 30_000,
+          text: "A cláusula de reajuste fica atrelada ao IPCA.",
+        },
+      ],
+    );
+    const hiddenPrivate = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Privada com reajuste",
+      "private",
+      [{ id: "seg-priv-reajuste", startMs: 1_000, text: "A cláusula de reajuste sigilosa." }],
+    );
+    const hiddenForeign = await putMeeting(
+      s.outsider.accessToken,
+      s.otherWorkspaceId,
+      "Outro tenant com reajuste",
+      "workspace",
+      [{ id: "seg-ext-reajuste", startMs: 1_000, text: "A cláusula de reajuste estrangeira." }],
+    );
+    // Workspace paralelo em que o viewer também é membro: não vaza para o workspace pedido.
+    const parallelWorkspaceId = await createWorkspace(s.owner.accessToken, "ws-paralelo");
+    await addMember(s.owner.accessToken, parallelWorkspaceId, "leitora@example.com", "viewer");
+    const hiddenParallel = await putMeeting(
+      s.owner.accessToken,
+      parallelWorkspaceId,
+      "Paralela com reajuste",
+      "workspace",
+      [{ id: "seg-par-reajuste", startMs: 1_000, text: "A cláusula de reajuste paralela." }],
+    );
+    return {
+      ...s,
+      meetingA,
+      meetingB,
+      hiddenPrivate,
+      hiddenForeign,
+      hiddenParallel,
+      parallelWorkspaceId,
+    };
+  }
+
+  it("busca global: só trechos finais das reuniões autorizadas do workspace, com fonte e timestamp, sem logar conteúdo", async () => {
+    const s = await seedGlobalScenario();
+    const res = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      query: `cláusula de reajuste ${QUERY_CANARY}`,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(res.json().items as Hit[]).toEqual([
+      {
+        meetingId: s.meetingA,
+        meetingTitle: "Reajuste anual",
+        meetingStartedAt: "2026-12-07T10:00:00.000Z",
+        segmentId: "seg-a-reajuste",
+        startMs: 12_000,
+        endMs: 16_000,
+        text: "A cláusula de reajuste será revista em março.",
+        truncated: false,
+      },
+      {
+        meetingId: s.meetingB,
+        meetingTitle: "Kickoff do fornecedor",
+        meetingStartedAt: "2026-12-07T10:00:00.000Z",
+        segmentId: "seg-b-reajuste",
+        startMs: 30_000,
+        endMs: 34_000,
+        text: "A cláusula de reajuste fica atrelada ao IPCA.",
+        truncated: false,
+      },
+    ]);
+
+    // A dona do workspace também não lê a privada do membro na busca global.
+    const owner = await search(s.owner.accessToken, {
+      workspaceId: s.workspaceId,
+      query: "cláusula de reajuste",
+    });
+    expect((owner.json().items as Hit[]).map((h) => h.segmentId)).toEqual([
+      "seg-a-reajuste",
+      "seg-b-reajuste",
+    ]);
+    // O autor da privada a encontra.
+    const author = await search(s.member.accessToken, {
+      workspaceId: s.workspaceId,
+      query: "cláusula de reajuste",
+    });
+    expect((author.json().items as Hit[]).map((h) => h.segmentId)).toEqual([
+      "seg-priv-reajuste",
+      "seg-a-reajuste",
+      "seg-b-reajuste",
+    ]);
+
+    const joined = logLines.join("\n");
+    expect(joined).not.toContain(QUERY_CANARY);
+    expect(joined).not.toContain("reajuste");
+  });
+
+  it("busca global: 200 vazio para workspace legível sem resultado e 404 idêntico sem membership atual", async () => {
+    const s = await seedGlobalScenario();
+    const notFoundBody = (
+      await search(s.viewer.accessToken, {
+        workspaceId: s.workspaceId,
+        meetingIds: [createLocalId()],
+        query: "reajuste",
+      })
+    ).json();
+
+    const empty = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      query: "helicóptero amarelo",
+    });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toEqual({ items: [] });
+
+    // Membro de workspace sem nenhuma reunião legível: 200 vazio, nunca 404.
+    const lonelyWs = await createWorkspace(s.outsider.accessToken, "ws-vazio");
+    const lonely = await search(s.outsider.accessToken, {
+      workspaceId: lonelyWs,
+      query: "cláusula de reajuste",
+    });
+    expect(lonely.statusCode).toBe(200);
+    expect(lonely.json()).toEqual({ items: [] });
+
+    for (const [token, workspaceId] of [
+      // Sem membership no workspace pedido, mesmo com conteúdo correspondente lá.
+      [s.outsider.accessToken, s.workspaceId],
+      // Workspace inexistente.
+      [s.viewer.accessToken, "00000000-0000-7000-8000-00000000dead"],
+    ] as const) {
+      const res = await search(token, { workspaceId, query: "cláusula de reajuste" });
+      expect(res.statusCode).toBe(404);
+      expect(res.headers["cache-control"]).toBe("no-store");
+      expect(res.json()).toEqual(notFoundBody);
+    }
+
+    // Remoção do membro: a busca global passa a 404 uniforme.
+    const remove = await app.inject({
+      method: "DELETE",
+      url: `/v1/workspaces/${s.workspaceId}/members/${s.viewer.user.id}`,
+      headers: { authorization: `Bearer ${s.owner.accessToken}` },
+    });
+    expect(remove.statusCode).toBe(204);
+    const removed = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      query: "cláusula de reajuste",
+    });
+    expect(removed.statusCode).toBe(404);
+    expect(removed.json()).toEqual(notFoundBody);
+  });
+
+  it("seleção explícita: várias reuniões autorizadas com dedupe; qualquer reunião fora do alcance gera o mesmo 404 sem resultado parcial", async () => {
+    const s = await seedGlobalScenario();
+    const both = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [s.meetingB, s.meetingA, s.meetingB],
+      query: "cláusula de reajuste",
+    });
+    expect(both.statusCode).toBe(200);
+    expect((both.json().items as Hit[]).map((h) => [h.meetingId, h.segmentId])).toEqual([
+      [s.meetingA, "seg-a-reajuste"],
+      [s.meetingB, "seg-b-reajuste"],
+    ]);
+    // Seleção de uma reunião continua restrita a ela (contrato da Fatia 1).
+    const onlyB = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [s.meetingB],
+      query: "cláusula de reajuste",
+    });
+    expect((onlyB.json().items as Hit[]).map((h) => h.segmentId)).toEqual(["seg-b-reajuste"]);
+
+    const notFoundBody = (
+      await search(s.viewer.accessToken, {
+        workspaceId: s.workspaceId,
+        meetingIds: [createLocalId()],
+        query: "reajuste",
+      })
+    ).json();
+
+    const deleted = await putMeeting(s.member.accessToken, s.workspaceId, "Excluída", "workspace", [
+      { id: "seg-del-reajuste", startMs: 0, text: "A cláusula de reajuste excluída." },
+    ]);
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/v1/meetings/${deleted}`,
+      headers: { authorization: `Bearer ${s.member.accessToken}` },
+    });
+    expect(del.statusCode).toBe(204);
+
+    for (const intruder of [
+      s.hiddenPrivate,
+      s.hiddenForeign,
+      s.hiddenParallel,
+      deleted,
+      createLocalId(),
+    ]) {
+      const res = await search(s.viewer.accessToken, {
+        workspaceId: s.workspaceId,
+        meetingIds: [s.meetingA, intruder, s.meetingB],
+        query: "cláusula de reajuste",
+      });
+      expect(res.statusCode).toBe(404);
+      expect(res.json()).toEqual(notFoundBody);
+    }
+
+    // A revalidação de um turno com fontes das duas reuniões confirma o conjunto inteiro.
+    const sources = {
+      workspaceId: s.workspaceId,
+      sources: [
+        { meetingId: s.meetingA, segmentId: "seg-a-reajuste" },
+        { meetingId: s.meetingB, segmentId: "seg-b-reajuste" },
+      ],
+    };
+    expect((await revalidate(s.viewer.accessToken, sources)).statusCode).toBe(204);
+    // Fechar B para privada revoga o conjunto inteiro, mesmo com A ainda legível.
+    const close = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${s.meetingB}/sharing`,
+      headers: { authorization: `Bearer ${s.owner.accessToken}` },
+      payload: { visibility: "private", sharedWithUserIds: [], baseRevision: 1 },
+    });
+    expect(close.statusCode).toBe(200);
+    expect((await revalidate(s.viewer.accessToken, sources)).statusCode).toBe(404);
+    const afterClose = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      query: "cláusula de reajuste",
+    });
+    expect((afterClose.json().items as Hit[]).map((h) => h.segmentId)).toEqual(["seg-a-reajuste"]);
+  });
+
+  it("busca global aplica limite após autorização com desempate estável entre reuniões", async () => {
+    const s = await seedGlobalScenario();
+    // Mesmo startMs e mesmo texto em duas reuniões: desempate pelo ID do segmento.
+    const tieA = await putMeeting(s.member.accessToken, s.workspaceId, "Empate A", "workspace", [
+      { id: "seg-tie-b", startMs: 5_000, text: "Multa contratual confirmada." },
+    ]);
+    const tieB = await putMeeting(s.owner.accessToken, s.workspaceId, "Empate B", "workspace", [
+      { id: "seg-tie-a", startMs: 5_000, text: "Multa contratual confirmada." },
+    ]);
+    // Trechos inacessíveis mais bem pontuados não ocupam vagas do limite.
+    await putMeeting(s.member.accessToken, s.workspaceId, "Privada multa", "private", [
+      { id: "seg-tie-0-priv", startMs: 0, text: "Multa contratual multa contratual." },
+    ]);
+    const res = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      query: "multa contratual",
+      limit: 2,
+    });
+    expect((res.json().items as Hit[]).map((h) => [h.meetingId, h.segmentId])).toEqual([
+      [tieB, "seg-tie-a"],
+      [tieA, "seg-tie-b"],
+    ]);
+    const one = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      query: "multa contratual",
+      limit: 1,
+    });
+    expect((one.json().items as Hit[]).map((h) => h.segmentId)).toEqual(["seg-tie-a"]);
+  });
+
+  it("propriedade: na busca global sob limite, conteúdo invisível ao ator nunca muda os resultados", async () => {
+    const s = await seedGlobalScenario();
+    const request = { workspaceId: s.workspaceId, query: "cláusula de reajuste", limit: 2 };
+    const baseline = (await search(s.viewer.accessToken, request)).json();
+    expect((baseline.items as Hit[]).map((h) => h.segmentId)).toEqual([
+      "seg-a-reajuste",
+      "seg-b-reajuste",
+    ]);
+    const invisible = [s.hiddenPrivate, s.hiddenForeign, s.hiddenParallel];
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(
+          fc.record({
+            target: fc.constantFrom("private", "foreign", "parallel", "partial"),
+            startMs: fc.integer({ min: 0, max: 200_000 }),
+            words: fc.array(fc.constantFrom("cláusula", "reajuste", "de", "março", "IPCA"), {
+              minLength: 1,
+              maxLength: 8,
+            }),
+          }),
+          { minLength: 1, maxLength: 10 },
+        ),
+        async (extras) => {
+          const ids: string[] = [];
+          for (const [idx, extra] of extras.entries()) {
+            const id = `seg-gprop-${idx}-${createLocalId()}`;
+            ids.push(id);
+            const meetingId =
+              extra.target === "private"
+                ? s.hiddenPrivate
+                : extra.target === "foreign"
+                  ? s.hiddenForeign
+                  : extra.target === "parallel"
+                    ? s.hiddenParallel
+                    : s.meetingA;
+            await db.prisma.transcriptSegment.create({
+              data: {
+                id,
+                meetingId,
+                startMs: extra.startMs,
+                endMs: extra.startMs + 1_000,
+                text: extra.words.join(" "),
+                source: "microphone",
+                final: extra.target !== "partial",
+              },
+            });
+          }
+          await db.prisma.transcriptSegment.updateMany({
+            where: { meetingId: { in: invisible } },
+            data: { text: "cláusula de reajuste cláusula de reajuste" },
           });
           try {
             const res = await search(s.viewer.accessToken, request);
