@@ -733,6 +733,7 @@ mod chat {
         scope: Mutex<Option<ChatScope>>,
         codex_connected: bool,
         meeting_workspace: Option<String>,
+        pending_deletions: HashSet<String>,
         hits: Mutex<Option<Result<Vec<SearchHit>, SyncError>>>,
         codex: Mutex<Option<Result<String, CodexError>>>,
         revalidate_fails: Mutex<bool>,
@@ -751,6 +752,7 @@ mod chat {
                 scope: Mutex::new(Some(scope(USER_A, 1))),
                 codex_connected: true,
                 meeting_workspace: Some(WORKSPACE.into()),
+                pending_deletions: HashSet::new(),
                 hits: Mutex::new(Some(Ok(hits))),
                 codex: Mutex::new(Some(codex)),
                 revalidate_fails: Mutex::new(false),
@@ -778,6 +780,9 @@ mod chat {
             (meeting_id == MEETING || meeting_id == MEETING_B)
                 .then(|| self.meeting_workspace.clone())
                 .flatten()
+        }
+        fn pending_local_deletions(&self) -> Result<HashSet<String>, SyncError> {
+            Ok(self.pending_deletions.clone())
         }
         fn search(
             &self,
@@ -1524,6 +1529,18 @@ rl.on("line", (line) => {{
     }
 
     #[test]
+    fn pergunta_multi_usa_reunioes_autorizadas_disponiveis_apenas_no_servidor() {
+        let (logger, _) = Logger::memory();
+        let mut env = FakeEnv::new(two_meeting_hits(), Ok(answered("Ficou para março e segue IPCA.", &["S1", "S2"])));
+        env.meeting_workspace = None;
+
+        let answer = answer_meetings_question(&env, &ids(&[MEETING, MEETING_B]), "Reajuste?", &logger).unwrap();
+
+        assert_eq!(answer.citations.iter().map(|c| c.meeting_id.clone()).collect::<Vec<_>>(), ids(&[MEETING, MEETING_B]));
+        assert_eq!(env.calls(), vec!["search", "codex", "revalidate"]);
+    }
+
+    #[test]
     fn pergunta_multi_valida_selecao_sem_rede_e_404_misto_nao_chama_o_codex() {
         let (logger, _) = Logger::memory();
         let ok = || Ok(answered("x", &["S1"]));
@@ -1535,17 +1552,6 @@ rl.on("line", (line) => {{
             let err = answer_meetings_question(&env, &selection, "Reajuste?", &logger).unwrap_err();
             assert_eq!(err.code(), "chat_invalid_selection");
         }
-        assert!(env.calls().is_empty());
-
-        // Reunião fora do workspace ativo ou desconhecida localmente: nada sai da máquina.
-        let err = answer_meetings_question(
-            &env,
-            &ids(&[MEETING, "reuniao-desconhecida"]),
-            "Reajuste?",
-            &logger,
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "meeting_not_available");
         assert!(env.calls().is_empty());
 
         let mut no_codex = FakeEnv::new(two_meeting_hits(), ok());

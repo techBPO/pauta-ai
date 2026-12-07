@@ -47,6 +47,7 @@ pub trait ChatEnvironment {
     fn codex_connected(&self) -> bool;
     /// Workspace da reunião local quando ela está sincronizada ou é cópia remota.
     fn synced_meeting_workspace(&self, meeting_id: &str) -> Option<String>;
+    fn pending_local_deletions(&self) -> Result<HashSet<String>, SyncError>;
     /// `meeting_ids == None` é a busca global no workspace do escopo.
     fn search(
         &self,
@@ -465,7 +466,7 @@ pub fn revalidate_meeting_citation(
     source: SearchSourceRef,
 ) -> Result<(), ChatError> {
     let scope = env.scope().ok_or(ChatError::PautaNotConnected)?;
-    if env.synced_meeting_workspace(&source.meeting_id).as_deref() != Some(&scope.workspace_id) {
+    if env.pending_local_deletions().map_err(ChatError::Sync)?.contains(&source.meeting_id) {
         return Err(ChatError::MeetingNotAvailable);
     }
     revalidate_chat_sources(env, &scope, &[source])
@@ -475,6 +476,7 @@ fn answer_inner(
     env: &dyn ChatEnvironment,
     meeting_ids: &[String],
     question: &str,
+    require_local_copy: bool,
 ) -> Result<(MeetingAnswer, usize), ChatError> {
     let question = validate_question(question)?;
     let meeting_ids = normalize_meeting_selection(meeting_ids)?;
@@ -482,11 +484,14 @@ fn answer_inner(
     if !env.codex_connected() {
         return Err(ChatError::CodexNotConnected);
     }
-    for meeting_id in &meeting_ids {
-        if env.synced_meeting_workspace(meeting_id).as_deref() != Some(scope.workspace_id.as_str())
-        {
-            return Err(ChatError::MeetingNotAvailable);
-        }
+    let pending_deletions = env.pending_local_deletions().map_err(ChatError::Sync)?;
+    if meeting_ids.iter().any(|meeting_id| {
+        pending_deletions.contains(meeting_id)
+            || (require_local_copy
+                && env.synced_meeting_workspace(meeting_id).as_deref()
+                    != Some(scope.workspace_id.as_str()))
+    }) {
+        return Err(ChatError::MeetingNotAvailable);
     }
 
     // Seleção com qualquer reunião fora do alcance: 404 uniforme, sem resultado parcial.
@@ -562,7 +567,7 @@ pub fn answer_meeting_question(
     question: &str,
     logger: &Logger,
 ) -> Result<MeetingAnswer, ChatError> {
-    answer_meetings_question(env, &[meeting_id.to_owned()], question, logger)
+    answer_question(env, &[meeting_id.to_owned()], question, true, logger)
 }
 
 /// Busca global no workspace ativo (Fatia 2). Usa só a sessão Pauta: nunca chama o Codex.
@@ -576,11 +581,13 @@ pub fn search_workspace_excerpts(
     let result = (|| {
         let query = validate_question(query)?;
         let scope = env.scope().ok_or(ChatError::PautaNotConnected)?;
-        let hits = env.search(&scope, None, query).map_err(|e| match e {
+        let mut hits = env.search(&scope, None, query).map_err(|e| match e {
             e if is_not_found(&e) => ChatError::WorkspaceNotAvailable,
             e => ChatError::Sync(e),
         })?;
         ensure_same_scope(env, &scope)?;
+        let pending_deletions = env.pending_local_deletions().map_err(ChatError::Sync)?;
+        hits.retain(|hit| !pending_deletions.contains(&hit.meeting_id));
         budget_hits(hits)
     })();
     match &result {
@@ -604,7 +611,17 @@ pub fn answer_meetings_question(
     question: &str,
     logger: &Logger,
 ) -> Result<MeetingAnswer, ChatError> {
-    let result = answer_inner(env, meeting_ids, question);
+    answer_question(env, meeting_ids, question, false, logger)
+}
+
+fn answer_question(
+    env: &dyn ChatEnvironment,
+    meeting_ids: &[String],
+    question: &str,
+    require_local_copy: bool,
+    logger: &Logger,
+) -> Result<MeetingAnswer, ChatError> {
+    let result = answer_inner(env, meeting_ids, question, require_local_copy);
     match &result {
         Ok((answer, excerpts)) => logger.info(
             "chat.answer_completed",

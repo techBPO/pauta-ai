@@ -2490,6 +2490,16 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
     await user.click(screen.getByRole("button", { name: /^Buscar$/i }));
   }
 
+  function mockSearchAuthorization(
+    backend: DesktopBackend,
+    revalidate: (meetingId: string, segmentId: string) => Promise<void>,
+  ) {
+    backend.getSearchSource = async (meetingId, segmentId) => {
+      await revalidate(meetingId, segmentId);
+      return backend.getMeeting(meetingId);
+    };
+  }
+
   it("sem sessão Codex, busca só ao clicar, lista trechos das duas reuniões e o resultado abre o detalhe autorizado no timestamp", async () => {
     const user = userEvent.setup();
     const { backend } = createMockBackend(PAUTA_ONLY, [MEETING_A, MEETING_B]);
@@ -2501,6 +2511,7 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
       askMeetingsQuestion: askMany,
       revalidateMeetingCitation: revalidate,
     });
+    mockSearchAuthorization(backend, revalidate);
     render(<App backend={backend} />);
 
     await user.click(await screen.findByRole("button", { name: /Buscar nas reuniões/i }));
@@ -2533,6 +2544,29 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
     );
   });
 
+  it("abre a fonte autorizada mesmo se a reunião ainda não tem uma cópia local", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(PAUTA_ONLY, [MEETING_A]);
+    const getSearchSource = vi.fn(async () => structuredClone(MEETING_B));
+    Object.assign(backend, {
+      searchWorkspace: vi.fn(async () => structuredClone(HITS)),
+      getSearchSource,
+    });
+    render(<App backend={backend} />);
+    await runSearch(user, "reajuste");
+    await user.click(
+      await screen.findByRole("button", { name: /Abrir trecho 00:30 — Kickoff do fornecedor/i }),
+    );
+    expect(getSearchSource).toHaveBeenCalledWith("m-sync-b", "seg-b-reajuste");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Kickoff do fornecedor" }),
+    ).toBeInTheDocument();
+    expect(document.querySelector('[data-segment-id="seg-b-reajuste"]')).toHaveAttribute(
+      "data-highlighted",
+      "true",
+    );
+  });
+
   it("seleciona duas reuniões, pergunta só por clique com aviso do ChatGPT e cada citação abre a reunião e o timestamp corretos", async () => {
     const user = userEvent.setup();
     const { backend } = createMockBackend(WITH_CODEX, [MEETING_A, MEETING_B]);
@@ -2543,6 +2577,7 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
       askMeetingsQuestion: askMany,
       revalidateMeetingCitation: revalidate,
     });
+    mockSearchAuthorization(backend, revalidate);
     render(<App backend={backend} />);
     await runSearch(user, "reajuste");
 
@@ -2596,6 +2631,7 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
       askMeetingsQuestion: vi.fn(async () => structuredClone(TWO_SOURCES)),
       revalidateMeetingCitation: revalidate,
     });
+    mockSearchAuthorization(backend, revalidate);
     render(<App backend={backend} />);
     await runSearch(user, "reajuste");
     await user.click(await screen.findByRole("checkbox", { name: /Selecionar Reajuste anual/i }));
@@ -2681,6 +2717,10 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
       askMeetingsQuestion: vi.fn(async () => structuredClone(TWO_SOURCES)),
       revalidateMeetingCitation: vi.fn(() => pendingRevalidate.promise),
     });
+    backend.getSearchSource = async () => {
+      await pendingRevalidate.promise;
+      return structuredClone(MEETING_A);
+    };
     render(<App backend={backend} />);
 
     const switchWorkspace = async (id: string) => {

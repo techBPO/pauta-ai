@@ -40,8 +40,8 @@ use crate::secrets::{SecretError, SecretStore, WindowsCredentialStore};
 use crate::session::{RecordingSession, SessionConfig, SessionError, SessionObserver};
 use crate::state::{FailureStage, MeetingEvent, MeetingStatus, TranscriptionMode};
 use crate::storage::{
-    Meeting, MeetingDetailDto, MeetingDto, MeetingVisibility, Storage, StorageError, iso8601_utc,
-    now_ms,
+    Meeting, MeetingDetailDto, MeetingDto, MeetingVisibility, Storage, StorageError, SyncOperation,
+    iso8601_utc, now_ms,
 };
 use crate::stt::deepgram::DeepgramConfig;
 use crate::stt::live::WindowConfig;
@@ -1333,6 +1333,16 @@ impl ChatEnvironment for DesktopChatEnv {
         }
     }
 
+    fn pending_local_deletions(&self) -> Result<std::collections::HashSet<String>, SyncError> {
+        let storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(storage
+            .list_sync_queue()?
+            .into_iter()
+            .filter(|item| item.operation == SyncOperation::DeleteMeeting)
+            .map(|item| item.meeting_id)
+            .collect())
+    }
+
     fn search(
         &self,
         scope: &ChatScope,
@@ -1427,6 +1437,37 @@ async fn search_workspace(state: State<'_, AppState>, query: String) -> CmdResul
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))?;
     finish_chat_command(&state, res)
+}
+
+#[tauri::command]
+async fn get_search_source(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    segment_id: String,
+) -> CmdResult<MeetingDetailDto> {
+    let env = DesktopChatEnv::new(&state);
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        let scope = env.scope().ok_or(ChatError::PautaNotConnected)?;
+        if env
+            .pending_local_deletions()
+            .map_err(ChatError::Sync)?
+            .contains(&meeting_id)
+        {
+            return Err(ChatError::MeetingNotAvailable);
+        }
+        let source = SearchSourceRef { meeting_id, segment_id };
+        let detail = env
+            .sync
+            .get_search_source(&scope.account, &scope.workspace_id, &source)
+            .map_err(ChatError::Sync)?;
+        if env.scope().as_ref() != Some(&scope) {
+            return Err(ChatError::ScopeChanged);
+        }
+        Ok(detail)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?;
+    finish_chat_command(&state, response)
 }
 
 /// Pergunta explícita sobre uma seleção de reuniões do workspace ativo (Fatia 2). Mesmas
@@ -1920,6 +1961,7 @@ pub fn run() {
             ask_meeting_question,
             ask_meetings_question,
             search_workspace,
+            get_search_source,
             revalidate_meeting_citation,
             update_action_item,
             update_decision_status,

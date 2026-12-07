@@ -259,6 +259,7 @@ export interface DesktopBackend {
   revalidateMeetingCitation?(meetingId: string, segmentId: string): Promise<void>;
   /** Busca textual global no workspace ativo; exige só a conta Pauta (Spec 006 — Fatia 2). */
   searchWorkspace?(query: string): Promise<SearchHit[]>;
+  getSearchSource?(meetingId: string, segmentId: string): Promise<MeetingDetailDto>;
   /** Pergunta explícita sobre uma seleção de reuniões do workspace ativo. */
   askMeetingsQuestion?(meetingIds: string[], question: string): Promise<MeetingAnswer>;
   updateActionItem(
@@ -374,6 +375,8 @@ export function createTauriBackend(): DesktopBackend {
     revalidateMeetingCitation: (meetingId, segmentId) =>
       invoke<void>("revalidate_meeting_citation", { meetingId, segmentId }),
     searchWorkspace: (query) => invoke<SearchHit[]>("search_workspace", { query }),
+    getSearchSource: (meetingId, segmentId) =>
+      invoke<MeetingDetailDto>("get_search_source", { meetingId, segmentId }),
     askMeetingsQuestion: (meetingIds, question) =>
       invoke<MeetingAnswer>("ask_meetings_question", { meetingIds, question }),
     updateActionItem: (id, title, assignee, dueDate, status) =>

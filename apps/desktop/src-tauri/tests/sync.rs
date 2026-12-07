@@ -1236,6 +1236,54 @@ mod search {
     }
 
     #[test]
+    fn nova_fonte_busca_detalhe_atual_e_revalida_antes_de_devolver_a_transcricao() {
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let allow_revalidation = allowed.clone();
+        let server = MockServer::start(move |request| {
+            if request.method == "GET" && request.path == format!("/v1/meetings/{MEETING}") {
+                return (200, json!({
+                    "meeting": {
+                        "id": MEETING, "workspaceId": WS, "ownerId": "owner-synthetic",
+                        "title": "Reunião disponível no servidor", "visibility": "workspace",
+                        "sttProvider": "local_whisper", "status": "transcribed",
+                        "startedAt": "2026-12-07T10:00:00.000Z", "durationMs": 69_000,
+                        "billableDurationMs": 0, "interrupted": false, "syncRevision": 4
+                    },
+                    "segments": [{
+                        "id": "seg-prazo", "startMs": 65_000, "endMs": 69_000,
+                        "text": TEXT_CANARY, "source": "system", "final": true
+                    }],
+                    "gaps": []
+                }).to_string());
+            }
+            assert_eq!(request.path, "/v1/search/revalidate");
+            if allow_revalidation.load(std::sync::atomic::Ordering::SeqCst) {
+                (204, String::new())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let (client, sink) = connected_client(&server);
+        let source = SearchSourceRef {
+            meeting_id: MEETING.into(),
+            segment_id: "seg-prazo".into(),
+        };
+
+        let detail = client.get_search_source(&account(&server), WS, &source).unwrap();
+        assert!(detail.meeting.remote_readonly);
+        assert_eq!(detail.segments[0].start_ms, 65_000);
+        assert_eq!(detail.segments[0].text, TEXT_CANARY);
+        assert_eq!(server.requests().len(), 2);
+        assert!(!sink.lines.lock().unwrap().join("\n").contains(TEXT_CANARY));
+
+        allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            client.get_search_source(&account(&server), WS, &source).unwrap_err().code(),
+            "not_found"
+        );
+    }
+
+    #[test]
     fn busca_envia_pergunta_no_corpo_e_devolve_fonte_sem_logar_conteudo() {
         let server = MockServer::start(|req| {
             if req.path == "/v1/search" {

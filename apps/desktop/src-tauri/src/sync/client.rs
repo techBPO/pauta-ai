@@ -11,10 +11,10 @@ use crate::ai::{ActionItemStatus, SummaryActionItem, SummaryDecision, SummaryVer
 use crate::capture::{AudioSource, CaptureGap, CaptureGapKind};
 use crate::logging::{LogValue, Logger};
 use crate::secrets::{PautaSessionCredentials, SecretError, SecretStore};
-use crate::state::{FailureStage, MeetingStatus};
+use crate::state::{FailureStage, MeetingStatus, TranscriptionMode};
 use crate::storage::{
-    MeetingVisibility, RemoteMeetingSnapshot, Storage, StorageError, SyncOperation, iso8601_utc,
-    now_ms, parse_iso8601_utc_ms,
+    MeetingDetailDto, MeetingDto, MeetingVisibility, RemoteMeetingSnapshot, Storage, StorageError,
+    SyncOperation, iso8601_utc, now_ms, parse_iso8601_utc_ms,
 };
 use crate::stt::{SttProvider, TranscriptSegment};
 
@@ -1161,6 +1161,73 @@ impl SyncClient {
         };
         zero_string(&mut text);
         result
+    }
+
+    /// Carrega o detalhe autorizado para a navegação da busca, sem gravá-lo no SQLite.
+    pub fn get_search_source(
+        &self,
+        account: &SearchAccount,
+        workspace_id: &str,
+        source: &SearchSourceRef,
+    ) -> Result<MeetingDetailDto, SyncError> {
+        if source.meeting_id.is_empty()
+            || source.meeting_id.len() > 128
+            || !source.meeting_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+            })
+            || matches!(source.meeting_id.as_str(), "." | "..")
+        {
+            return Err(SyncError::InvalidResponse);
+        }
+        let path = format!("/v1/meetings/{}", source.meeting_id);
+        let (status, mut text, _) = self.authed_request_for("GET", &path, None, Some(account))?;
+        if status != 200 {
+            let error = Self::parse_api_error(status, &text);
+            zero_string(&mut text);
+            return Err(error);
+        }
+        let remote = serde_json::from_str::<RemoteMeetingDetailApiResponse>(&text);
+        zero_string(&mut text);
+        let snapshot = remote
+            .ok()
+            .and_then(convert_remote_detail)
+            .filter(|meeting| {
+                meeting.id == source.meeting_id
+                    && meeting.workspace_id == workspace_id
+                    && meeting.segments.iter().any(|segment| {
+                        segment.id == source.segment_id && segment.is_final
+                    })
+            })
+            .ok_or(SyncError::InvalidResponse)?;
+        self.revalidate_sources(account, workspace_id, std::slice::from_ref(source))?;
+        Ok(MeetingDetailDto {
+            meeting: MeetingDto {
+                id: snapshot.id,
+                title: snapshot.title,
+                status: snapshot.status,
+                failed_stage: snapshot.failed_stage,
+                mode: TranscriptionMode::Live,
+                stt_provider: snapshot.stt_provider,
+                billable_duration_ms: snapshot.billable_duration_ms,
+                started_at: iso8601_utc(snapshot.started_at_ms),
+                ended_at: snapshot.ended_at_ms.map(iso8601_utc),
+                duration_ms: snapshot.duration_ms,
+                interrupted: snapshot.interrupted,
+                gap_count: snapshot.gaps.len() as u64,
+                segment_count: snapshot.segments.len() as u64,
+                workspace_id: Some(snapshot.workspace_id),
+                visibility: snapshot.visibility,
+                owner_id: Some(snapshot.owner_id),
+                sync_revision: snapshot.sync_revision,
+                synced_at: None,
+                remote_readonly: true,
+                sync_conflict: None,
+            },
+            segments: snapshot.segments,
+            gaps: snapshot.gaps,
+            notes: snapshot.note.map(|(content, _)| content).unwrap_or_default(),
+            latest_summary: snapshot.latest_summary.map(|(summary, _)| summary),
+        })
     }
 
     /// Executa um ciclo completo de sincronização opt-in (INV-04) SEM segurar o mutex do SQLite
