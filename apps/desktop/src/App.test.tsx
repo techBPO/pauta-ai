@@ -1597,3 +1597,227 @@ describe("Pauta Desktop UI (Spec 004 — Codex App Server)", () => {
     expect(document.activeElement).toBe(deleteTrigger);
   });
 });
+
+describe("Pauta Desktop UI (Spec 005 — Conta, Workspaces, Sync e Compartilhamento)", () => {
+  it("fluxo completo: entrar na conta, criar workspace, sincronizar histórico, ler compartilhada em modo somente leitura e compartilhar própria reunião", async () => {
+    const user = userEvent.setup();
+    const ownMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-own-sync",
+        title: "Alinhamento Produto",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T18:00:00Z",
+        endedAt: "2026-12-06T18:20:00Z",
+        durationMs: 1_200_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+        visibility: "private",
+        syncRevision: 0,
+        syncedAt: null,
+        remoteReadonly: false,
+      },
+      segments: [
+        {
+          id: "seg-own-1",
+          source: "microphone",
+          startMs: 1_000,
+          endMs: 3_000,
+          text: "Vamos sincronizar com o workspace.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "Nota própria",
+      latestSummary: null,
+    };
+
+    const peerSharedMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-peer-ro",
+        title: "Design Review do Colega",
+        status: "ready",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T17:00:00Z",
+        endedAt: "2026-12-06T17:30:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 1,
+        workspaceId: "ws-1",
+        visibility: "shared",
+        ownerId: "user-bob",
+        syncRevision: 2,
+        syncedAt: "2026-12-06T17:31:00Z",
+        remoteReadonly: true,
+      },
+      segments: [
+        {
+          id: "seg-peer-1",
+          source: "system",
+          startMs: 500,
+          endMs: 2_000,
+          text: "Proposta final aprovada pelo time.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "Notas do Bob",
+      latestSummary: null,
+    };
+
+    let accountState = {
+      connected: false,
+      sessionExpired: false,
+      apiBaseUrl: null as string | null,
+      userId: null as string | null,
+      userEmail: null as string | null,
+      userName: null as string | null,
+      activeWorkspaceId: null as string | null,
+      activeWorkspaceName: null as string | null,
+      activeWorkspaceRole: null as "owner" | "admin" | "member" | "viewer" | null,
+      pendingSyncCount: 0,
+      lastSyncedAt: null as string | null,
+    };
+
+    const store = new Map<string, MeetingDetailDto>([[ownMeeting.meeting.id, ownMeeting]]);
+
+    const { backend } = createMockBackend(READY_STATUS, [ownMeeting]);
+    backend.getAppStatus = vi.fn(async () => ({ ...READY_STATUS, account: { ...accountState } }));
+    backend.listMeetings = vi.fn(async () => Array.from(store.values()).map((d) => d.meeting));
+    backend.getMeeting = vi.fn(async (id: string) => {
+      const found = store.get(id);
+      if (!found) throw { code: "not_found", message: "Não encontrada" };
+      return found;
+    });
+    backend.pautaLogin = vi.fn(async (apiBaseUrl, email) => {
+      accountState = {
+        ...accountState,
+        connected: true,
+        apiBaseUrl,
+        userId: "user-alice",
+        userEmail: email,
+        userName: "Alice",
+      };
+      return {
+        userId: "user-alice",
+        userEmail: email,
+        userName: "Alice",
+        apiBaseUrl,
+        workspaces: [],
+      };
+    });
+    backend.pautaRegister = vi.fn();
+    backend.pautaLogout = vi.fn(async () => {
+      accountState = { ...accountState, connected: false, activeWorkspaceId: null };
+    });
+    backend.pautaListWorkspaces = vi.fn(async () => []);
+    backend.pautaCreateWorkspace = vi.fn(async (name, slug) => {
+      accountState = {
+        ...accountState,
+        activeWorkspaceId: "ws-1",
+        activeWorkspaceName: name,
+        activeWorkspaceRole: "owner",
+      };
+      return { id: "ws-1", name, slug, role: "owner" as const };
+    });
+    backend.pautaSelectWorkspace = vi.fn();
+    backend.pautaListWorkspaceMembers = vi.fn(async () => [
+      { userId: "user-alice", email: "alice@example.com", name: "Alice", role: "owner" as const },
+      { userId: "user-bob", email: "bob@example.com", name: "Bob", role: "member" as const },
+    ]);
+    backend.pautaSyncNow = vi.fn(async () => {
+      const syncedOwn: MeetingDetailDto = {
+        ...ownMeeting,
+        meeting: {
+          ...ownMeeting.meeting,
+          workspaceId: "ws-1",
+          ownerId: "user-alice",
+          syncRevision: 1,
+          syncedAt: "2026-12-06T18:25:00Z",
+        },
+      };
+      store.set(syncedOwn.meeting.id, syncedOwn);
+      store.set(peerSharedMeeting.meeting.id, peerSharedMeeting);
+      accountState = { ...accountState, lastSyncedAt: "2026-12-06T18:25:00Z" };
+      return {
+        connected: true,
+        pushedMeetings: 1,
+        deletedRemote: 0,
+        pulledReadonly: 1,
+        purgedRevoked: 0,
+        purgedDeleted: 0,
+        conflicts: 0,
+        pendingRemaining: 0,
+      };
+    });
+    backend.pautaUpdateMeetingSharing = vi.fn(async (meetingId, visibility, sharedWithUserIds) => {
+      const existing = store.get(meetingId);
+      if (existing) {
+        store.set(meetingId, {
+          ...existing,
+          meeting: { ...existing.meeting, visibility, syncRevision: 2 },
+        });
+      }
+      return { visibility, sharedWithUserIds, syncRevision: 2 };
+    });
+
+    render(<App backend={backend} />);
+    await screen.findByText("Alinhamento Produto");
+    // INV-04: nenhuma chamada de sync automática enquanto desconectado!
+    expect(backend.pautaSyncNow).not.toHaveBeenCalled();
+
+    // 1. Abre Ajustes -> entra na conta Pauta -> cria workspace -> sincroniza
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    await user.type(screen.getByLabelText(/E-mail da conta Pauta/i), "alice@example.com");
+    await user.type(screen.getByLabelText(/Senha da conta Pauta/i), "SenhaForte123!");
+    await user.click(screen.getByRole("button", { name: /Entrar na conta Pauta/i }));
+    expect(backend.pautaLogin).toHaveBeenCalledWith(
+      "http://127.0.0.1:3001",
+      "alice@example.com",
+      "SenhaForte123!",
+    );
+
+    await user.type(await screen.findByLabelText(/Nome do novo workspace/i), "Time Produto");
+    await user.type(screen.getByLabelText(/Slug do novo workspace/i), "time-produto");
+    await user.click(screen.getByRole("button", { name: /^Criar$/i }));
+    expect(backend.pautaCreateWorkspace).toHaveBeenCalledWith("Time Produto", "time-produto");
+
+    await user.click(screen.getByRole("button", { name: /Sincronizar agora/i }));
+    expect(await screen.findByText(/1 enviadas, 1 compartilhadas/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^Fechar$/i }));
+
+    // 2. Sidebar agrupa "Compartilhadas comigo" com badge "Somente leitura"
+    expect(await screen.findByText(/Compartilhadas comigo/i)).toBeInTheDocument();
+    await user.click(screen.getByText("Design Review do Colega"));
+
+    // Reunião compartilhada abre estritamente em modo somente leitura
+    expect(await screen.findByText("Notas do Bob")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Título da reunião/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Excluir$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Compartilhar$/i })).not.toBeInTheDocument();
+
+    // 3. Reunião própria sincronizada exibe botão "Compartilhar" e permite compartilhar com Bob
+    await user.click(screen.getByText("Alinhamento Produto"));
+    await user.click(await screen.findByRole("button", { name: /^Compartilhar$/i }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent(/Compartilhar reunião/i);
+
+    await user.click(screen.getByRole("button", { name: /Compartilhada/i }));
+    const bobCheckbox = await screen.findByRole("checkbox", { name: /Bob/i });
+    await user.click(bobCheckbox);
+    await user.click(screen.getByRole("button", { name: /Salvar compartilhamento/i }));
+
+    expect(backend.pautaUpdateMeetingSharing).toHaveBeenCalledWith("m-own-sync", "shared", [
+      "user-bob",
+    ]);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+});

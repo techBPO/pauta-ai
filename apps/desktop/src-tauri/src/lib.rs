@@ -13,6 +13,7 @@ pub mod session;
 pub mod state;
 pub mod storage;
 pub mod stt;
+pub mod sync;
 
 #[cfg(windows)]
 pub mod commands;

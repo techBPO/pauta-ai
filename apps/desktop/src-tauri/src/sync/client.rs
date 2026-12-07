@@ -1,0 +1,1227 @@
+//! Cliente HTTP da conta Pauta e motor de sincronização FIFO (Spec 005 — R4.1, R4.2).
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::ai::{ActionItemStatus, SummaryActionItem, SummaryDecision, SummaryVersion};
+use crate::capture::{AudioSource, CaptureGap, CaptureGapKind};
+use crate::logging::{LogValue, Logger};
+use crate::secrets::{PautaSessionCredentials, SecretError, SecretStore};
+use crate::state::{FailureStage, MeetingStatus};
+use crate::storage::{
+    MeetingVisibility, RemoteMeetingSnapshot, Storage, StorageError, SyncOperation, iso8601_utc,
+    now_ms, parse_iso8601_utc_ms,
+};
+use crate::stt::{SttProvider, TranscriptSegment};
+
+const REFRESH_SKEW_MS: u64 = 30_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error("endereço do servidor inválido (use https:// ou http://localhost/127.0.0.1)")]
+    InvalidBaseUrl,
+    #[error("nenhuma conta Pauta conectada")]
+    NotConnected,
+    #[error("sua sessão expirou; entre novamente para retomar a sincronização (seus dados locais foram preservados)")]
+    SessionExpired,
+    #[error("acesso ao workspace ativo foi revogado")]
+    WorkspaceAccessRevoked,
+    #[error("erro na API ({code}): {message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("não foi possível conectar ao servidor do Pauta")]
+    Network,
+    #[error("resposta inesperada do servidor")]
+    InvalidResponse,
+    #[error(transparent)]
+    Secret(#[from] SecretError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+impl SyncError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            SyncError::InvalidBaseUrl => "invalid_base_url",
+            SyncError::NotConnected => "not_connected",
+            SyncError::SessionExpired => "session_expired",
+            SyncError::WorkspaceAccessRevoked => "workspace_access_revoked",
+            SyncError::Api { status, .. } => match *status {
+                400 => "validation_error",
+                401 => "unauthorized",
+                403 => "forbidden",
+                404 => "not_found",
+                409 => "conflict",
+                410 => "meeting_deleted",
+                _ => "api_error",
+            },
+            SyncError::Network => "network_error",
+            SyncError::InvalidResponse => "invalid_response",
+            SyncError::Secret(e) => e.code(),
+            SyncError::Storage(e) => e.code(),
+        }
+    }
+}
+
+/// Valida e normaliza a URL base da API: exige `https://` ou loopback local (`localhost`/`127.0.0.1`/`[::1]`),
+/// rejeitando userinfo (`@`), query (`?`), fragment (`#`) e caracteres de controle.
+pub fn validate_api_base_url(raw: &str) -> Result<String, SyncError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'@' | b'?' | b'#'))
+    {
+        return Err(SyncError::InvalidBaseUrl);
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.starts_with('.') {
+            return Err(SyncError::InvalidBaseUrl);
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let is_valid_port = |port_str: &str| {
+            !port_str.is_empty()
+                && port_str.bytes().all(|b| b.is_ascii_digit())
+                && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+        };
+        let is_loopback = authority == "localhost"
+            || authority.strip_prefix("localhost:").is_some_and(is_valid_port)
+            || authority == "127.0.0.1"
+            || authority.strip_prefix("127.0.0.1:").is_some_and(is_valid_port)
+            || authority == "[::1]"
+            || authority.strip_prefix("[::1]:").is_some_and(is_valid_port);
+        if is_loopback {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err(SyncError::InvalidBaseUrl)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummary {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMemberDto {
+    pub user_id: String,
+    pub email: String,
+    pub name: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PautaAccountStatus {
+    pub connected: bool,
+    pub session_expired: bool,
+    pub api_base_url: Option<String>,
+    pub user_id: Option<String>,
+    pub user_email: Option<String>,
+    pub user_name: Option<String>,
+    pub active_workspace_id: Option<String>,
+    pub active_workspace_name: Option<String>,
+    pub active_workspace_role: Option<String>,
+    pub pending_sync_count: u64,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthResult {
+    pub user_id: String,
+    pub user_email: String,
+    pub user_name: String,
+    pub api_base_url: String,
+    pub workspaces: Vec<WorkspaceSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharingUpdateResult {
+    pub visibility: MeetingVisibility,
+    pub shared_with_user_ids: Vec<String>,
+    pub sync_revision: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub connected: bool,
+    pub pushed_meetings: u64,
+    pub deleted_remote: u64,
+    pub pulled_readonly: u64,
+    pub purged_revoked: u64,
+    pub purged_deleted: u64,
+    pub conflicts: u64,
+    pub pending_remaining: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiErrorEnvelope {
+    error: ApiErrorBody,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiErrorBody {
+    code: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthApiResponse {
+    user: ApiUser,
+    access_token: String,
+    refresh_token: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiUser {
+    id: String,
+    email: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshApiResponse {
+    access_token: String,
+    refresh_token: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeApiResponse {
+    user: ApiUser,
+    workspaces: Vec<WorkspaceSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspacesListResponse {
+    workspaces: Vec<WorkspaceSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceCreateResponse {
+    workspace: WorkspaceSummary,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MembersListResponse {
+    members: Vec<WorkspaceMemberDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberAddResponse {
+    member: WorkspaceMemberDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeetingsListApiResponse {
+    items: Vec<RemoteMeetingSummary>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteMeetingSummary {
+    id: String,
+    workspace_id: String,
+    owner_id: String,
+    title: String,
+    visibility: String,
+    stt_provider: String,
+    status: String,
+    failed_stage: Option<String>,
+    started_at: String,
+    ended_at: Option<String>,
+    duration_ms: u64,
+    billable_duration_ms: u64,
+    interrupted: bool,
+    sync_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertMeetingApiResponse {
+    meeting: RemoteMeetingSummary,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertNoteApiResponse {
+    note: RemoteNoteDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteNoteDto {
+    content: String,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertSummaryApiResponse {
+    summary: RemoteSummaryDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteSummaryDto {
+    id: String,
+    meeting_id: String,
+    template_id: String,
+    summary: String,
+    open_questions: Vec<String>,
+    topics: Vec<String>,
+    revision: u64,
+    created_at: String,
+    decisions: Vec<RemoteDecisionDto>,
+    action_items: Vec<RemoteActionItemDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteDecisionDto {
+    id: String,
+    text: String,
+    segment_ids: Vec<String>,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteActionItemDto {
+    id: String,
+    title: String,
+    assignee: Option<String>,
+    due_date: Option<String>,
+    segment_ids: Vec<String>,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteSegmentDto {
+    id: String,
+    start_ms: u64,
+    end_ms: u64,
+    text: String,
+    source: String,
+    speaker_id: Option<String>,
+    #[serde(rename = "final", default = "default_true")]
+    final_: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteGapDto {
+    id: String,
+    kind: String,
+    source: String,
+    start_ms: u64,
+    duration_ms: u64,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteMeetingDetailApiResponse {
+    meeting: RemoteMeetingSummary,
+    segments: Vec<RemoteSegmentDto>,
+    gaps: Vec<RemoteGapDto>,
+    note: Option<RemoteNoteDto>,
+    latest_summary: Option<RemoteSummaryDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharingApiResponse {
+    visibility: String,
+    shared_with_user_ids: Vec<String>,
+    sync_revision: u64,
+}
+
+/// Cliente HTTP do Pauta com refresh serializado (single-flight) e opt-in estrito (INV-04).
+pub struct SyncClient {
+    secrets: Arc<dyn SecretStore>,
+    refresh_mutex: Arc<Mutex<()>>,
+    logger: Logger,
+    agent: ureq::Agent,
+}
+
+impl SyncClient {
+    pub fn new(secrets: Arc<dyn SecretStore>, logger: Logger) -> Self {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build();
+        Self {
+            secrets,
+            refresh_mutex: Arc::new(Mutex::new(())),
+            logger,
+            agent: ureq::Agent::new_with_config(config),
+        }
+    }
+
+    fn send_raw(
+        &self,
+        method: &str,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<(u16, String), SyncError> {
+        let res = match method {
+            "GET" => {
+                let mut req = self.agent.get(url);
+                if let Some(tok) = bearer {
+                    req = req.header("authorization", &format!("Bearer {tok}"));
+                }
+                req.call()
+            }
+            "DELETE" => {
+                let mut req = self.agent.delete(url);
+                if let Some(tok) = bearer {
+                    req = req.header("authorization", &format!("Bearer {tok}"));
+                }
+                req.call()
+            }
+            "POST" => {
+                let mut req = self
+                    .agent
+                    .post(url)
+                    .header("content-type", "application/json");
+                if let Some(tok) = bearer {
+                    req = req.header("authorization", &format!("Bearer {tok}"));
+                }
+                match body {
+                    Some(v) => {
+                        let json_str =
+                            serde_json::to_string(v).map_err(|_| SyncError::InvalidResponse)?;
+                        req.send(json_str)
+                    }
+                    None => req.send_empty(),
+                }
+            }
+            "PUT" => {
+                let mut req = self
+                    .agent
+                    .put(url)
+                    .header("content-type", "application/json");
+                if let Some(tok) = bearer {
+                    req = req.header("authorization", &format!("Bearer {tok}"));
+                }
+                match body {
+                    Some(v) => {
+                        let json_str =
+                            serde_json::to_string(v).map_err(|_| SyncError::InvalidResponse)?;
+                        req.send(json_str)
+                    }
+                    None => req.send_empty(),
+                }
+            }
+            _ => return Err(SyncError::InvalidResponse),
+        };
+
+        let mut response = res.map_err(|_| SyncError::Network)?;
+        let status = response.status().as_u16();
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|_| SyncError::InvalidResponse)?;
+        Ok((status, text))
+    }
+
+    fn parse_api_error(status: u16, body: &str) -> SyncError {
+        if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(body) {
+            SyncError::Api {
+                status,
+                code: env.error.code,
+                message: env.error.message,
+            }
+        } else {
+            SyncError::Api {
+                status,
+                code: format!("http_{status}"),
+                message: format!("Erro HTTP {status} no servidor do Pauta."),
+            }
+        }
+    }
+
+    /// Renova a sessão com serialização single-flight (`Mutex<()>`): se outra thread já
+    /// renovou o token enquanto aguardávamos o lock, reutiliza o novo token sem disparar
+    /// uma segunda chamada a `/v1/auth/refresh` (R4.1).
+    pub fn refresh_session_single_flight(
+        &self,
+        stale_access_token: &str,
+    ) -> Result<PautaSessionCredentials, SyncError> {
+        let _guard = self
+            .refresh_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self
+            .secrets
+            .get_pauta_session()?
+            .ok_or(SyncError::SessionExpired)?;
+        if current.access_token != stale_access_token
+            && current.expires_at_ms > now_ms().saturating_add(REFRESH_SKEW_MS)
+        {
+            return Ok(current);
+        }
+
+        let url = format!("{}/v1/auth/refresh", current.api_base_url);
+        let payload = json!({ "refreshToken": current.refresh_token });
+        let (status, text) = self.send_raw("POST", &url, None, Some(&payload))?;
+        self.logger.info(
+            "sync.auth_refresh",
+            &[("status", LogValue::from(status as u64))],
+        );
+
+        if status == 401 {
+            let _ = self.secrets.delete_pauta_session();
+            return Err(SyncError::SessionExpired);
+        }
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+
+        let parsed: RefreshApiResponse =
+            serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+        let expires_at_ms = parse_iso8601_utc_ms(&parsed.expires_at)
+            .unwrap_or_else(|| now_ms().saturating_add(15 * 60 * 1000));
+        let updated = PautaSessionCredentials {
+            api_base_url: current.api_base_url.clone(),
+            access_token: parsed.access_token,
+            refresh_token: parsed.refresh_token,
+            expires_at_ms,
+            user_id: current.user_id.clone(),
+            user_email: current.user_email.clone(),
+            user_name: current.user_name.clone(),
+        };
+        self.secrets.set_pauta_session(&updated)?;
+        Ok(updated)
+    }
+
+    fn authed_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, String, PautaSessionCredentials), SyncError> {
+        let mut creds = self
+            .secrets
+            .get_pauta_session()?
+            .ok_or(SyncError::NotConnected)?;
+        if creds.expires_at_ms <= now_ms().saturating_add(REFRESH_SKEW_MS) {
+            creds = self.refresh_session_single_flight(&creds.access_token)?;
+        }
+
+        let url = format!("{}{path}", creds.api_base_url);
+        let (status, text) = self.send_raw(method, &url, Some(&creds.access_token), body)?;
+        if status == 401 {
+            let refreshed = self.refresh_session_single_flight(&creds.access_token)?;
+            let retry_url = format!("{}{path}", refreshed.api_base_url);
+            let (retry_status, retry_text) =
+                self.send_raw(method, &retry_url, Some(&refreshed.access_token), body)?;
+            if retry_status == 401 {
+                let _ = self.secrets.delete_pauta_session();
+                return Err(SyncError::SessionExpired);
+            }
+            return Ok((retry_status, retry_text, refreshed));
+        }
+        Ok((status, text, creds))
+    }
+
+    pub fn register(
+        &self,
+        api_base_url: &str,
+        name: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<AuthResult, SyncError> {
+        let base = validate_api_base_url(api_base_url)?;
+        let url = format!("{base}/v1/auth/register");
+        let payload = json!({ "name": name.trim(), "email": email.trim(), "password": password });
+        let (status, text) = self.send_raw("POST", &url, None, Some(&payload))?;
+        self.logger.info(
+            "sync.auth_register",
+            &[("status", LogValue::from(status as u64))],
+        );
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+        self.persist_auth_response(&base, &text)
+    }
+
+    pub fn login(
+        &self,
+        api_base_url: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<AuthResult, SyncError> {
+        let base = validate_api_base_url(api_base_url)?;
+        let url = format!("{base}/v1/auth/login");
+        let payload = json!({ "email": email.trim(), "password": password });
+        let (status, text) = self.send_raw("POST", &url, None, Some(&payload))?;
+        self.logger.info(
+            "sync.auth_login",
+            &[("status", LogValue::from(status as u64))],
+        );
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+        self.persist_auth_response(&base, &text)
+    }
+
+    fn persist_auth_response(&self, base_url: &str, text: &str) -> Result<AuthResult, SyncError> {
+        let parsed: AuthApiResponse =
+            serde_json::from_str(text).map_err(|_| SyncError::InvalidResponse)?;
+        let expires_at_ms = parse_iso8601_utc_ms(&parsed.expires_at)
+            .unwrap_or_else(|| now_ms().saturating_add(15 * 60 * 1000));
+        let creds = PautaSessionCredentials {
+            api_base_url: base_url.to_owned(),
+            access_token: parsed.access_token,
+            refresh_token: parsed.refresh_token,
+            expires_at_ms,
+            user_id: parsed.user.id.clone(),
+            user_email: parsed.user.email.clone(),
+            user_name: parsed.user.name.clone(),
+        };
+        self.secrets.set_pauta_session(&creds)?;
+        let workspaces = self.list_workspaces().unwrap_or_default();
+        Ok(AuthResult {
+            user_id: parsed.user.id,
+            user_email: parsed.user.email,
+            user_name: parsed.user.name,
+            api_base_url: base_url.to_owned(),
+            workspaces,
+        })
+    }
+
+    pub fn logout(&self) -> Result<(), SyncError> {
+        if let Some(creds) = self.secrets.get_pauta_session()? {
+            let url = format!("{}/v1/auth/logout", creds.api_base_url);
+            let _ = self.send_raw("POST", &url, Some(&creds.access_token), None);
+        }
+        self.secrets.delete_pauta_session()?;
+        self.logger.info("sync.auth_logout", &[]);
+        Ok(())
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, SyncError> {
+        let (status, text, _) = self.authed_request("GET", "/v1/workspaces", None)?;
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+        let parsed: WorkspacesListResponse =
+            serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+        Ok(parsed.workspaces)
+    }
+
+    pub fn create_workspace(&self, name: &str, slug: &str) -> Result<WorkspaceSummary, SyncError> {
+        let payload = json!({ "name": name.trim(), "slug": slug.trim().to_lowercase() });
+        let (status, text, _) = self.authed_request("POST", "/v1/workspaces", Some(&payload))?;
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+        let parsed: WorkspaceCreateResponse =
+            serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+        Ok(parsed.workspace)
+    }
+
+    pub fn list_workspace_members(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<WorkspaceMemberDto>, SyncError> {
+        let path = format!("/v1/workspaces/{workspace_id}/members");
+        let (status, text, _) = self.authed_request("GET", &path, None)?;
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+        let parsed: MembersListResponse =
+            serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+        Ok(parsed.members)
+    }
+
+    pub fn add_workspace_member(
+        &self,
+        workspace_id: &str,
+        email: &str,
+        role: &str,
+    ) -> Result<WorkspaceMemberDto, SyncError> {
+        let path = format!("/v1/workspaces/{workspace_id}/members");
+        let payload = json!({ "email": email.trim(), "role": role });
+        let (status, text, _) = self.authed_request("POST", &path, Some(&payload))?;
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+        let parsed: MemberAddResponse =
+            serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+        Ok(parsed.member)
+    }
+
+    pub fn update_meeting_sharing(
+        &self,
+        storage: &mut Storage,
+        meeting_id: &str,
+        visibility: MeetingVisibility,
+        shared_with_user_ids: &[String],
+    ) -> Result<SharingUpdateResult, SyncError> {
+        let meeting = storage
+            .meeting(meeting_id)?
+            .ok_or(StorageError::NotFound)?;
+        if meeting.remote_readonly {
+            return Err(StorageError::ReadOnly.into());
+        }
+        let mut payload = json!({
+            "visibility": visibility.as_str(),
+            "sharedWithUserIds": shared_with_user_ids,
+        });
+        if meeting.sync_revision > 0 {
+            payload["baseRevision"] = json!(meeting.sync_revision);
+        }
+        let path = format!("/v1/meetings/{meeting_id}/sharing");
+        let (status, text, creds) = self.authed_request("PUT", &path, Some(&payload))?;
+        if status == 410 {
+            let _ = storage.delete_meeting(meeting_id);
+            return Err(Self::parse_api_error(status, &text));
+        }
+        if !(200..300).contains(&status) {
+            return Err(Self::parse_api_error(status, &text));
+        }
+        let parsed: SharingApiResponse =
+            serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+        let vis = MeetingVisibility::parse(&parsed.visibility).unwrap_or(visibility);
+        if let Some(ws_id) = meeting.workspace_id.as_deref() {
+            storage.mark_meeting_synced(
+                meeting_id,
+                ws_id,
+                meeting.owner_id.as_deref().unwrap_or(&creds.user_id),
+                vis,
+                parsed.sync_revision,
+            )?;
+        }
+        Ok(SharingUpdateResult {
+            visibility: vis,
+            shared_with_user_ids: parsed.shared_with_user_ids,
+            sync_revision: parsed.sync_revision,
+        })
+    }
+
+    /// Executa um ciclo completo de sincronização opt-in (INV-04):
+    /// - Sem sessão ou sem workspace ativo: retorna imediatamente com ZERO chamadas de rede.
+    /// - Drena `sync_queue` em ordem FIFO por `meeting_id` (trata `410` e `409`).
+    /// - Reconcilia listagem remota, baixa cópias `remote_readonly` de outros membros e
+    ///   purga imediatamente com `secure_delete` cópias revogadas/ausentes (R4.2).
+    pub fn sync_now(
+        &self,
+        storage: &mut Storage,
+        active_workspace_id: Option<&str>,
+    ) -> Result<SyncReport, SyncError> {
+        let Some(ws_id) = active_workspace_id.filter(|s| !s.trim().is_empty()) else {
+            return Ok(SyncReport {
+                connected: false,
+                pending_remaining: storage.count_sync_queue()?,
+                ..SyncReport::default()
+            });
+        };
+        if self.secrets.get_pauta_session()?.is_none() {
+            return Ok(SyncReport {
+                connected: false,
+                pending_remaining: storage.count_sync_queue()?,
+                ..SyncReport::default()
+            });
+        }
+
+        let mut report = SyncReport {
+            connected: true,
+            ..SyncReport::default()
+        };
+
+        // 1. Confirma membership ativa e papel atual no workspace.
+        let (me_status, me_text, _) = self.authed_request("GET", "/v1/auth/me", None)?;
+        if !(200..300).contains(&me_status) {
+            return Err(Self::parse_api_error(me_status, &me_text));
+        }
+        let me: MeApiResponse =
+            serde_json::from_str(&me_text).map_err(|_| SyncError::InvalidResponse)?;
+        let Some(active_ws) = me.workspaces.iter().find(|w| w.id == ws_id) else {
+            // Ex-membro: purga imediatamente todas as cópias remote_readonly deste workspace.
+            let purged = storage.purge_revoked_remote_readonly(None, &HashSet::new())?;
+            self.logger.info(
+                "sync.workspace_revoked",
+                &[("purged_readonly", LogValue::from(purged.len()))],
+            );
+            return Err(SyncError::WorkspaceAccessRevoked);
+        };
+
+        // 2. Enfileira histórico local próprio ainda não sincronizado (quando não for viewer).
+        if active_ws.role != "viewer" {
+            for id in storage.list_unsynced_local_meeting_ids()? {
+                storage.enqueue_sync_upsert(&id)?;
+            }
+        }
+
+        // 3. Drena sync_queue em ordem estritamente FIFO por meeting_id.
+        let queue = storage.list_sync_queue()?;
+        let mut blocked_meetings: HashSet<String> = HashSet::new();
+
+        for item in queue {
+            if blocked_meetings.contains(&item.meeting_id) {
+                continue;
+            }
+            match item.operation {
+                SyncOperation::DeleteMeeting => {
+                    let path = format!("/v1/meetings/{}", item.meeting_id);
+                    match self.authed_request("DELETE", &path, None) {
+                        Ok((status, text, _)) if status == 204 || status == 404 => {
+                            storage.complete_sync_queue_item(item.id)?;
+                            report.deleted_remote += 1;
+                            let _ = text;
+                        }
+                        Ok((status, text, _)) => {
+                            let err = Self::parse_api_error(status, &text);
+                            storage.record_sync_queue_failure(item.id, &err.to_string())?;
+                            blocked_meetings.insert(item.meeting_id.clone());
+                        }
+                        Err(SyncError::SessionExpired) => return Err(SyncError::SessionExpired),
+                        Err(err) => {
+                            storage.record_sync_queue_failure(item.id, &err.to_string())?;
+                            blocked_meetings.insert(item.meeting_id.clone());
+                        }
+                    }
+                }
+                SyncOperation::UpsertMeeting => {
+                    if active_ws.role == "viewer" {
+                        storage.record_sync_queue_failure(
+                            item.id,
+                            "Papel viewer não permite enviar alterações.",
+                        )?;
+                        blocked_meetings.insert(item.meeting_id.clone());
+                        continue;
+                    }
+                    let Some(detail) = storage.meeting_detail(&item.meeting_id)? else {
+                        storage.complete_sync_queue_item(item.id)?;
+                        continue;
+                    };
+                    if detail.meeting.remote_readonly {
+                        storage.complete_sync_queue_item(item.id)?;
+                        continue;
+                    }
+                    if detail
+                        .meeting
+                        .workspace_id
+                        .as_deref()
+                        .is_some_and(|w| w != ws_id)
+                    {
+                        // Pertence a outro workspace; não envia para o workspace ativo.
+                        continue;
+                    }
+
+                    match self.push_meeting_detail(storage, ws_id, &me.user.id, &detail) {
+                        Ok(PushOutcome::Synced) => {
+                            storage.complete_sync_queue_item(item.id)?;
+                            report.pushed_meetings += 1;
+                        }
+                        Ok(PushOutcome::DeletedRemote) => {
+                            // 410 Gone (meeting_deleted): descarta da fila e remove cópia local obsoleta (R4.2).
+                            storage.complete_sync_queue_item(item.id)?;
+                            let _ = storage.delete_meeting(&item.meeting_id);
+                            report.purged_deleted += 1;
+                        }
+                        Ok(PushOutcome::Conflict(msg)) => {
+                            // 409 Conflict (stale_revision): registra conflito sem sobrescrever silenciosamente (R4.2).
+                            storage.set_meeting_sync_conflict(&item.meeting_id, Some(&msg))?;
+                            storage.record_sync_queue_failure(item.id, &msg)?;
+                            blocked_meetings.insert(item.meeting_id.clone());
+                            report.conflicts += 1;
+                        }
+                        Err(SyncError::SessionExpired) => return Err(SyncError::SessionExpired),
+                        Err(err) => {
+                            storage.record_sync_queue_failure(item.id, &err.to_string())?;
+                            blocked_meetings.insert(item.meeting_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Reconciliação remota: pagina GET /v1/meetings, baixa cópias remote_readonly
+        //    de outros membros e purga imediatamente cópias revogadas/ausentes (R4.2).
+        let mut active_remote_ids: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..100 {
+            let path = match &cursor {
+                Some(c) => format!("/v1/meetings?workspaceId={ws_id}&limit=50&cursor={c}"),
+                None => format!("/v1/meetings?workspaceId={ws_id}&limit=50"),
+            };
+            let (status, text, _) = self.authed_request("GET", &path, None)?;
+            if status == 404 {
+                let _ = storage.purge_revoked_remote_readonly(None, &HashSet::new())?;
+                return Err(SyncError::WorkspaceAccessRevoked);
+            }
+            if !(200..300).contains(&status) {
+                return Err(Self::parse_api_error(status, &text));
+            }
+            let page: MeetingsListApiResponse =
+                serde_json::from_str(&text).map_err(|_| SyncError::InvalidResponse)?;
+            for item in &page.items {
+                active_remote_ids.insert(item.id.clone());
+                if item.owner_id != me.user.id {
+                    let detail_path = format!("/v1/meetings/{}", item.id);
+                    let (d_status, d_text, _) = self.authed_request("GET", &detail_path, None)?;
+                    if d_status == 404 || d_status == 410 {
+                        active_remote_ids.remove(&item.id);
+                        continue;
+                    }
+                    if !(200..300).contains(&d_status) {
+                        continue;
+                    }
+                    if let Ok(remote_detail) =
+                        serde_json::from_str::<RemoteMeetingDetailApiResponse>(&d_text)
+                        && let Some(snap) = convert_remote_detail(remote_detail)
+                    {
+                        storage.upsert_remote_readonly_meeting(&snap)?;
+                        report.pulled_readonly += 1;
+                    }
+                }
+            }
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+
+        let purged = storage.purge_revoked_remote_readonly(Some(ws_id), &active_remote_ids)?;
+        report.purged_revoked += purged.len() as u64;
+        report.pending_remaining = storage.count_sync_queue()?;
+
+        self.logger.info(
+            "sync.completed",
+            &[
+                ("pushed", LogValue::from(report.pushed_meetings)),
+                ("deleted", LogValue::from(report.deleted_remote)),
+                ("pulled_readonly", LogValue::from(report.pulled_readonly)),
+                ("purged_revoked", LogValue::from(report.purged_revoked)),
+                ("purged_deleted", LogValue::from(report.purged_deleted)),
+                ("conflicts", LogValue::from(report.conflicts)),
+                ("pending", LogValue::from(report.pending_remaining)),
+            ],
+        );
+
+        Ok(report)
+    }
+
+    fn push_meeting_detail(
+        &self,
+        storage: &mut Storage,
+        workspace_id: &str,
+        owner_id: &str,
+        detail: &crate::storage::MeetingDetail,
+    ) -> Result<PushOutcome, SyncError> {
+        let m = &detail.meeting;
+        let title = if m.title.trim().is_empty() {
+            "Reunião sem título"
+        } else {
+            m.title.trim()
+        };
+        let mut meeting_body = json!({
+            "workspaceId": workspace_id,
+            "title": title,
+            "type": "general",
+            "visibility": m.visibility.as_str(),
+            "sttProvider": m.stt_provider.as_str(),
+            "status": m.status.as_str(),
+            "failedStage": m.failed_stage.map(|s| s.as_str()),
+            "startedAt": iso8601_utc(m.started_at_ms),
+            "endedAt": m.ended_at_ms.map(iso8601_utc),
+            "durationMs": m.duration_ms,
+            "billableDurationMs": m.billable_duration_ms,
+            "gapCount": m.gap_count,
+            "interrupted": m.interrupted,
+        });
+        if m.sync_revision > 0 {
+            meeting_body["baseRevision"] = json!(m.sync_revision);
+        }
+
+        let (m_status, m_text, _) =
+            self.authed_request("PUT", &format!("/v1/meetings/{}", m.id), Some(&meeting_body))?;
+        if m_status == 410 {
+            return Ok(PushOutcome::DeletedRemote);
+        }
+        if m_status == 409 {
+            return Ok(PushOutcome::Conflict(
+                "Existe uma revisão mais recente no servidor para esta reunião.".into(),
+            ));
+        }
+        if !(200..300).contains(&m_status) {
+            return Err(Self::parse_api_error(m_status, &m_text));
+        }
+        let m_resp: UpsertMeetingApiResponse =
+            serde_json::from_str(&m_text).map_err(|_| SyncError::InvalidResponse)?;
+        let synced_vis =
+            MeetingVisibility::parse(&m_resp.meeting.visibility).unwrap_or(m.visibility);
+        storage.mark_meeting_synced(
+            &m.id,
+            workspace_id,
+            owner_id,
+            synced_vis,
+            m_resp.meeting.sync_revision,
+        )?;
+
+        // Segmentos e lacunas (aditivo/idempotente por ID).
+        if !detail.segments.is_empty() || !detail.gaps.is_empty() {
+            let segs_body = json!({
+                "segments": detail.segments.iter().map(|s| json!({
+                    "id": s.id,
+                    "startMs": s.start_ms,
+                    "endMs": s.end_ms,
+                    "text": s.text,
+                    "source": s.source.as_str(),
+                    "speakerId": s.speaker_id,
+                    "final": s.is_final,
+                })).collect::<Vec<_>>(),
+                "gaps": detail.gaps.iter().map(|g| json!({
+                    "id": g.id,
+                    "kind": g.kind.as_str(),
+                    "source": g.source.as_str(),
+                    "startMs": g.start_ms,
+                    "durationMs": g.duration_ms,
+                    "reason": g.reason,
+                })).collect::<Vec<_>>(),
+            });
+            let (s_status, s_text, _) = self.authed_request(
+                "PUT",
+                &format!("/v1/meetings/{}/segments", m.id),
+                Some(&segs_body),
+            )?;
+            if s_status == 410 {
+                return Ok(PushOutcome::DeletedRemote);
+            }
+            if !(200..300).contains(&s_status) {
+                return Err(Self::parse_api_error(s_status, &s_text));
+            }
+        }
+
+        // Notas manuais (revisão otimista).
+        let note_rev = storage.get_note_sync_revision(&m.id)?;
+        if !detail.notes.is_empty() || note_rev > 0 {
+            let mut notes_body = json!({ "content": detail.notes });
+            if note_rev > 0 {
+                notes_body["baseRevision"] = json!(note_rev);
+            }
+            let (n_status, n_text, _) = self.authed_request(
+                "PUT",
+                &format!("/v1/meetings/{}/notes", m.id),
+                Some(&notes_body),
+            )?;
+            if n_status == 410 {
+                return Ok(PushOutcome::DeletedRemote);
+            }
+            if n_status == 409 {
+                return Ok(PushOutcome::Conflict(
+                    "Existe uma revisão mais recente das anotações no servidor.".into(),
+                ));
+            }
+            if !(200..300).contains(&n_status) {
+                return Err(Self::parse_api_error(n_status, &n_text));
+            }
+            let n_resp: UpsertNoteApiResponse =
+                serde_json::from_str(&n_text).map_err(|_| SyncError::InvalidResponse)?;
+            storage.mark_note_synced(&m.id, n_resp.note.revision)?;
+        }
+
+        // Resumo mais recente (idempotente por summaryVersionId + revisão otimista).
+        if let Some(summary) = &detail.latest_summary {
+            let sum_rev = storage.get_summary_sync_revision(&summary.id)?;
+            let mut sum_body = json!({
+                "summaryVersionId": summary.id,
+                "templateId": summary.template_id,
+                "summary": summary.summary,
+                "decisions": summary.decisions.iter().map(|d| json!({
+                    "id": d.id,
+                    "text": d.text,
+                    "segmentIds": d.segment_ids,
+                    "status": d.status.as_str(),
+                })).collect::<Vec<_>>(),
+                "actionItems": summary.action_items.iter().map(|a| json!({
+                    "id": a.id,
+                    "title": a.title,
+                    "assignee": a.assignee,
+                    "dueDate": a.due_date,
+                    "segmentIds": a.segment_ids,
+                    "status": a.status.as_str(),
+                })).collect::<Vec<_>>(),
+                "openQuestions": summary.open_questions,
+                "topics": summary.topics,
+            });
+            if sum_rev > 0 {
+                sum_body["baseRevision"] = json!(sum_rev);
+            }
+            let (r_status, r_text, _) = self.authed_request(
+                "PUT",
+                &format!("/v1/meetings/{}/summary", m.id),
+                Some(&sum_body),
+            )?;
+            if r_status == 410 {
+                return Ok(PushOutcome::DeletedRemote);
+            }
+            if r_status == 409 {
+                return Ok(PushOutcome::Conflict(
+                    "Existe uma revisão mais recente do resumo no servidor.".into(),
+                ));
+            }
+            if !(200..300).contains(&r_status) {
+                return Err(Self::parse_api_error(r_status, &r_text));
+            }
+            let r_resp: UpsertSummaryApiResponse =
+                serde_json::from_str(&r_text).map_err(|_| SyncError::InvalidResponse)?;
+            storage.mark_summary_synced(&summary.id, r_resp.summary.revision)?;
+        }
+
+        Ok(PushOutcome::Synced)
+    }
+}
+
+enum PushOutcome {
+    Synced,
+    DeletedRemote,
+    Conflict(String),
+}
+
+fn convert_remote_detail(remote: RemoteMeetingDetailApiResponse) -> Option<RemoteMeetingSnapshot> {
+    let m = remote.meeting;
+    let visibility = MeetingVisibility::parse(&m.visibility)?;
+    let stt_provider = SttProvider::parse(&m.stt_provider).unwrap_or(SttProvider::LocalWhisper);
+    let status = MeetingStatus::parse(&m.status)?;
+    let failed_stage = match m.failed_stage.as_deref() {
+        Some(s) => Some(FailureStage::parse(s)?),
+        None => None,
+    };
+    let started_at_ms = parse_iso8601_utc_ms(&m.started_at)?;
+    let ended_at_ms = m.ended_at.as_deref().and_then(parse_iso8601_utc_ms);
+
+    let mut segments = Vec::with_capacity(remote.segments.len());
+    for s in remote.segments {
+        let source = AudioSource::parse(&s.source)?;
+        segments.push(TranscriptSegment {
+            id: s.id,
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            text: s.text,
+            source,
+            is_final: s.final_,
+            speaker_id: s.speaker_id,
+        });
+    }
+
+    let mut gaps = Vec::with_capacity(remote.gaps.len());
+    for g in remote.gaps {
+        let kind = CaptureGapKind::parse(&g.kind)?;
+        let source = AudioSource::parse(&g.source)?;
+        gaps.push(CaptureGap {
+            id: g.id,
+            kind,
+            source,
+            start_ms: g.start_ms,
+            duration_ms: g.duration_ms,
+            reason: g.reason,
+        });
+    }
+
+    let note = remote.note.map(|n| (n.content, n.revision));
+    let latest_summary = remote.latest_summary.map(|s| {
+        let rev = s.revision;
+        let decisions = s
+            .decisions
+            .into_iter()
+            .map(|d| SummaryDecision {
+                id: d.id,
+                text: d.text,
+                segment_ids: d.segment_ids,
+                status: ActionItemStatus::parse(&d.status).unwrap_or(ActionItemStatus::PendingReview),
+            })
+            .collect();
+        let action_items = s
+            .action_items
+            .into_iter()
+            .map(|a| SummaryActionItem {
+                id: a.id,
+                title: a.title,
+                assignee: a.assignee,
+                due_date: a.due_date,
+                segment_ids: a.segment_ids,
+                status: ActionItemStatus::parse(&a.status).unwrap_or(ActionItemStatus::PendingReview),
+            })
+            .collect();
+        (
+            SummaryVersion {
+                id: s.id,
+                meeting_id: s.meeting_id,
+                template_id: s.template_id,
+                summary: s.summary,
+                decisions,
+                action_items,
+                open_questions: s.open_questions,
+                topics: s.topics,
+                created_at: s.created_at,
+            },
+            rev,
+        )
+    });
+
+    Some(RemoteMeetingSnapshot {
+        id: m.id,
+        workspace_id: m.workspace_id,
+        owner_id: m.owner_id,
+        title: m.title,
+        visibility,
+        stt_provider,
+        status,
+        failed_stage,
+        started_at_ms,
+        ended_at_ms,
+        duration_ms: m.duration_ms,
+        billable_duration_ms: m.billable_duration_ms,
+        interrupted: m.interrupted,
+        sync_revision: m.sync_revision,
+        segments,
+        gaps,
+        note,
+        latest_summary,
+    })
+}
