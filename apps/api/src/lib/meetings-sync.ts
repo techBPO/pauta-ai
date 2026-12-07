@@ -1,4 +1,9 @@
-import { MEETING_STATUSES, type MeetingFailureStage, type MeetingStatus } from "@pauta/shared";
+import {
+  MEETING_STATUSES,
+  type MeetingFailureStage,
+  type MeetingStatus,
+  type WorkspaceRole,
+} from "@pauta/shared";
 
 const VALID_STATUSES = new Set<string>(MEETING_STATUSES);
 const VALID_FAILURE_STAGES = new Set<string>([
@@ -86,6 +91,35 @@ export interface SegmentTimingInput {
   endMs: number;
 }
 
+export const PG_INT_MAX = 2_147_483_647;
+
+export type TombstoneOutcome = "not_found" | "forbidden" | "gone";
+
+/**
+ * Decide qual status HTTP retornar quando uma reunião está ausente (podendo ter tombstone):
+ * - Nunca revela `410 gone` a quem não foi o autor da exclusão no workspace alvo ou não é
+ *   mais membro ativo (ex-membro, outro tenant ou terceiro no mesmo workspace -> `404 not_found`).
+ * - Se o próprio autor foi rebaixado para `viewer`, devolve `403 forbidden`.
+ * - Só devolve `410 gone` quando há tombstone + auditoria do próprio autor no workspace alvo +
+ *   membership ativa com papel de escrita (`owner`, `admin`, `member`).
+ */
+export function evaluateTombstoneAccess(params: {
+  hasTombstone: boolean;
+  auditMatchesActorWorkspace: boolean;
+  actorRoleInAuditWorkspace: WorkspaceRole | null;
+}): TombstoneOutcome {
+  if (!params.hasTombstone || !params.auditMatchesActorWorkspace) {
+    return "not_found";
+  }
+  if (params.actorRoleInAuditWorkspace === null) {
+    return "not_found";
+  }
+  if (params.actorRoleInAuditWorkspace === "viewer") {
+    return "forbidden";
+  }
+  return "gone";
+}
+
 export function validateSegmentBatch(
   segments: readonly SegmentTimingInput[],
 ): { ok: true } | { ok: false; reason: string } {
@@ -95,10 +129,10 @@ export function validateSegmentBatch(
     if (!Number.isInteger(seg.startMs) || !Number.isInteger(seg.endMs)) {
       return { ok: false, reason: "Timestamps de segmento devem ser inteiros (INV-02)." };
     }
-    if (seg.startMs < 0 || seg.startMs > seg.endMs) {
+    if (seg.startMs < 0 || seg.endMs > PG_INT_MAX || seg.startMs > seg.endMs) {
       return {
         ok: false,
-        reason: `Segmento ${seg.id}: startMs (${seg.startMs}) deve satisfazer 0 <= startMs <= endMs (${seg.endMs}).`,
+        reason: `Segmento ${seg.id}: startMs (${seg.startMs}) deve satisfazer 0 <= startMs <= endMs <= ${PG_INT_MAX}.`,
       };
     }
     const prevStart = lastStartBySource.get(seg.source);

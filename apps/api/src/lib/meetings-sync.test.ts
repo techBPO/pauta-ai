@@ -1,11 +1,19 @@
-import { MEETING_STATUSES, type MeetingFailureStage, type MeetingStatus } from "@pauta/shared";
+import {
+  MEETING_STATUSES,
+  type MeetingFailureStage,
+  type MeetingStatus,
+  WORKSPACE_ROLES,
+  type WorkspaceRole,
+} from "@pauta/shared";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   decodeMeetingCursor,
   encodeMeetingCursor,
   evaluateOptimisticRevision,
+  evaluateTombstoneAccess,
   isCoherentMeetingStatus,
+  PG_INT_MAX,
   validateSegmentBatch,
 } from "./meetings-sync.ts";
 
@@ -116,5 +124,47 @@ describe("meetings-sync helpers (unit & property tests)", () => {
         { id: "s2", source: "microphone", startMs: 1500, endMs: 3500 },
       ]),
     ).toEqual({ ok: false, reason: expect.stringMatching(/monotônic/i) });
+
+    // Limite PG_INT_MAX (2^31 - 1) evita overflow em colunas Int do PostgreSQL.
+    fc.assert(
+      fc.property(
+        fc.integer({ min: PG_INT_MAX + 1, max: Number.MAX_SAFE_INTEGER }),
+        (overflowMs) => {
+          const res = validateSegmentBatch([
+            { id: "s-over", source: "microphone", startMs: 0, endMs: overflowMs },
+          ]);
+          expect(res.ok).toBe(false);
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
+
+  it("propriedade INV-07/INV-11: evaluateTombstoneAccess nunca revela 410 a quem não é autor ativo com escrita", () => {
+    const roles: Array<WorkspaceRole | null> = [...WORKSPACE_ROLES, null];
+
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom<WorkspaceRole | null>(...roles),
+        (hasTombstone, auditMatchesActorWorkspace, actorRoleInAuditWorkspace) => {
+          const outcome = evaluateTombstoneAccess({
+            hasTombstone,
+            auditMatchesActorWorkspace,
+            actorRoleInAuditWorkspace,
+          });
+
+          if (!hasTombstone || !auditMatchesActorWorkspace || actorRoleInAuditWorkspace === null) {
+            expect(outcome).toBe("not_found");
+          } else if (actorRoleInAuditWorkspace === "viewer") {
+            expect(outcome).toBe("forbidden");
+          } else {
+            expect(outcome).toBe("gone");
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
   });
 });

@@ -659,4 +659,568 @@ describe("@pauta/api (PostgreSQL integration — meetings sync, sharing & deleti
       ).not.toBeNull();
     }
   });
+
+  it("tombstone 410 só para o autor ativo; terceiro do mesmo workspace, outro tenant e ex-membro recebem 404 em todas as rotas", async () => {
+    const alice = await setupUser("tomb-alice@example.com", "Alice");
+    const bob = await setupUser("tomb-bob@example.com", "Bob Admin");
+    const eve = await setupUser("tomb-eve@example.com", "Eve Outsider");
+
+    const ws1 = (
+      await app.inject({
+        method: "POST",
+        url: "/v1/workspaces",
+        headers: { authorization: `Bearer ${alice.accessToken}` },
+        payload: { name: "WS Tomb 1", slug: "ws-tomb-1" },
+      })
+    ).json().workspace.id as string;
+
+    const ws2 = (
+      await app.inject({
+        method: "POST",
+        url: "/v1/workspaces",
+        headers: { authorization: `Bearer ${eve.accessToken}` },
+        payload: { name: "WS Tomb 2", slug: "ws-tomb-2" },
+      })
+    ).json().workspace.id as string;
+
+    // Adiciona Bob como owner/admin em ws1 para poder testar terceiro do mesmo workspace e depois remover Alice.
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/workspaces/${ws1}/members`,
+          headers: { authorization: `Bearer ${alice.accessToken}` },
+          payload: { email: "tomb-bob@example.com", role: "owner" },
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const meetingId = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${meetingId}`,
+          headers: { authorization: `Bearer ${alice.accessToken}` },
+          payload: {
+            workspaceId: ws1,
+            title: "Privada da Alice",
+            visibility: "private",
+            status: "transcribed",
+            startedAt: "2026-12-06T17:00:00.000Z",
+          },
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/meetings/${meetingId}`,
+          headers: { authorization: `Bearer ${alice.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(204);
+
+    const hitAllWriteRoutes = async (token: string, targetWorkspaceId: string) => {
+      const results = await Promise.all([
+        app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${meetingId}`,
+          headers: { authorization: `Bearer ${token}` },
+          payload: {
+            workspaceId: targetWorkspaceId,
+            title: "Retry",
+            status: "transcribed",
+            startedAt: "2026-12-06T17:00:00.000Z",
+          },
+        }),
+        app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${meetingId}/segments`,
+          headers: { authorization: `Bearer ${token}` },
+          payload: {
+            segments: [
+              { id: createLocalId(), startMs: 0, endMs: 500, text: "x", source: "microphone" },
+            ],
+          },
+        }),
+        app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${meetingId}/notes`,
+          headers: { authorization: `Bearer ${token}` },
+          payload: { content: "x" },
+        }),
+        app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${meetingId}/summary`,
+          headers: { authorization: `Bearer ${token}` },
+          payload: {
+            summaryVersionId: createLocalId(),
+            templateId: "general",
+            summary: "x",
+            decisions: [],
+            actionItems: [],
+            openQuestions: [],
+            topics: [],
+          },
+        }),
+        app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${meetingId}/sharing`,
+          headers: { authorization: `Bearer ${token}` },
+          payload: { visibility: "workspace" },
+        }),
+      ]);
+      return results.map((r) => r.statusCode);
+    };
+
+    // Alice (autora da exclusão, ainda membro ativo) recebe 410 em todas as 5 rotas mutadoras.
+    expect(await hitAllWriteRoutes(alice.accessToken, ws1)).toEqual([410, 410, 410, 410, 410]);
+
+    // Bob (owner do MESMO workspace, mas não autor da exclusão privada) recebe 404 em todas (nunca 410 nem recria!).
+    expect(await hitAllWriteRoutes(bob.accessToken, ws1)).toEqual([404, 404, 404, 404, 404]);
+
+    // Eve (owner de OUTRO workspace) recebe 404 em todas (nunca 410 nem recria!).
+    expect(await hitAllWriteRoutes(eve.accessToken, ws2)).toEqual([404, 404, 404, 404, 404]);
+
+    // Remove Alice do ws1: como ex-membro, passa a receber 404 em todas as rotas (nunca 410).
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/workspaces/${ws1}/members/${alice.user.id}`,
+          headers: { authorization: `Bearer ${bob.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(await hitAllWriteRoutes(alice.accessToken, ws1)).toEqual([404, 404, 404, 404, 404]);
+
+    // Tombstone nunca permitiu ressurreição.
+    expect(await db.prisma.meeting.findUnique({ where: { id: meetingId } })).toBeNull();
+  });
+
+  it("matriz RBAC completa (dono rebaixado a viewer, órfãs, ex-membro), colisões/duplicatas, sharing 409, paginação empate e limites Int32", async () => {
+    const owner = await setupUser("mat-owner@example.com", "Owner");
+    const admin = await setupUser("mat-admin@example.com", "Admin");
+    const member = await setupUser("mat-member@example.com", "Member");
+    const peer = await setupUser("mat-peer@example.com", "Peer");
+
+    const workspaceId = (
+      await app.inject({
+        method: "POST",
+        url: "/v1/workspaces",
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        payload: { name: "WS Matrix", slug: "ws-matrix" },
+      })
+    ).json().workspace.id as string;
+
+    for (const [email, role] of [
+      ["mat-admin@example.com", "admin"],
+      ["mat-member@example.com", "member"],
+      ["mat-peer@example.com", "member"],
+    ] as const) {
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: `/v1/workspaces/${workspaceId}/members`,
+            headers: { authorization: `Bearer ${owner.accessToken}` },
+            payload: { email, role },
+          })
+        ).statusCode,
+      ).toBe(201);
+    }
+
+    // 1. Dono rebaixado a viewer: lê (200), falha escrita/sharing (403), mas ainda pode excluir (204).
+    const mDemoted = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mDemoted}`,
+          headers: { authorization: `Bearer ${member.accessToken}` },
+          payload: {
+            workspaceId,
+            title: "Minha reunião",
+            status: "transcribed",
+            startedAt: "2026-12-06T18:00:00.000Z",
+          },
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    expect(
+      (
+        await app.inject({
+          method: "PATCH",
+          url: `/v1/workspaces/${workspaceId}/members/${member.user.id}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: { role: "viewer" },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: `/v1/meetings/${mDemoted}`,
+          headers: { authorization: `Bearer ${member.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mDemoted}/notes`,
+          headers: { authorization: `Bearer ${member.accessToken}` },
+          payload: { content: "edit" },
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mDemoted}/sharing`,
+          headers: { authorization: `Bearer ${member.accessToken}` },
+          payload: { visibility: "workspace", baseRevision: 1 },
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/meetings/${mDemoted}`,
+          headers: { authorization: `Bearer ${member.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(204);
+
+    // Restaura member para criar reuniões órfãs (workspace e shared apenas com peer).
+    expect(
+      (
+        await app.inject({
+          method: "PATCH",
+          url: `/v1/workspaces/${workspaceId}/members/${member.user.id}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: { role: "member" },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const mOrphanWs = createLocalId();
+    const mOrphanSharedPeerOnly = createLocalId();
+    await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mOrphanWs}`,
+      headers: { authorization: `Bearer ${member.accessToken}` },
+      payload: {
+        workspaceId,
+        title: "Órfã workspace",
+        visibility: "workspace",
+        status: "transcribed",
+        startedAt: "2026-12-06T18:10:00.000Z",
+      },
+    });
+    await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mOrphanSharedPeerOnly}`,
+      headers: { authorization: `Bearer ${member.accessToken}` },
+      payload: {
+        workspaceId,
+        title: "Órfã shared peer",
+        visibility: "private",
+        status: "transcribed",
+        startedAt: "2026-12-06T18:11:00.000Z",
+      },
+    });
+    const shareRes = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mOrphanSharedPeerOnly}/sharing`,
+      headers: { authorization: `Bearer ${member.accessToken}` },
+      payload: { visibility: "shared", sharedWithUserIds: [peer.user.id], baseRevision: 1 },
+    });
+    expect(shareRes.statusCode).toBe(200);
+    // Sharing com baseRevision obsoleto -> 409 stale_revision.
+    const staleShare = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mOrphanSharedPeerOnly}/sharing`,
+      headers: { authorization: `Bearer ${member.accessToken}` },
+      payload: { visibility: "workspace", baseRevision: 1 },
+    });
+    expect(staleShare.statusCode).toBe(409);
+    expect(staleShare.json().error.code).toBe("stale_revision");
+
+    // Remove member: mOrphanWs e mOrphanSharedPeerOnly continuam existindo como órfãs.
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/workspaces/${workspaceId}/members/${member.user.id}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(204);
+
+    // Ex-membro recebe 404 em todas as rotas.
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: `/v1/meetings?workspaceId=${workspaceId}`,
+          headers: { authorization: `Bearer ${member.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(404);
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/meetings/${mOrphanWs}`,
+          headers: { authorization: `Bearer ${member.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(404);
+
+    // Admin recebe 403 para excluir órfã workspace (lê, mas não pode excluir); owner pode (204).
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/meetings/${mOrphanWs}`,
+          headers: { authorization: `Bearer ${admin.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/meetings/${mOrphanWs}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(204);
+
+    // Owner NÃO está em sharedWithUserIds da órfã shared -> precedência 404 (INV-07)!
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/v1/meetings/${mOrphanSharedPeerOnly}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(404);
+
+    // 2. Duplicatas no mesmo lote (400), divergência no mesmo ID (409), colisão entre reuniões (409 sem revelar "outra reunião") e overflow Int32 (400).
+    const mA = createLocalId();
+    const mB = createLocalId();
+    const equalTime = "2026-12-06T19:00:00.000Z";
+    for (const id of [mA, mB]) {
+      expect(
+        (
+          await app.inject({
+            method: "PUT",
+            url: `/v1/meetings/${id}`,
+            headers: { authorization: `Bearer ${owner.accessToken}` },
+            payload: {
+              workspaceId,
+              title: `Reunião ${id}`,
+              status: "transcribed",
+              startedAt: equalTime,
+            },
+          })
+        ).statusCode,
+      ).toBe(201);
+    }
+
+    // Overflow PG Int32 rejeitado com 400 (nunca 500).
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mA}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            workspaceId,
+            title: "Overflow",
+            status: "transcribed",
+            startedAt: equalTime,
+            durationMs: 2_147_483_648,
+            baseRevision: 1,
+          },
+        })
+      ).statusCode,
+    ).toBe(400);
+
+    // Duplicata dentro do mesmo lote -> 400.
+    const dupId = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mA}/segments`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            segments: [
+              { id: dupId, startMs: 0, endMs: 500, text: "v1", source: "microphone" },
+              { id: dupId, startMs: 0, endMs: 500, text: "v2", source: "microphone" },
+            ],
+          },
+        })
+      ).statusCode,
+    ).toBe(400);
+
+    // Persiste segmento em mA, depois diverge conteúdo no mesmo ID (409) e tenta usar mesmo ID em mB (409 genérico).
+    const segA = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mA}/segments`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            segments: [{ id: segA, startMs: 0, endMs: 1000, text: "original", source: "system" }],
+          },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const divergentRes = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mA}/segments`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+      payload: {
+        segments: [{ id: segA, startMs: 0, endMs: 1000, text: "adulterado", source: "system" }],
+      },
+    });
+    expect(divergentRes.statusCode).toBe(409);
+
+    const foreignCollisionRes = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mB}/segments`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+      payload: {
+        segments: [{ id: segA, startMs: 0, endMs: 1000, text: "original", source: "system" }],
+      },
+    });
+    expect(foreignCollisionRes.statusCode).toBe(409);
+    // Mesma mensagem genérica, sem confirmar existência em outra reunião.
+    expect(foreignCollisionRes.json().error.message).toBe(divergentRes.json().error.message);
+    expect(foreignCollisionRes.json().error.message).not.toMatch(/outra reuni/i);
+
+    // 3. Paginação determinística em empate de startedAt (limit=1, limit=50, limit=51 -> 400).
+    const tiePage1 = await app.inject({
+      method: "GET",
+      url: `/v1/meetings?workspaceId=${workspaceId}&limit=1`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+    });
+    expect(tiePage1.statusCode).toBe(200);
+    expect(tiePage1.json().items).toHaveLength(1);
+    const firstId = tiePage1.json().items[0].id as string;
+    const tiePage2 = await app.inject({
+      method: "GET",
+      url: `/v1/meetings?workspaceId=${workspaceId}&limit=1&cursor=${encodeURIComponent(tiePage1.json().nextCursor as string)}`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+    });
+    expect(tiePage2.statusCode).toBe(200);
+    expect(tiePage2.json().items).toHaveLength(1);
+    const secondId = tiePage2.json().items[0].id as string;
+    expect(firstId > secondId).toBe(true);
+    expect(new Set([firstId, secondId])).toEqual(new Set([mA, mB]));
+
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: `/v1/meetings?workspaceId=${workspaceId}&limit=50`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: `/v1/meetings?workspaceId=${workspaceId}&limit=51`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+        })
+      ).statusCode,
+    ).toBe(400);
+  });
+
+  it("sem deadlock (40P01) na corrida concorrente entre remoção de membro, compartilhamento e exclusão de reunião", async () => {
+    const owner = await setupUser("lock-owner@example.com", "Lock Owner");
+    const workspaceId = (
+      await app.inject({
+        method: "POST",
+        url: "/v1/workspaces",
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        payload: { name: "WS Locks", slug: "ws-locks" },
+      })
+    ).json().workspace.id as string;
+
+    for (let i = 0; i < 5; i++) {
+      const target = await setupUser(`lock-member-${i}@example.com`, `Member ${i}`);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: `/v1/workspaces/${workspaceId}/members`,
+            headers: { authorization: `Bearer ${owner.accessToken}` },
+            payload: { email: `lock-member-${i}@example.com`, role: "member" },
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      const meetingId = createLocalId();
+      expect(
+        (
+          await app.inject({
+            method: "PUT",
+            url: `/v1/meetings/${meetingId}`,
+            headers: { authorization: `Bearer ${target.accessToken}` },
+            payload: {
+              workspaceId,
+              title: `Lock Race ${i}`,
+              visibility: "private",
+              status: "transcribed",
+              startedAt: "2026-12-06T20:00:00.000Z",
+            },
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      // Dispara remoção de membro + sharing + delete da reunião simultaneamente.
+      const [removeRes, shareRes, deleteRes] = await Promise.all([
+        app.inject({
+          method: "DELETE",
+          url: `/v1/workspaces/${workspaceId}/members/${target.user.id}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+        }),
+        app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${meetingId}/sharing`,
+          headers: { authorization: `Bearer ${target.accessToken}` },
+          payload: { visibility: "shared", sharedWithUserIds: [owner.user.id], baseRevision: 1 },
+        }),
+        app.inject({
+          method: "DELETE",
+          url: `/v1/meetings/${meetingId}`,
+          headers: { authorization: `Bearer ${target.accessToken}` },
+        }),
+      ]);
+
+      // Nenhuma chamada pode falhar com 500 (ex: deadlock 40P01 ou P2025).
+      expect(removeRes.statusCode).toBe(204);
+      expect([200, 404, 410]).toContain(shareRes.statusCode);
+      expect([204, 404]).toContain(deleteRes.statusCode);
+    }
+  });
 });

@@ -468,7 +468,25 @@ export function registerWorkspaceRoutes(
       // 1. Remove membership do usuário no workspace.
       await tx.membership.delete({ where: { id: targetMembership.id } });
 
-      // 2. Revoga imediatamente todos os MeetingShare do usuário neste workspace (INV-07).
+      // 2. Adquire advisory locks em ordem determinística (id ASC) para todas as reuniões
+      // impactadas (do membro removido ou compartilhadas com ele) ANTES de mutar
+      // meeting_shares/meetings, mantendo hierarquia estrita de locks sem deadlock.
+      const impactedMeetings = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT DISTINCT m."id"
+        FROM "meetings" m
+        LEFT JOIN "meeting_shares" ms
+          ON ms."meeting_id" = m."id" AND ms."user_id" = ${targetUserId}::uuid
+        WHERE m."workspace_id" = ${workspaceId}::uuid
+          AND (m."owner_id" = ${targetUserId}::uuid OR ms."id" IS NOT NULL)
+        ORDER BY m."id" ASC
+      `;
+      const lockedMeetingIds = new Set<string>();
+      for (const row of impactedMeetings) {
+        await acquireMeetingAdvisoryLock(tx, row.id);
+        lockedMeetingIds.add(row.id);
+      }
+
+      // 3. Revoga imediatamente todos os MeetingShare do usuário neste workspace (INV-07).
       await tx.meetingShare.deleteMany({
         where: {
           userId: targetUserId,
@@ -476,7 +494,7 @@ export function registerWorkspaceRoutes(
         },
       });
 
-      // 3. Purga em cascata (com tombstone sob advisory lock) qualquer reunião do workspace
+      // 4. Purga em cascata (com tombstone sob advisory lock) qualquer reunião do workspace
       // que ficou sem nenhum leitor autorizado: private sem dono ativo, ou shared órfã sem
       // destinatários restantes (inclusive quando sai o último destinatário).
       const zeroReaderMeetings = await tx.$queryRaw<Array<{ id: string }>>`
@@ -502,13 +520,18 @@ export function registerWorkspaceRoutes(
       `;
 
       for (const row of zeroReaderMeetings) {
-        await acquireMeetingAdvisoryLock(tx, row.id);
-        await tx.meeting.delete({ where: { id: row.id } });
-        await tx.deletedMeetingTombstone.upsert({
-          where: { meetingId: row.id },
-          update: {},
-          create: { meetingId: row.id },
-        });
+        if (!lockedMeetingIds.has(row.id)) {
+          await acquireMeetingAdvisoryLock(tx, row.id);
+          lockedMeetingIds.add(row.id);
+        }
+        const deleted = await tx.meeting.deleteMany({ where: { id: row.id } });
+        if (deleted.count > 0) {
+          await tx.deletedMeetingTombstone.upsert({
+            where: { meetingId: row.id },
+            update: {},
+            create: { meetingId: row.id },
+          });
+        }
       }
 
       await tx.auditLog.create({

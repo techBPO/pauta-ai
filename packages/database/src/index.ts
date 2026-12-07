@@ -86,13 +86,17 @@ export async function acquireMeetingAdvisoryLock(
 /**
  * Adquire lock exclusivo na linha do workspace dentro da transação para serializar
  * alterações de membros e garantir proteção concorrente ao último `owner` (INV-16).
+ *
+ * Usa `FOR NO KEY UPDATE` (mutuamente exclusivo entre si, porém compatível com
+ * `FOR KEY SHARE` adquirido por FKs em `meetings`/`audit_logs`), eliminando
+ * inversão de locks (deadlock 40P01) com mutações concorrentes sob `acquireMeetingAdvisoryLock`.
  */
 export async function acquireWorkspaceRowLock(
   tx: TransactionClient,
   workspaceId: string,
 ): Promise<boolean> {
   const rows = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId}::uuid FOR UPDATE
+    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId}::uuid FOR NO KEY UPDATE
   `;
   return rows.length > 0;
 }

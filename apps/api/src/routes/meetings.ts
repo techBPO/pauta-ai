@@ -25,7 +25,9 @@ import {
   decodeMeetingCursor,
   encodeMeetingCursor,
   evaluateOptimisticRevision,
+  evaluateTombstoneAccess,
   isCoherentMeetingStatus,
+  PG_INT_MAX,
   validateSegmentBatch,
 } from "../lib/meetings-sync.ts";
 import { type createRequireAuth, isValidUuid } from "../plugins/auth.ts";
@@ -51,11 +53,11 @@ const upsertMeetingBodySchema = z.object({
     .default(null),
   startedAt: z.string().datetime(),
   endedAt: z.string().datetime().nullable().default(null),
-  durationMs: z.number().int().min(0).default(0),
-  billableDurationMs: z.number().int().min(0).default(0),
-  gapCount: z.number().int().min(0).default(0),
+  durationMs: z.number().int().min(0).max(PG_INT_MAX).default(0),
+  billableDurationMs: z.number().int().min(0).max(PG_INT_MAX).default(0),
+  gapCount: z.number().int().min(0).max(PG_INT_MAX).default(0),
   interrupted: z.boolean().default(false),
-  baseRevision: z.number().int().min(1).optional(),
+  baseRevision: z.number().int().min(1).max(PG_INT_MAX).optional(),
 });
 
 const syncSegmentsBodySchema = z.object({
@@ -63,8 +65,8 @@ const syncSegmentsBodySchema = z.object({
     .array(
       z.object({
         id: z.string().min(1).max(128),
-        startMs: z.number().int().min(0),
-        endMs: z.number().int().min(0),
+        startMs: z.number().int().min(0).max(PG_INT_MAX),
+        endMs: z.number().int().min(0).max(PG_INT_MAX),
         text: z.string().max(50_000),
         source: z.enum(["microphone", "system"]),
         speakerId: z.string().max(128).nullable().optional(),
@@ -85,8 +87,8 @@ const syncSegmentsBodySchema = z.object({
           "network_drop",
         ]),
         source: z.enum(["microphone", "system"]),
-        startMs: z.number().int().min(0),
-        durationMs: z.number().int().min(0),
+        startMs: z.number().int().min(0).max(PG_INT_MAX),
+        durationMs: z.number().int().min(0).max(PG_INT_MAX),
         reason: z.string().max(500),
       }),
     )
@@ -96,7 +98,7 @@ const syncSegmentsBodySchema = z.object({
 
 const upsertNotesBodySchema = z.object({
   content: z.string().max(500_000),
-  baseRevision: z.number().int().min(1).optional(),
+  baseRevision: z.number().int().min(1).max(PG_INT_MAX).optional(),
 });
 
 const reviewStatusSchema = z.enum(["pending_review", "confirmed", "dismissed"]);
@@ -129,13 +131,13 @@ const upsertSummaryBodySchema = z.object({
     .max(500),
   openQuestions: z.array(z.string().max(2_000)).max(200),
   topics: z.array(z.string().max(200)).max(200),
-  baseRevision: z.number().int().min(1).optional(),
+  baseRevision: z.number().int().min(1).max(PG_INT_MAX).optional(),
 });
 
 const updateSharingBodySchema = z.object({
   visibility: z.enum(MEETING_VISIBILITIES),
   sharedWithUserIds: z.array(z.string().uuid()).max(200).optional(),
-  baseRevision: z.number().int().min(1).optional(),
+  baseRevision: z.number().int().min(1).max(PG_INT_MAX).optional(),
 });
 
 function isValidMeetingId(value: string): boolean {
@@ -191,12 +193,93 @@ function sortedStringArraysEqual(a: readonly string[], b: readonly string[]): bo
   return sa.every((val, idx) => val === sb[idx]);
 }
 
+type MissingMeetingError = {
+  kind: "error";
+  status: 403 | 404 | 410;
+  code: "forbidden" | "not_found" | "meeting_deleted";
+  message: string;
+  details?: Record<string, unknown>;
+};
+
+/**
+ * Resolve o status HTTP quando `meetingId` não existe mais (e pode possuir tombstone).
+ *
+ * `DeletedMeetingTombstone` guarda apenas `(meetingId, deletedAt)` (INV-11). Para nunca
+ * vazar a existência de IDs excluídos a outros workspaces, ex-membros ou terceiros do mesmo
+ * workspace (precedência 404 / INV-07), só devolve `410 meeting_deleted` quando o próprio
+ * autor da exclusão (`AuditLog` `meeting.deleted`) continua sendo membro ativo não-`viewer`
+ * do workspace original (e, no upsert, do `expectedWorkspaceId`). Nos demais casos devolve `404`
+ * (ou `403` se o autor foi rebaixado a `viewer`), sem jamais ressuscitar o registro.
+ */
+async function resolveMissingMeetingError(
+  tx: TransactionClient | PrismaClient,
+  meetingId: string,
+  actorUserId: string,
+  expectedWorkspaceId?: string,
+): Promise<MissingMeetingError> {
+  const tombstone = await tx.deletedMeetingTombstone.findUnique({
+    where: { meetingId },
+    select: { meetingId: true },
+  });
+
+  const deletionAudit = tombstone
+    ? await tx.auditLog.findFirst({
+        where: {
+          resourceType: "meeting",
+          resourceId: meetingId,
+          action: "meeting.deleted",
+          actorId: actorUserId,
+          ...(expectedWorkspaceId ? { workspaceId: expectedWorkspaceId } : {}),
+        },
+        select: { workspaceId: true },
+      })
+    : null;
+
+  const membership = deletionAudit
+    ? await tx.membership.findUnique({
+        where: {
+          workspaceId_userId: { workspaceId: deletionAudit.workspaceId, userId: actorUserId },
+        },
+        select: { role: true },
+      })
+    : null;
+
+  const outcome = evaluateTombstoneAccess({
+    hasTombstone: tombstone !== null,
+    auditMatchesActorWorkspace: deletionAudit !== null,
+    actorRoleInAuditWorkspace: membership?.role ?? null,
+  });
+
+  if (outcome === "forbidden") {
+    return {
+      kind: "error",
+      status: 403,
+      code: "forbidden",
+      message: "Sem permissão para editar esta reunião.",
+    };
+  }
+  if (outcome === "gone") {
+    return {
+      kind: "error",
+      status: 410,
+      code: "meeting_deleted",
+      message: "Esta reunião já foi excluída permanentemente e não pode ser recriada.",
+    };
+  }
+  return {
+    kind: "error",
+    status: 404,
+    code: "not_found",
+    message: "Reunião não encontrada.",
+  };
+}
+
 async function loadMeetingAccess(
   tx: TransactionClient | PrismaClient,
   meetingId: string,
   actorUserId: string,
 ): Promise<
-  | { kind: "missing"; tombstoned: boolean }
+  | { kind: "missing"; error: MissingMeetingError }
   | {
       kind: "found";
       meeting: {
@@ -224,11 +307,8 @@ async function loadMeetingAccess(
   });
 
   if (!meeting) {
-    const tombstone = await tx.deletedMeetingTombstone.findUnique({
-      where: { meetingId },
-      select: { meetingId: true },
-    });
-    return { kind: "missing", tombstoned: tombstone !== null };
+    const error = await resolveMissingMeetingError(tx, meetingId, actorUserId);
+    return { kind: "missing", error };
   }
 
   const [actorMembership, ownerMembership] = await Promise.all([
@@ -458,12 +538,7 @@ export function registerMeetingRoutes(
           select: { meetingId: true },
         });
         if (tombstone) {
-          return {
-            kind: "error" as const,
-            status: 410,
-            code: "meeting_deleted",
-            message: "Esta reunião já foi excluída permanentemente e não pode ser recriada.",
-          };
+          return resolveMissingMeetingError(tx, meetingId, auth.userId, body.workspaceId);
         }
 
         if (body.baseRevision !== undefined) {
@@ -778,24 +853,22 @@ export function registerMeetingRoutes(
       return reply.code(400).send(createApiError("validation_error", timingCheck.reason));
     }
 
+    const segIds = parsed.data.segments.map((s) => s.id);
+    const gapIds = parsed.data.gaps.map((g) => g.id);
+    if (new Set(segIds).size !== segIds.length || new Set(gapIds).size !== gapIds.length) {
+      return reply
+        .code(400)
+        .send(
+          createApiError("validation_error", "IDs duplicados no lote de segmentos ou lacunas."),
+        );
+    }
+
     const outcome = await prisma.$transaction(async (tx) => {
       await acquireMeetingAdvisoryLock(tx, meetingId);
 
       const access = await loadMeetingAccess(tx, meetingId, auth.userId);
       if (access.kind === "missing") {
-        return access.tombstoned
-          ? {
-              kind: "error" as const,
-              status: 410,
-              code: "meeting_deleted",
-              message: "Reunião já excluída.",
-            }
-          : {
-              kind: "error" as const,
-              status: 404,
-              code: "not_found",
-              message: "Reunião não encontrada.",
-            };
+        return access.error;
       }
 
       const decision = authorizeMeetingWrite(access.actor, access.target);
@@ -811,42 +884,69 @@ export function registerMeetingRoutes(
         };
       }
 
-      // Impede colisão silenciosa de IDs pertencentes a outra reunião.
-      const segIds = parsed.data.segments.map((s) => s.id);
+      // Verifica colisões (outra reunião) e divergências (mesma reunião, payload diferente)
+      // devolvendo resposta uniforme sem confirmar existência em outra reunião.
+      const existingSegmentIds = new Set<string>();
       if (segIds.length > 0) {
-        const foreignSeg = await tx.transcriptSegment.findFirst({
-          where: { id: { in: segIds }, meetingId: { not: meetingId } },
-          select: { id: true },
+        const existingSegs = await tx.transcriptSegment.findMany({
+          where: { id: { in: segIds } },
         });
-        if (foreignSeg) {
-          return {
-            kind: "error" as const,
-            status: 409,
-            code: "conflict",
-            message: "ID de segmento já pertence a outra reunião.",
-          };
+        const existingById = new Map(existingSegs.map((s) => [s.id, s]));
+        for (const incoming of parsed.data.segments) {
+          const prev = existingById.get(incoming.id);
+          if (!prev) continue;
+          const sameContent =
+            prev.meetingId === meetingId &&
+            prev.startMs === incoming.startMs &&
+            prev.endMs === incoming.endMs &&
+            prev.text === incoming.text &&
+            prev.source === incoming.source &&
+            prev.speakerId === (incoming.speakerId ?? null) &&
+            prev.final === incoming.final;
+          if (!sameContent) {
+            return {
+              kind: "error" as const,
+              status: 409,
+              code: "conflict",
+              message: "Conflito de identificador no lote.",
+            };
+          }
+          existingSegmentIds.add(incoming.id);
         }
       }
 
-      const gapIds = parsed.data.gaps.map((g) => g.id);
+      const existingGapIds = new Set<string>();
       if (gapIds.length > 0) {
-        const foreignGap = await tx.captureGap.findFirst({
-          where: { id: { in: gapIds }, meetingId: { not: meetingId } },
-          select: { id: true },
+        const existingGaps = await tx.captureGap.findMany({
+          where: { id: { in: gapIds } },
         });
-        if (foreignGap) {
-          return {
-            kind: "error" as const,
-            status: 409,
-            code: "conflict",
-            message: "ID de lacuna já pertence a outra reunião.",
-          };
+        const existingById = new Map(existingGaps.map((g) => [g.id, g]));
+        for (const incoming of parsed.data.gaps) {
+          const prev = existingById.get(incoming.id);
+          if (!prev) continue;
+          const sameContent =
+            prev.meetingId === meetingId &&
+            prev.kind === incoming.kind &&
+            prev.source === incoming.source &&
+            prev.startMs === incoming.startMs &&
+            prev.durationMs === incoming.durationMs &&
+            prev.reason === incoming.reason;
+          if (!sameContent) {
+            return {
+              kind: "error" as const,
+              status: 409,
+              code: "conflict",
+              message: "Conflito de identificador no lote.",
+            };
+          }
+          existingGapIds.add(incoming.id);
         }
       }
 
-      if (parsed.data.segments.length > 0) {
+      const newSegments = parsed.data.segments.filter((s) => !existingSegmentIds.has(s.id));
+      if (newSegments.length > 0) {
         await tx.transcriptSegment.createMany({
-          data: parsed.data.segments.map((s) => ({
+          data: newSegments.map((s) => ({
             id: s.id,
             meetingId,
             startMs: s.startMs,
@@ -860,9 +960,10 @@ export function registerMeetingRoutes(
         });
       }
 
-      if (parsed.data.gaps.length > 0) {
+      const newGaps = parsed.data.gaps.filter((g) => !existingGapIds.has(g.id));
+      if (newGaps.length > 0) {
         await tx.captureGap.createMany({
-          data: parsed.data.gaps.map((g) => ({
+          data: newGaps.map((g) => ({
             id: g.id,
             meetingId,
             kind: g.kind,
@@ -913,19 +1014,7 @@ export function registerMeetingRoutes(
 
       const access = await loadMeetingAccess(tx, meetingId, auth.userId);
       if (access.kind === "missing") {
-        return access.tombstoned
-          ? {
-              kind: "error" as const,
-              status: 410,
-              code: "meeting_deleted",
-              message: "Reunião já excluída.",
-            }
-          : {
-              kind: "error" as const,
-              status: 404,
-              code: "not_found",
-              message: "Reunião não encontrada.",
-            };
+        return access.error;
       }
 
       const decision = authorizeMeetingWrite(access.actor, access.target);
@@ -1038,19 +1127,7 @@ export function registerMeetingRoutes(
 
       const access = await loadMeetingAccess(tx, meetingId, auth.userId);
       if (access.kind === "missing") {
-        return access.tombstoned
-          ? {
-              kind: "error" as const,
-              status: 410,
-              code: "meeting_deleted",
-              message: "Reunião já excluída.",
-            }
-          : {
-              kind: "error" as const,
-              status: 404,
-              code: "not_found",
-              message: "Reunião não encontrada.",
-            };
+        return access.error;
       }
 
       const decision = authorizeMeetingWrite(access.actor, access.target);
@@ -1113,7 +1190,7 @@ export function registerMeetingRoutes(
           kind: "error" as const,
           status: 409,
           code: "conflict",
-          message: "summaryVersionId já pertence a outra reunião.",
+          message: "Conflito de identificador no resumo.",
         };
       }
 
@@ -1134,7 +1211,7 @@ export function registerMeetingRoutes(
             kind: "error" as const,
             status: 409,
             code: "conflict",
-            message: "ID de decisão já pertence a outra versão ou reunião.",
+            message: "Conflito de identificador no resumo.",
           };
         }
       }
@@ -1155,7 +1232,7 @@ export function registerMeetingRoutes(
             kind: "error" as const,
             status: 409,
             code: "conflict",
-            message: "ID de tarefa já pertence a outra versão ou reunião.",
+            message: "Conflito de identificador no resumo.",
           };
         }
       }
@@ -1353,19 +1430,7 @@ export function registerMeetingRoutes(
 
       const access = await loadMeetingAccess(tx, meetingId, auth.userId);
       if (access.kind === "missing") {
-        return access.tombstoned
-          ? {
-              kind: "error" as const,
-              status: 410,
-              code: "meeting_deleted",
-              message: "Reunião já excluída.",
-            }
-          : {
-              kind: "error" as const,
-              status: 404,
-              code: "not_found",
-              message: "Reunião não encontrada.",
-            };
+        return access.error;
       }
 
       const decision = authorizeMeetingShare(access.actor, access.target);
