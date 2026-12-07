@@ -52,7 +52,7 @@ function walkSourceFiles(dir: string): string[] {
 }
 
 function isReducedMotionNoPreferenceMediaAtRule(prelude: string): boolean {
-  const match = /^@media\b([\s\S]+)$/i.exec(prelude.trim());
+  const match = /^@media(?=\s|\()([\s\S]+)$/i.exec(prelude.trim());
   if (!match) return false;
   const queryList = match[1]?.trim() ?? "";
   if (!queryList) return false;
@@ -209,6 +209,11 @@ describe("design system executável (tokens WCAG, reduced-motion, fontes offline
     expect(
       findUnprotectedAnimations(
         "@media (prefers-reduced-motion: no-preference), (min-width: 1px) { .foo { animation: spin 1s; } }",
+      ),
+    ).toEqual(["animation: spin 1s"]);
+    expect(
+      findUnprotectedAnimations(
+        "@media-print (prefers-reduced-motion: no-preference) { .foo { animation: spin 1s; } }",
       ),
     ).toEqual(["animation: spin 1s"]);
 
