@@ -1,0 +1,21 @@
+{
+  "name": "@pauta/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "vitest run src/routes/api.integration.test.ts"
+  },
+  "dependencies": {
+    "@pauta/database": "workspace:*",
+    "@pauta/shared": "workspace:*",
+    "fastify": "^5.12.8",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "fast-check": "^4.1.1"
+  }
+}

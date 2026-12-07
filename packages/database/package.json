@@ -10,8 +10,8 @@
     }
   },
   "scripts": {
-    "build": "prisma generate",
-    "typecheck": "prisma generate && tsc --noEmit",
+    "build": "node scripts/ensure-prisma-client.mjs",
+    "typecheck": "node scripts/ensure-prisma-client.mjs && tsc --noEmit",
     "test": "vitest run src/database.test.ts",
     "db:migrate:test": "node scripts/migrate-test.mjs",
     "test:integration": "vitest run src/database.integration.test.ts"
