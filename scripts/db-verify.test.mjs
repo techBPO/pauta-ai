@@ -45,13 +45,36 @@ describe("parseDisposablePostgresTarget", () => {
     );
   });
 
-  it("rejeita hosts remotos para impedir migrations em banco real (AGENTS.md)", () => {
+  it("rejeita hosts remotos e overrides de query/multi-host para impedir migrations em banco real (AGENTS.md)", () => {
     expect(() =>
       parseDisposablePostgresTarget("postgresql://user:pass@prod.db.example.com:5432/pauta"),
     ).toThrow(/descartável/i);
     expect(() =>
       parseDisposablePostgresTarget("postgresql://user:pass@10.0.0.5:5432/pauta"),
     ).toThrow(/descartável/i);
+    expect(() =>
+      parseDisposablePostgresTarget(
+        "postgresql://pauta:dev@127.0.0.1:5432/pauta_test?host=db.prod.example.com",
+      ),
+    ).toThrow(/query|parâmetro/i);
+    expect(() =>
+      parseDisposablePostgresTarget(
+        "postgresql://pauta:dev@127.0.0.1:5432/pauta_test?HOSTADDR=10.0.0.9",
+      ),
+    ).toThrow(/query|parâmetro/i);
+    expect(() =>
+      parseDisposablePostgresTarget(
+        "postgresql://pauta:dev@127.0.0.1:5432/pauta_test?service=prod",
+      ),
+    ).toThrow(/query|parâmetro/i);
+    expect(() =>
+      parseDisposablePostgresTarget("postgresql://pauta:dev@127.0.0.1:5432/pauta_test?port=6432"),
+    ).toThrow(/query|parâmetro/i);
+    expect(() =>
+      parseDisposablePostgresTarget(
+        "postgresql://pauta:dev@127.0.0.1:5432,prod.example.com:5432/pauta_test",
+      ),
+    ).toThrow(/inválida|multi-host|descartável/i);
   });
 });
 
@@ -104,6 +127,59 @@ describe("planDatabaseVerifySteps", () => {
 
     expect(plan.mode).toBe("fail");
     expect(plan.reason).toMatch(/PAUTA_REQUIRE_DB_TESTS=1/);
+  });
+
+  it("falha explicitamente quando DATABASE_URL aponta para host remoto mesmo antes de existir pacote de banco", () => {
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: false,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: false,
+      hasDatabaseIntegrationScript: false,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:secret@db.production.internal:5432/pauta",
+      requireDbTests: false,
+    });
+
+    expect(plan.mode).toBe("fail");
+    expect(plan.reason).toMatch(/descartável/i);
+  });
+
+  it("falha quando PAUTA_REQUIRE_DB_TESTS=1 e packages/database ou apps/api existem sem scripts de integração", () => {
+    const missingDbIntegration = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: false,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_test",
+      requireDbTests: true,
+    });
+    expect(missingDbIntegration.mode).toBe("fail");
+    expect(missingDbIntegration.reason).toMatch(/test:integration/);
+
+    const missingMigrate = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: false,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_test",
+      requireDbTests: true,
+    });
+    expect(missingMigrate.mode).toBe("fail");
+    expect(missingMigrate.reason).toMatch(/db:migrate:test/);
+
+    const missingApiIntegration = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: true,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_test",
+      requireDbTests: true,
+    });
+    expect(missingApiIntegration.mode).toBe("fail");
+    expect(missingApiIntegration.reason).toMatch(/@pauta\/api|apps\/api/);
   });
 
   it("falha explicitamente quando DATABASE_URL aponta para host remoto não descartável", () => {

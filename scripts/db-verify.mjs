@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 
 const DISPOSABLE_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "postgres", "pauta-postgres"]);
+// Parâmetros de query do libpq/Prisma que podem sobrescrever o destino da conexão.
+const FORBIDDEN_QUERY_PARAMS = new Set(["host", "hostaddr", "port", "service"]);
 
 /**
  * Valida que DATABASE_URL aponta para um PostgreSQL descartável (loopback ou serviço local).
@@ -19,6 +21,21 @@ export function parseDisposablePostgresTarget(rawUrl) {
     throw new Error(
       `DATABASE_URL inválida: protocolo "${parsed.protocol}" não é PostgreSQL (use postgres:// ou postgresql://).`,
     );
+  }
+
+  const authorityMatch = /^[^:]+:\/\/([^/?#]*)/.exec(rawUrl);
+  if (authorityMatch?.[1]?.includes(",")) {
+    throw new Error(
+      "DATABASE_URL inválida: autoridade multi-host não é permitida em ambiente de verificação descartável.",
+    );
+  }
+
+  for (const key of parsed.searchParams.keys()) {
+    if (FORBIDDEN_QUERY_PARAMS.has(key.toLowerCase())) {
+      throw new Error(
+        `DATABASE_URL recusada: parâmetro de query "${key}" não é permitido porque pode redirecionar a conexão para fora do host descartável.`,
+      );
+    }
   }
 
   const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
@@ -63,12 +80,28 @@ export function planDatabaseVerifySteps({
   const trimmedUrl = typeof databaseUrl === "string" ? databaseUrl.trim() : "";
   const hasAnyDbPackage = hasDatabasePackage || hasApiApp;
 
+  // Valida DATABASE_URL imediatamente sempre que estiver definida — mesmo antes de
+  // existirem pacotes de banco — para que nenhum teste rode apontando para banco real.
+  let target = null;
+  if (trimmedUrl) {
+    try {
+      target = parseDisposablePostgresTarget(trimmedUrl);
+    } catch (err) {
+      return {
+        mode: "fail",
+        reason: err instanceof Error ? err.message : String(err),
+        target: null,
+        steps: [],
+      };
+    }
+  }
+
   if (!hasAnyDbPackage && !requireDbTests) {
     return {
       mode: "none",
       reason:
         "Nenhum pacote com testes de integração PostgreSQL encontrado ainda (entra na Fatia 1).",
-      target: null,
+      target,
       steps: [],
     };
   }
@@ -93,16 +126,34 @@ export function planDatabaseVerifySteps({
     };
   }
 
-  let target;
-  try {
-    target = parseDisposablePostgresTarget(trimmedUrl);
-  } catch (err) {
-    return {
-      mode: "fail",
-      reason: err instanceof Error ? err.message : String(err),
-      target: null,
-      steps: [],
-    };
+  if (requireDbTests) {
+    if (hasDatabasePackage && !hasDatabaseMigrateScript) {
+      return {
+        mode: "fail",
+        reason:
+          "PAUTA_REQUIRE_DB_TESTS=1 exige o script db:migrate:test em packages/database/package.json.",
+        target: null,
+        steps: [],
+      };
+    }
+    if (hasDatabasePackage && !hasDatabaseIntegrationScript) {
+      return {
+        mode: "fail",
+        reason:
+          "PAUTA_REQUIRE_DB_TESTS=1 exige o script test:integration em packages/database/package.json.",
+        target: null,
+        steps: [],
+      };
+    }
+    if (hasApiApp && !hasApiIntegrationScript) {
+      return {
+        mode: "fail",
+        reason:
+          "PAUTA_REQUIRE_DB_TESTS=1 exige o script test:integration em apps/api/package.json.",
+        target: null,
+        steps: [],
+      };
+    }
   }
 
   const steps = [];

@@ -54,11 +54,8 @@ function readRootWorkspaceMembers() {
     .map((pkg) => pkg.manifest_path);
 }
 
-runPnpm("Biome (lint e formatação)", ["exec", "biome", "check", "."]);
-runPnpm("Typecheck (Turborepo)", ["exec", "turbo", "run", "typecheck"]);
-runPnpm("Vitest (raiz)", ["exec", "vitest", "run"]);
-runPnpm("Testes TS (Turborepo)", ["exec", "turbo", "run", "test"]);
-
+// Preflight obrigatório ANTES de qualquer teste: rejeita DATABASE_URL inválida ou
+// apontando para banco não descartável (AGENTS.md) e impede skip silencioso no CI.
 const databasePkgPath = resolve(rootDir, "packages", "database", "package.json");
 const apiPkgPath = resolve(rootDir, "apps", "api", "package.json");
 const databaseScripts = readPackageScripts(databasePkgPath);
@@ -77,9 +74,16 @@ const dbPlan = planDatabaseVerifySteps({
 });
 
 if (dbPlan.mode === "fail") {
-  console.error(`\n[verify] Integração PostgreSQL falhou: ${dbPlan.reason}`);
+  console.error(`\n[verify] Preflight PostgreSQL falhou: ${dbPlan.reason}`);
   process.exit(1);
-} else if (dbPlan.mode === "none" || dbPlan.mode === "skip") {
+}
+
+runPnpm("Biome (lint e formatação)", ["exec", "biome", "check", "."]);
+runPnpm("Typecheck (Turborepo)", ["exec", "turbo", "run", "typecheck"]);
+runPnpm("Vitest (raiz)", ["exec", "vitest", "run"]);
+runPnpm("Testes TS (Turborepo)", ["exec", "turbo", "run", "test"]);
+
+if (dbPlan.mode === "none" || dbPlan.mode === "skip") {
   console.log(`\n==> [verify] PostgreSQL: ${dbPlan.reason}`);
 } else {
   const { host, port, database } = dbPlan.target;
