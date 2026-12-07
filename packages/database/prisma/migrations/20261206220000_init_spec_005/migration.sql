@@ -12,7 +12,7 @@ CREATE TYPE "MeetingVisibility" AS ENUM ('private', 'shared', 'workspace');
 
 -- CreateTable
 CREATE TABLE "users" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "email" TEXT NOT NULL,
     "name" TEXT NOT NULL,
     "password_hash" TEXT NOT NULL,
@@ -24,12 +24,12 @@ CREATE TABLE "users" (
 
 -- CreateTable
 CREATE TABLE "auth_sessions" (
-    "id" TEXT NOT NULL,
-    "user_id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "user_id" UUID NOT NULL,
     "refresh_token_hash" TEXT NOT NULL,
-    "family_id" TEXT NOT NULL,
+    "family_id" UUID NOT NULL,
     "rotated_at" TIMESTAMP(3),
-    "replaced_by_session_id" TEXT,
+    "replaced_by_session_id" UUID,
     "expires_at" TIMESTAMP(3) NOT NULL,
     "revoked_at" TIMESTAMP(3),
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -40,7 +40,7 @@ CREATE TABLE "auth_sessions" (
 
 -- CreateTable
 CREATE TABLE "workspaces" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "name" TEXT NOT NULL,
     "slug" TEXT NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -51,9 +51,9 @@ CREATE TABLE "workspaces" (
 
 -- CreateTable
 CREATE TABLE "memberships" (
-    "id" TEXT NOT NULL,
-    "workspace_id" TEXT NOT NULL,
-    "user_id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "workspace_id" UUID NOT NULL,
+    "user_id" UUID NOT NULL,
     "role" "WorkspaceRole" NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -63,8 +63,8 @@ CREATE TABLE "memberships" (
 -- CreateTable
 CREATE TABLE "meetings" (
     "id" TEXT NOT NULL,
-    "workspace_id" TEXT NOT NULL,
-    "owner_id" TEXT NOT NULL,
+    "workspace_id" UUID NOT NULL,
+    "owner_id" UUID NOT NULL,
     "title" TEXT NOT NULL,
     "type" "MeetingType" NOT NULL DEFAULT 'general',
     "visibility" "MeetingVisibility" NOT NULL DEFAULT 'private',
@@ -86,10 +86,10 @@ CREATE TABLE "meetings" (
 
 -- CreateTable
 CREATE TABLE "meeting_shares" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "meeting_id" TEXT NOT NULL,
-    "user_id" TEXT NOT NULL,
-    "granted_by_id" TEXT NOT NULL,
+    "user_id" UUID NOT NULL,
+    "granted_by_id" UUID NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "meeting_shares_pkey" PRIMARY KEY ("id")
@@ -132,7 +132,7 @@ CREATE TABLE "capture_gaps" (
 
 -- CreateTable
 CREATE TABLE "notes" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "meeting_id" TEXT NOT NULL,
     "content" TEXT NOT NULL DEFAULT '',
     "revision" INTEGER NOT NULL DEFAULT 1,
@@ -184,9 +184,9 @@ CREATE TABLE "action_items" (
 
 -- CreateTable
 CREATE TABLE "audit_logs" (
-    "id" TEXT NOT NULL,
-    "workspace_id" TEXT NOT NULL,
-    "actor_id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "workspace_id" UUID NOT NULL,
+    "actor_id" UUID NOT NULL,
     "action" TEXT NOT NULL,
     "resource_type" TEXT NOT NULL,
     "resource_id" TEXT NOT NULL,
@@ -241,16 +241,19 @@ CREATE UNIQUE INDEX "notes_meeting_id_key" ON "notes"("meeting_id");
 CREATE INDEX "summary_versions_meeting_id_created_at_idx" ON "summary_versions"("meeting_id", "created_at" DESC);
 
 -- CreateIndex
+CREATE UNIQUE INDEX "summary_versions_id_meeting_id_key" ON "summary_versions"("id", "meeting_id");
+
+-- CreateIndex
 CREATE INDEX "decisions_meeting_id_idx" ON "decisions"("meeting_id");
 
 -- CreateIndex
-CREATE INDEX "decisions_summary_version_id_idx" ON "decisions"("summary_version_id");
+CREATE INDEX "decisions_summary_version_id_meeting_id_idx" ON "decisions"("summary_version_id", "meeting_id");
 
 -- CreateIndex
 CREATE INDEX "action_items_meeting_id_idx" ON "action_items"("meeting_id");
 
 -- CreateIndex
-CREATE INDEX "action_items_summary_version_id_idx" ON "action_items"("summary_version_id");
+CREATE INDEX "action_items_summary_version_id_meeting_id_idx" ON "action_items"("summary_version_id", "meeting_id");
 
 -- CreateIndex
 CREATE INDEX "audit_logs_workspace_id_created_at_idx" ON "audit_logs"("workspace_id", "created_at" DESC);
@@ -292,13 +295,13 @@ ALTER TABLE "notes" ADD CONSTRAINT "notes_meeting_id_fkey" FOREIGN KEY ("meeting
 ALTER TABLE "summary_versions" ADD CONSTRAINT "summary_versions_meeting_id_fkey" FOREIGN KEY ("meeting_id") REFERENCES "meetings"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "decisions" ADD CONSTRAINT "decisions_summary_version_id_fkey" FOREIGN KEY ("summary_version_id") REFERENCES "summary_versions"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "decisions" ADD CONSTRAINT "decisions_summary_version_id_meeting_id_fkey" FOREIGN KEY ("summary_version_id", "meeting_id") REFERENCES "summary_versions"("id", "meeting_id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "decisions" ADD CONSTRAINT "decisions_meeting_id_fkey" FOREIGN KEY ("meeting_id") REFERENCES "meetings"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "action_items" ADD CONSTRAINT "action_items_summary_version_id_fkey" FOREIGN KEY ("summary_version_id") REFERENCES "summary_versions"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "action_items" ADD CONSTRAINT "action_items_summary_version_id_meeting_id_fkey" FOREIGN KEY ("summary_version_id", "meeting_id") REFERENCES "summary_versions"("id", "meeting_id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "action_items" ADD CONSTRAINT "action_items_meeting_id_fkey" FOREIGN KEY ("meeting_id") REFERENCES "meetings"("id") ON DELETE CASCADE ON UPDATE CASCADE;
@@ -319,8 +322,12 @@ ALTER TABLE "meetings"
   CHECK ("status" IN ('draft', 'recording', 'paused', 'finalizing', 'transcribed', 'processing', 'ready', 'failed'));
 
 ALTER TABLE "meetings"
-  ADD CONSTRAINT "meetings_failed_stage_check"
-  CHECK ("failed_stage" IS NULL OR "failed_stage" IN ('capture', 'transcription', 'finalization', 'persistence', 'ai_processing'));
+  ADD CONSTRAINT "meetings_status_failed_stage_coherence_check"
+  CHECK (
+    ("status" = 'failed' AND "failed_stage" IN ('capture', 'transcription', 'finalization', 'persistence', 'ai_processing'))
+    OR
+    ("status" <> 'failed' AND "failed_stage" IS NULL)
+  );
 
 ALTER TABLE "meetings"
   ADD CONSTRAINT "meetings_durations_revision_check"

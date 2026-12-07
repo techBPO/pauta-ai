@@ -5,9 +5,11 @@ import {
   authorizeMeetingRead,
   authorizeMeetingShare,
   authorizeMeetingWrite,
+  authorizeWorkspaceCreateMeeting,
   authorizeWorkspaceMemberMutation,
   canCreateMeetingInWorkspace,
   canDeleteMeeting,
+  canManageWorkspaceMembers,
   canReadMeeting,
   canShareMeeting,
   canWriteMeeting,
@@ -35,40 +37,59 @@ const meetingArb: fc.Arbitrary<MeetingAuthzTarget> = fc.record({
   sharedWithUserIds: fc.uniqueArray(userIdArb, { maxLength: 4 }),
 });
 
+/**
+ * Oráculo independente da matriz de autorização da Spec 005 (R1.2), usado para
+ * verificar casos positivos e negativos de forma exaustiva contra a implementação.
+ */
+function expectedMeetingAuthzFromSpec(actor: WorkspaceActor, meeting: MeetingAuthzTarget) {
+  const inWorkspace = actor.role !== null && actor.workspaceId === meeting.workspaceId;
+  const isOwner = actor.userId === meeting.ownerId;
+  const isRecipient = meeting.sharedWithUserIds.includes(actor.userId);
+
+  const canRead =
+    inWorkspace &&
+    (isOwner ||
+      meeting.visibility === "workspace" ||
+      (meeting.visibility === "shared" && isRecipient));
+  const canWrite = inWorkspace && isOwner && actor.role !== "viewer";
+  const canShare = canWrite;
+  const canDelete =
+    canRead &&
+    (isOwner ||
+      (actor.role === "owner" && !meeting.ownerIsActiveMember && meeting.visibility !== "private"));
+
+  return { canRead, canWrite, canShare, canDelete };
+}
+
 describe("authz (INV-07 — RBAC, tenant e visibilidade)", () => {
-  it("propriedade INV-07: não-membro ou outro workspace sempre recebe 404 em todas as operações de reunião", () => {
+  it("propriedade INV-07: matriz completa de leitura/escrita/compartilhamento/exclusão bate com a Spec 005 R1.2 (casos positivos e negativos)", () => {
     fc.assert(
       fc.property(actorArb, meetingArb, (actor, meeting) => {
-        const isSameActiveMember = actor.role !== null && actor.workspaceId === meeting.workspaceId;
-        if (isSameActiveMember) return;
+        const expected = expectedMeetingAuthzFromSpec(actor, meeting);
 
-        expect(canReadMeeting(actor, meeting)).toBe(false);
-        expect(canWriteMeeting(actor, meeting)).toBe(false);
-        expect(canShareMeeting(actor, meeting)).toBe(false);
-        expect(canDeleteMeeting(actor, meeting)).toBe(false);
+        expect(canReadMeeting(actor, meeting)).toBe(expected.canRead);
+        expect(canWriteMeeting(actor, meeting)).toBe(expected.canWrite);
+        expect(canShareMeeting(actor, meeting)).toBe(expected.canShare);
+        expect(canDeleteMeeting(actor, meeting)).toBe(expected.canDelete);
 
-        expect(authorizeMeetingRead(actor, meeting)).toEqual({
-          allowed: false,
-          status: 404,
-          code: "not_found",
-        });
-        expect(authorizeMeetingWrite(actor, meeting)).toEqual({
-          allowed: false,
-          status: 404,
-          code: "not_found",
-        });
-        expect(authorizeMeetingShare(actor, meeting)).toEqual({
-          allowed: false,
-          status: 404,
-          code: "not_found",
-        });
-        expect(authorizeMeetingDelete(actor, meeting)).toEqual({
-          allowed: false,
-          status: 404,
-          code: "not_found",
-        });
+        expect(authorizeMeetingRead(actor, meeting)).toEqual(
+          expected.canRead ? { allowed: true } : { allowed: false, status: 404, code: "not_found" },
+        );
+
+        const expectedDecision = (allowed: boolean) =>
+          !expected.canRead
+            ? { allowed: false, status: 404, code: "not_found" }
+            : allowed
+              ? { allowed: true }
+              : { allowed: false, status: 403, code: "forbidden" };
+
+        expect(authorizeMeetingWrite(actor, meeting)).toEqual(expectedDecision(expected.canWrite));
+        expect(authorizeMeetingShare(actor, meeting)).toEqual(expectedDecision(expected.canShare));
+        expect(authorizeMeetingDelete(actor, meeting)).toEqual(
+          expectedDecision(expected.canDelete),
+        );
       }),
-      { numRuns: 300 },
+      { numRuns: 500 },
     );
   });
 
@@ -91,11 +112,16 @@ describe("authz (INV-07 — RBAC, tenant e visibilidade)", () => {
             sharedWithUserIds,
           };
 
-          expect(canReadMeeting(actor, meeting)).toBe(false);
-          expect(canWriteMeeting(actor, meeting)).toBe(false);
-          expect(canShareMeeting(actor, meeting)).toBe(false);
-          expect(canDeleteMeeting(actor, meeting)).toBe(false);
-          expect(authorizeMeetingRead(actor, meeting).allowed).toBe(false);
+          expect(authorizeMeetingRead(actor, meeting)).toEqual({
+            allowed: false,
+            status: 404,
+            code: "not_found",
+          });
+          expect(authorizeMeetingWrite(actor, meeting)).toEqual({
+            allowed: false,
+            status: 404,
+            code: "not_found",
+          });
           expect(authorizeMeetingDelete(actor, meeting)).toEqual({
             allowed: false,
             status: 404,
@@ -107,44 +133,44 @@ describe("authz (INV-07 — RBAC, tenant e visibilidade)", () => {
     );
   });
 
-  it("propriedade: toda permissão de mutação/exclusão implica leitura (precedência 404 sem exceção)", () => {
-    fc.assert(
-      fc.property(actorArb, meetingArb, (actor, meeting) => {
-        const readable = canReadMeeting(actor, meeting);
-        if (canWriteMeeting(actor, meeting)) expect(readable).toBe(true);
-        if (canShareMeeting(actor, meeting)) expect(readable).toBe(true);
-        if (canDeleteMeeting(actor, meeting)) expect(readable).toBe(true);
+  it("casos explícitos positivos e negativos: leitura workspace/shared, bloqueio 403 para não-dono leitor, viewer e reunião órfã", () => {
+    const memberReader: WorkspaceActor = { userId: "u-2", workspaceId: "ws-a", role: "member" };
+    const sharedMeeting: MeetingAuthzTarget = {
+      workspaceId: "ws-a",
+      ownerId: "u-1",
+      ownerIsActiveMember: true,
+      visibility: "shared",
+      sharedWithUserIds: ["u-2"],
+    };
+    const workspaceMeeting: MeetingAuthzTarget = {
+      workspaceId: "ws-a",
+      ownerId: "u-1",
+      ownerIsActiveMember: true,
+      visibility: "workspace",
+      sharedWithUserIds: [],
+    };
 
-        if (!readable) {
-          expect(authorizeMeetingWrite(actor, meeting)).toEqual({
-            allowed: false,
-            status: 404,
-            code: "not_found",
-          });
-          expect(authorizeMeetingShare(actor, meeting)).toEqual({
-            allowed: false,
-            status: 404,
-            code: "not_found",
-          });
-          expect(authorizeMeetingDelete(actor, meeting)).toEqual({
-            allowed: false,
-            status: 404,
-            code: "not_found",
-          });
-        } else {
-          const writeDecision = authorizeMeetingWrite(actor, meeting);
-          if (!writeDecision.allowed) expect(writeDecision.status).toBe(403);
-          const shareDecision = authorizeMeetingShare(actor, meeting);
-          if (!shareDecision.allowed) expect(shareDecision.status).toBe(403);
-          const deleteDecision = authorizeMeetingDelete(actor, meeting);
-          if (!deleteDecision.allowed) expect(deleteDecision.status).toBe(403);
-        }
-      }),
-      { numRuns: 300 },
-    );
-  });
+    // Não-dono autorizado lê reuniões shared e workspace, mas recebe 403 ao tentar escrever/compartilhar/excluir
+    for (const meeting of [sharedMeeting, workspaceMeeting]) {
+      expect(authorizeMeetingRead(memberReader, meeting)).toEqual({ allowed: true });
+      expect(authorizeMeetingWrite(memberReader, meeting)).toEqual({
+        allowed: false,
+        status: 403,
+        code: "forbidden",
+      });
+      expect(authorizeMeetingShare(memberReader, meeting)).toEqual({
+        allowed: false,
+        status: 403,
+        code: "forbidden",
+      });
+      expect(authorizeMeetingDelete(memberReader, meeting)).toEqual({
+        allowed: false,
+        status: 403,
+        code: "forbidden",
+      });
+    }
 
-  it("regras de viewer, dono rebaixado e exclusão de reunião órfã pelo owner", () => {
+    // Dono rebaixado a viewer mantém leitura e exclusão da própria reunião, mas recebe 403 em escrita/compartilhamento
     const viewerOwner: WorkspaceActor = { userId: "u-1", workspaceId: "ws-a", role: "viewer" };
     const ownPrivate: MeetingAuthzTarget = {
       workspaceId: "ws-a",
@@ -153,7 +179,6 @@ describe("authz (INV-07 — RBAC, tenant e visibilidade)", () => {
       visibility: "private",
       sharedWithUserIds: [],
     };
-    expect(canCreateMeetingInWorkspace(viewerOwner, "ws-a")).toBe(false);
     expect(authorizeMeetingRead(viewerOwner, ownPrivate)).toEqual({ allowed: true });
     expect(authorizeMeetingWrite(viewerOwner, ownPrivate)).toEqual({
       allowed: false,
@@ -165,10 +190,9 @@ describe("authz (INV-07 — RBAC, tenant e visibilidade)", () => {
       status: 403,
       code: "forbidden",
     });
-    // Dono rebaixado a viewer mantém o direito de excluir a própria reunião
     expect(authorizeMeetingDelete(viewerOwner, ownPrivate)).toEqual({ allowed: true });
 
-    // Owner do workspace pode excluir reunião órfã workspace, ou shared onde ele é leitor
+    // Owner do workspace exclui reunião órfã apenas quando também a lê (sem exceção à precedência 404)
     const wsOwner: WorkspaceActor = { userId: "u-2", workspaceId: "ws-a", role: "owner" };
     const orphanWorkspace: MeetingAuthzTarget = {
       workspaceId: "ws-a",
@@ -200,45 +224,46 @@ describe("authz (INV-07 — RBAC, tenant e visibilidade)", () => {
     expect(authorizeMeetingDelete(wsOwner, orphanSharedRecipient)).toEqual({ allowed: true });
   });
 
-  it("gestão de membros: apenas owner promove/altera/remove owner; não-membro recebe 404 e member/viewer recebem 403", () => {
-    const owner: WorkspaceActor = { userId: "u-1", workspaceId: "ws-a", role: "owner" };
-    const admin: WorkspaceActor = { userId: "u-2", workspaceId: "ws-a", role: "admin" };
-    const member: WorkspaceActor = { userId: "u-3", workspaceId: "ws-a", role: "member" };
-    const outsider: WorkspaceActor = { userId: "u-4", workspaceId: "ws-b", role: "owner" };
+  it("propriedade: criação de reunião no workspace e gestão de membros cobrem todos os papéis com precedência 404/403", () => {
+    fc.assert(
+      fc.property(
+        actorArb,
+        workspaceIdArb,
+        roleOrNullArb,
+        roleOrNullArb,
+        (actor, targetWorkspaceId, targetCurrentRole, nextRole) => {
+          const isActiveMember = actor.role !== null && actor.workspaceId === targetWorkspaceId;
 
-    expect(authorizeWorkspaceMemberMutation(outsider, "ws-a", "member", "viewer")).toEqual({
-      allowed: false,
-      status: 404,
-      code: "not_found",
-    });
-    expect(authorizeWorkspaceMemberMutation(member, "ws-a", "viewer", "member")).toEqual({
-      allowed: false,
-      status: 403,
-      code: "forbidden",
-    });
-    expect(authorizeWorkspaceMemberMutation(admin, "ws-a", "member", "viewer")).toEqual({
-      allowed: true,
-    });
-    expect(authorizeWorkspaceMemberMutation(admin, "ws-a", "member", "owner")).toEqual({
-      allowed: false,
-      status: 403,
-      code: "forbidden",
-    });
-    expect(authorizeWorkspaceMemberMutation(admin, "ws-a", "owner", "admin")).toEqual({
-      allowed: false,
-      status: 403,
-      code: "forbidden",
-    });
-    expect(authorizeWorkspaceMemberMutation(admin, "ws-a", "owner", null)).toEqual({
-      allowed: false,
-      status: 403,
-      code: "forbidden",
-    });
-    expect(authorizeWorkspaceMemberMutation(owner, "ws-a", "member", "owner")).toEqual({
-      allowed: true,
-    });
-    expect(authorizeWorkspaceMemberMutation(owner, "ws-a", "owner", "admin")).toEqual({
-      allowed: true,
-    });
+          // Criação de reunião: owner/admin/member -> permitido; viewer -> 403; fora -> 404
+          const expectedCreate = isActiveMember && actor.role !== "viewer";
+          expect(canCreateMeetingInWorkspace(actor, targetWorkspaceId)).toBe(expectedCreate);
+          expect(authorizeWorkspaceCreateMeeting(actor, targetWorkspaceId)).toEqual(
+            !isActiveMember
+              ? { allowed: false, status: 404, code: "not_found" }
+              : expectedCreate
+                ? { allowed: true }
+                : { allowed: false, status: 403, code: "forbidden" },
+          );
+
+          // Gestão de membros: owner gerencia qualquer papel; admin gerencia apenas não-owners; member/viewer -> 403; fora -> 404
+          const touchesOwner = targetCurrentRole === "owner" || nextRole === "owner";
+          const expectedManage =
+            isActiveMember && (actor.role === "owner" || (actor.role === "admin" && !touchesOwner));
+          expect(
+            canManageWorkspaceMembers(actor, targetWorkspaceId, targetCurrentRole, nextRole),
+          ).toBe(expectedManage);
+          expect(
+            authorizeWorkspaceMemberMutation(actor, targetWorkspaceId, targetCurrentRole, nextRole),
+          ).toEqual(
+            !isActiveMember
+              ? { allowed: false, status: 404, code: "not_found" }
+              : expectedManage
+                ? { allowed: true }
+                : { allowed: false, status: 403, code: "forbidden" },
+          );
+        },
+      ),
+      { numRuns: 300 },
+    );
   });
 });

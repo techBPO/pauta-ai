@@ -3,23 +3,22 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   acquireMeetingAdvisoryLock,
   acquireWorkspaceRowLock,
+  assertDisposableDatabaseUrl,
   createDatabaseClient,
   type DatabaseHandle,
   normalizeEmail,
 } from "./index.ts";
 
 const databaseUrl = process.env.DATABASE_URL?.trim();
-if (!databaseUrl) {
-  throw new Error(
-    "DATABASE_URL precisa estar definida para executar src/database.integration.test.ts.",
-  );
-}
+// Garante que mesmo invocando `test:integration` diretamente fora de `pnpm verify`,
+// o TRUNCATE CASCADE nunca rode em banco remoto/real (AGENTS.md).
+assertDisposableDatabaseUrl(databaseUrl, "DATABASE_URL");
 
 describe("@pauta/database (PostgreSQL integration)", () => {
   let db: DatabaseHandle;
 
   beforeAll(() => {
-    db = createDatabaseClient(databaseUrl);
+    db = createDatabaseClient(databaseUrl ?? "");
   });
 
   beforeEach(async () => {
@@ -127,7 +126,6 @@ describe("@pauta/database (PostgreSQL integration)", () => {
             decisions: {
               create: {
                 id: decisionId,
-                meetingId,
                 text: "Seguir com Prisma 7",
                 segmentIdsJson: [segId],
                 status: "confirmed",
@@ -136,7 +134,6 @@ describe("@pauta/database (PostgreSQL integration)", () => {
             actionItems: {
               create: {
                 id: actionItemId,
-                meetingId,
                 title: "Publicar PR",
                 assignee: null,
                 dueDate: null,
@@ -172,7 +169,7 @@ describe("@pauta/database (PostgreSQL integration)", () => {
     expect(Object.keys(tombstone ?? {}).sort()).toEqual(["deletedAt", "meetingId"]);
   });
 
-  it("impõe unicidade case-insensitive de e-mail, constraints CHECK (INV-02/INV-06) e lock de workspace", async () => {
+  it("impõe FK composta (summary_version_id, meeting_id), coerência status/failed_stage (INV-06), INV-02 e UUID nativo", async () => {
     const user = await db.prisma.user.create({
       data: {
         email: "dev@example.com",
@@ -181,12 +178,25 @@ describe("@pauta/database (PostgreSQL integration)", () => {
       },
     });
 
+    // Unicidade case-insensitive de e-mail
     await expect(
       db.prisma.user.create({
         data: {
           email: "DEV@EXAMPLE.COM",
           name: "Duplicate",
           passwordHash: "scrypt:salt:hash",
+        },
+      }),
+    ).rejects.toThrow();
+
+    // Tipo nativo UUID rejeita familyId inválido
+    await expect(
+      db.prisma.authSession.create({
+        data: {
+          userId: user.id,
+          refreshTokenHash: "sha256-hash",
+          familyId: "not-a-uuid",
+          expiresAt: new Date(Date.now() + 60_000),
         },
       }),
     ).rejects.toThrow();
@@ -205,38 +215,124 @@ describe("@pauta/database (PostgreSQL integration)", () => {
     );
     expect(missingLock).toBe(false);
 
-    // Status inválido bloqueado por CHECK constraint (INV-06)
+    // INV-06: status inválido, failed sem failedStage e status não-failed com failedStage são rejeitados
     await expect(
       db.prisma.meeting.create({
         data: {
           id: createLocalId(),
           workspaceId: workspace.id,
           ownerId: user.id,
-          title: "Inválida",
+          title: "Status inválido",
           status: "invalid_status",
           startedAt: new Date(),
         },
       }),
     ).rejects.toThrow();
 
-    // Segmento com startMs > endMs bloqueado por CHECK constraint (INV-02)
-    const validMeetingId = createLocalId();
-    await db.prisma.meeting.create({
+    await expect(
+      db.prisma.meeting.create({
+        data: {
+          id: createLocalId(),
+          workspaceId: workspace.id,
+          ownerId: user.id,
+          title: "Falha sem etapa",
+          status: "failed",
+          failedStage: null,
+          startedAt: new Date(),
+        },
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      db.prisma.meeting.create({
+        data: {
+          id: createLocalId(),
+          workspaceId: workspace.id,
+          ownerId: user.id,
+          title: "Transcrita com etapa de falha",
+          status: "transcribed",
+          failedStage: "capture",
+          startedAt: new Date(),
+        },
+      }),
+    ).rejects.toThrow();
+
+    // Combinação coerente de falha é aceita
+    const failedMeeting = await db.prisma.meeting.create({
       data: {
-        id: validMeetingId,
+        id: createLocalId(),
         workspaceId: workspace.id,
         ownerId: user.id,
-        title: "Válida",
+        title: "Falha coerente",
+        status: "failed",
+        failedStage: "ai_processing",
+        startedAt: new Date(),
+      },
+    });
+    expect(failedMeeting.failedStage).toBe("ai_processing");
+
+    // FK composta impede Decision/ActionItem cruzar summaryVersion de A com meetingId de B
+    const meetingA = await db.prisma.meeting.create({
+      data: {
+        id: createLocalId(),
+        workspaceId: workspace.id,
+        ownerId: user.id,
+        title: "Reunião A",
+        status: "ready",
+        startedAt: new Date(),
+      },
+    });
+    const meetingB = await db.prisma.meeting.create({
+      data: {
+        id: createLocalId(),
+        workspaceId: workspace.id,
+        ownerId: user.id,
+        title: "Reunião B",
         status: "transcribed",
         startedAt: new Date(),
       },
     });
+    const summaryA = await db.prisma.summaryVersion.create({
+      data: {
+        id: createLocalId(),
+        meetingId: meetingA.id,
+        templateId: "technical",
+        summary: "Resumo de A",
+        openQuestionsJson: [],
+        topicsJson: [],
+      },
+    });
 
+    await expect(
+      db.prisma.decision.create({
+        data: {
+          id: createLocalId(),
+          summaryVersionId: summaryA.id,
+          meetingId: meetingB.id,
+          text: "Decisão cruzada inválida",
+          segmentIdsJson: [],
+        },
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      db.prisma.actionItem.create({
+        data: {
+          id: createLocalId(),
+          summaryVersionId: summaryA.id,
+          meetingId: meetingB.id,
+          title: "Tarefa cruzada inválida",
+          segmentIdsJson: [],
+        },
+      }),
+    ).rejects.toThrow();
+
+    // INV-02: segmento com startMs > endMs rejeitado por CHECK constraint
     await expect(
       db.prisma.transcriptSegment.create({
         data: {
           id: createLocalId(),
-          meetingId: validMeetingId,
+          meetingId: meetingA.id,
           startMs: 5_000,
           endMs: 2_000,
           text: "Timestamps invertidos",

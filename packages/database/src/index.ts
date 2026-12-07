@@ -22,6 +22,10 @@ export type {
   WorkspaceRole,
 } from "../dist/generated/prisma/client.ts";
 export { Prisma, PrismaClient } from "../dist/generated/prisma/client.ts";
+export {
+  assertDisposableDatabaseUrl,
+  type DisposableDatabaseTarget,
+} from "./disposable.ts";
 
 export interface DatabaseHandle {
   prisma: PrismaClient;
@@ -88,7 +92,7 @@ export async function acquireWorkspaceRowLock(
   workspaceId: string,
 ): Promise<boolean> {
   const rows = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId} FOR UPDATE
+    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId}::uuid FOR UPDATE
   `;
   return rows.length > 0;
 }

@@ -28,7 +28,7 @@ enum MeetingVisibility {
 }
 
 model User {
-  id            String         @id @default(uuid())
+  id            String         @id @default(uuid()) @db.Uuid
   email         String         @unique
   name          String
   passwordHash  String         @map("password_hash")
@@ -45,12 +45,12 @@ model User {
 }
 
 model AuthSession {
-  id                  String    @id @default(uuid())
-  userId              String    @map("user_id")
+  id                  String    @id @default(uuid()) @db.Uuid
+  userId              String    @map("user_id") @db.Uuid
   refreshTokenHash    String    @unique @map("refresh_token_hash")
-  familyId            String    @map("family_id")
+  familyId            String    @map("family_id") @db.Uuid
   rotatedAt           DateTime? @map("rotated_at")
-  replacedBySessionId String?   @map("replaced_by_session_id")
+  replacedBySessionId String?   @map("replaced_by_session_id") @db.Uuid
   expiresAt           DateTime  @map("expires_at")
   revokedAt           DateTime? @map("revoked_at")
   createdAt           DateTime  @default(now()) @map("created_at")
@@ -63,7 +63,7 @@ model AuthSession {
 }
 
 model Workspace {
-  id          String       @id @default(uuid())
+  id          String       @id @default(uuid()) @db.Uuid
   name        String
   slug        String       @unique
   createdAt   DateTime     @default(now()) @map("created_at")
@@ -76,9 +76,9 @@ model Workspace {
 }
 
 model Membership {
-  id          String        @id @default(uuid())
-  workspaceId String        @map("workspace_id")
-  userId      String        @map("user_id")
+  id          String        @id @default(uuid()) @db.Uuid
+  workspaceId String        @map("workspace_id") @db.Uuid
+  userId      String        @map("user_id") @db.Uuid
   role        WorkspaceRole
   createdAt   DateTime      @default(now()) @map("created_at")
   workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
@@ -91,8 +91,8 @@ model Membership {
 
 model Meeting {
   id                 String              @id
-  workspaceId        String              @map("workspace_id")
-  ownerId            String              @map("owner_id")
+  workspaceId        String              @map("workspace_id") @db.Uuid
+  ownerId            String              @map("owner_id") @db.Uuid
   title              String
   type               MeetingType         @default(general)
   visibility         MeetingVisibility   @default(private)
@@ -124,10 +124,10 @@ model Meeting {
 }
 
 model MeetingShare {
-  id          String   @id @default(uuid())
+  id          String   @id @default(uuid()) @db.Uuid
   meetingId   String   @map("meeting_id")
-  userId      String   @map("user_id")
-  grantedById String   @map("granted_by_id")
+  userId      String   @map("user_id") @db.Uuid
+  grantedById String   @map("granted_by_id") @db.Uuid
   createdAt   DateTime @default(now()) @map("created_at")
   meeting     Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
   user        User     @relation("MeetingShareRecipient", fields: [userId], references: [id], onDelete: Cascade)
@@ -175,7 +175,7 @@ model CaptureGap {
 }
 
 model Note {
-  id        String   @id @default(uuid())
+  id        String   @id @default(uuid()) @db.Uuid
   meetingId String   @unique @map("meeting_id")
   content   String   @default("")
   revision  Int      @default(1)
@@ -199,6 +199,7 @@ model SummaryVersion {
   decisions         Decision[]
   actionItems       ActionItem[]
 
+  @@unique([id, meetingId])
   @@index([meetingId, createdAt(sort: Desc)])
   @@map("summary_versions")
 }
@@ -210,11 +211,11 @@ model Decision {
   text             String
   segmentIdsJson   Json           @map("segment_ids_json")
   status           String         @default("pending_review")
-  summaryVersion   SummaryVersion @relation(fields: [summaryVersionId], references: [id], onDelete: Cascade)
+  summaryVersion   SummaryVersion @relation(fields: [summaryVersionId, meetingId], references: [id, meetingId], onDelete: Cascade)
   meeting          Meeting        @relation(fields: [meetingId], references: [id], onDelete: Cascade)
 
   @@index([meetingId])
-  @@index([summaryVersionId])
+  @@index([summaryVersionId, meetingId])
   @@map("decisions")
 }
 
@@ -227,18 +228,18 @@ model ActionItem {
   dueDate          String?        @map("due_date")
   segmentIdsJson   Json           @map("segment_ids_json")
   status           String         @default("pending_review")
-  summaryVersion   SummaryVersion @relation(fields: [summaryVersionId], references: [id], onDelete: Cascade)
+  summaryVersion   SummaryVersion @relation(fields: [summaryVersionId, meetingId], references: [id, meetingId], onDelete: Cascade)
   meeting          Meeting        @relation(fields: [meetingId], references: [id], onDelete: Cascade)
 
   @@index([meetingId])
-  @@index([summaryVersionId])
+  @@index([summaryVersionId, meetingId])
   @@map("action_items")
 }
 
 model AuditLog {
-  id           String    @id @default(uuid())
-  workspaceId  String    @map("workspace_id")
-  actorId      String    @map("actor_id")
+  id           String    @id @default(uuid()) @db.Uuid
+  workspaceId  String    @map("workspace_id") @db.Uuid
+  actorId      String    @map("actor_id") @db.Uuid
   action       String
   resourceType String    @map("resource_type")
   resourceId   String    @map("resource_id")
