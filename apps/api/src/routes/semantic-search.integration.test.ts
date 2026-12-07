@@ -863,6 +863,75 @@ describe("@pauta/api (PostgreSQL integration — busca semântica e índices, Sp
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("app.close() aguarda backfill() em andamento antes de fechar o provedor", async () => {
+    const s = await seedScenario();
+    const events: string[] = [];
+    let releaseEmbed!: () => void;
+    let enteredEmbed!: () => void;
+    const embedEntered = new Promise<void>((r) => {
+      enteredEmbed = r;
+    });
+    const embedGate = new Promise<void>((r) => {
+      releaseEmbed = r;
+    });
+
+    const slowProvider: EmbeddingProvider = {
+      modelVersion: provider.modelVersion,
+      async embed(texts) {
+        events.push("backfill:embed:start");
+        enteredEmbed();
+        await embedGate;
+        events.push("backfill:embed:end");
+        return provider.embed(texts);
+      },
+      async close() {
+        events.push("provider:close");
+      },
+    };
+
+    const isolated = buildServer({
+      prisma: db.prisma,
+      config: TEST_CONFIG,
+      embeddingProvider: slowProvider,
+      logSink: () => {},
+    });
+    await isolated.ready();
+    const mId = createLocalId();
+    await db.prisma.meeting.create({
+      data: {
+        id: mId,
+        workspaceId: s.workspaceId,
+        ownerId: s.member.user.id,
+        title: "Teste backfill close",
+        visibility: "workspace",
+        status: "transcribed",
+        startedAt: new Date("2026-12-07T10:00:00.000Z"),
+      },
+    });
+    await db.prisma.transcriptSegment.create({
+      data: {
+        id: "seg-backfill-close",
+        meetingId: mId,
+        startMs: 0,
+        endMs: 1_000,
+        text: "Segmento para testar backfill durante close.",
+        source: "microphone",
+        final: true,
+      },
+    });
+
+    const backfillPromise = isolated.embeddingIndexer?.backfill();
+    await embedEntered;
+    const closePromise = isolated.close();
+    // Enquanto backfill está na inferência, provider.close() ainda não pode ter sido chamado.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["backfill:embed:start"]);
+
+    releaseEmbed();
+    await Promise.all([backfillPromise, closePromise]);
+    expect(events).toEqual(["backfill:embed:start", "backfill:embed:end", "provider:close"]);
+  });
 });
 
 /**

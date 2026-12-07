@@ -64,6 +64,25 @@ export function createEmbeddingIndexer(deps: {
   let pendingAll = false;
   const pendingMeetings = new Set<string>();
   let worker: Promise<void> | null = null;
+  const activePasses = new Set<Promise<unknown>>();
+
+  function trackPass<T>(promise: Promise<T>): Promise<T> {
+    activePasses.add(promise);
+    const cleanup = () => {
+      activePasses.delete(promise);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
+
+  async function waitActiveWork(): Promise<void> {
+    while (worker || activePasses.size > 0) {
+      if (worker) await worker;
+      if (activePasses.size > 0) {
+        await Promise.allSettled([...activePasses]);
+      }
+    }
+  }
 
   function safeLog(emit: () => void): void {
     try {
@@ -226,16 +245,17 @@ export function createEmbeddingIndexer(deps: {
     },
     async backfill() {
       if (closed) return { indexed: 0, skipped: 0, failed: 0 };
-      // Espera a fila atual para não competir pelo mesmo pendente.
-      while (worker) await worker;
-      return runPass(null);
+      // Espera qualquer passada ativa para não competir pelo mesmo pendente.
+      await waitActiveWork();
+      if (closed) return { indexed: 0, skipped: 0, failed: 0 };
+      return trackPass(runPass(null));
     },
     async whenIdle() {
-      while (worker) await worker;
+      await waitActiveWork();
     },
     async close() {
       closed = true;
-      while (worker) await worker;
+      await waitActiveWork();
     },
   };
 }
