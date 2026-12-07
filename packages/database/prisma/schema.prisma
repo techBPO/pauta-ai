@@ -1,0 +1,252 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../dist/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum WorkspaceRole {
+  owner
+  admin
+  member
+  viewer
+}
+
+enum MeetingType {
+  technical
+  commercial
+  management
+  general
+}
+
+enum MeetingVisibility {
+  private
+  shared
+  workspace
+}
+
+model User {
+  id            String         @id @default(uuid()) @db.Uuid
+  email         String         @unique
+  name          String
+  passwordHash  String         @map("password_hash")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  sessions      AuthSession[]
+  memberships   Membership[]
+  ownedMeetings Meeting[]      @relation("MeetingOwner")
+  sharedWithMe  MeetingShare[] @relation("MeetingShareRecipient")
+  grantedShares MeetingShare[] @relation("MeetingShareGrantor")
+  auditLogs     AuditLog[]     @relation("AuditLogActor")
+
+  @@map("users")
+}
+
+model AuthSession {
+  id                  String    @id @default(uuid()) @db.Uuid
+  userId              String    @map("user_id") @db.Uuid
+  refreshTokenHash    String    @unique @map("refresh_token_hash")
+  familyId            String    @map("family_id") @db.Uuid
+  rotatedAt           DateTime? @map("rotated_at")
+  replacedBySessionId String?   @map("replaced_by_session_id") @db.Uuid
+  expiresAt           DateTime  @map("expires_at")
+  revokedAt           DateTime? @map("revoked_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  lastUsedAt          DateTime? @map("last_used_at")
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@map("auth_sessions")
+}
+
+model Workspace {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String
+  slug        String       @unique
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+  memberships Membership[]
+  meetings    Meeting[]
+  auditLogs   AuditLog[]
+
+  @@map("workspaces")
+}
+
+model Membership {
+  id          String        @id @default(uuid()) @db.Uuid
+  workspaceId String        @map("workspace_id") @db.Uuid
+  userId      String        @map("user_id") @db.Uuid
+  role        WorkspaceRole
+  createdAt   DateTime      @default(now()) @map("created_at")
+  workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+  @@map("memberships")
+}
+
+model Meeting {
+  id                 String              @id
+  workspaceId        String              @map("workspace_id") @db.Uuid
+  ownerId            String              @map("owner_id") @db.Uuid
+  title              String
+  type               MeetingType         @default(general)
+  visibility         MeetingVisibility   @default(private)
+  sttProvider        String              @default("local_whisper") @map("stt_provider")
+  status             String              @default("draft")
+  failedStage        String?             @map("failed_stage")
+  startedAt          DateTime            @map("started_at")
+  endedAt            DateTime?           @map("ended_at")
+  durationMs         Int                 @default(0) @map("duration_ms")
+  billableDurationMs Int                 @default(0) @map("billable_duration_ms")
+  gapCount           Int                 @default(0) @map("gap_count")
+  interrupted        Boolean             @default(false)
+  syncRevision       Int                 @default(1) @map("sync_revision")
+  createdAt          DateTime            @default(now()) @map("created_at")
+  updatedAt          DateTime            @updatedAt @map("updated_at")
+  workspace          Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  owner              User                @relation("MeetingOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  shares             MeetingShare[]
+  segments           TranscriptSegment[]
+  gaps               CaptureGap[]
+  note               Note?
+  summaryVersions    SummaryVersion[]
+  decisions          Decision[]
+  actionItems        ActionItem[]
+
+  @@index([workspaceId, startedAt(sort: Desc), id(sort: Desc)])
+  @@index([workspaceId, ownerId])
+  @@map("meetings")
+}
+
+model MeetingShare {
+  id          String   @id @default(uuid()) @db.Uuid
+  meetingId   String   @map("meeting_id")
+  userId      String   @map("user_id") @db.Uuid
+  grantedById String   @map("granted_by_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+  meeting     Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  user        User     @relation("MeetingShareRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  grantedBy   User     @relation("MeetingShareGrantor", fields: [grantedById], references: [id], onDelete: Restrict)
+
+  @@unique([meetingId, userId])
+  @@index([userId])
+  @@map("meeting_shares")
+}
+
+model DeletedMeetingTombstone {
+  meetingId String   @id @map("meeting_id")
+  deletedAt DateTime @default(now()) @map("deleted_at")
+
+  @@map("deleted_meeting_tombstones")
+}
+
+model TranscriptSegment {
+  id        String  @id
+  meetingId String  @map("meeting_id")
+  startMs   Int     @map("start_ms")
+  endMs     Int     @map("end_ms")
+  text      String
+  source    String
+  speakerId String? @map("speaker_id")
+  final     Boolean @default(true)
+  meeting   Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId, startMs])
+  @@map("transcript_segments")
+}
+
+model CaptureGap {
+  id         String  @id
+  meetingId  String  @map("meeting_id")
+  kind       String
+  source     String
+  startMs    Int     @map("start_ms")
+  durationMs Int     @map("duration_ms")
+  reason     String
+  meeting    Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId, startMs])
+  @@map("capture_gaps")
+}
+
+model Note {
+  id        String   @id @default(uuid()) @db.Uuid
+  meetingId String   @unique @map("meeting_id")
+  content   String   @default("")
+  revision  Int      @default(1)
+  updatedAt DateTime @updatedAt @map("updated_at")
+  meeting   Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@map("notes")
+}
+
+model SummaryVersion {
+  id                String       @id
+  meetingId         String       @map("meeting_id")
+  templateId        String       @map("template_id")
+  summary           String
+  openQuestionsJson Json         @map("open_questions_json")
+  topicsJson        Json         @map("topics_json")
+  revision          Int          @default(1)
+  createdAt         DateTime     @default(now()) @map("created_at")
+  updatedAt         DateTime     @updatedAt @map("updated_at")
+  meeting           Meeting      @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  decisions         Decision[]
+  actionItems       ActionItem[]
+
+  @@unique([id, meetingId])
+  @@index([meetingId, createdAt(sort: Desc)])
+  @@map("summary_versions")
+}
+
+model Decision {
+  id               String         @id
+  summaryVersionId String         @map("summary_version_id")
+  meetingId        String         @map("meeting_id")
+  text             String
+  segmentIdsJson   Json           @map("segment_ids_json")
+  status           String         @default("pending_review")
+  summaryVersion   SummaryVersion @relation(fields: [summaryVersionId, meetingId], references: [id, meetingId], onDelete: Cascade)
+  meeting          Meeting        @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId])
+  @@index([summaryVersionId, meetingId])
+  @@map("decisions")
+}
+
+model ActionItem {
+  id               String         @id
+  summaryVersionId String         @map("summary_version_id")
+  meetingId        String         @map("meeting_id")
+  title            String
+  assignee         String?
+  dueDate          String?        @map("due_date")
+  segmentIdsJson   Json           @map("segment_ids_json")
+  status           String         @default("pending_review")
+  summaryVersion   SummaryVersion @relation(fields: [summaryVersionId, meetingId], references: [id, meetingId], onDelete: Cascade)
+  meeting          Meeting        @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId])
+  @@index([summaryVersionId, meetingId])
+  @@map("action_items")
+}
+
+model AuditLog {
+  id           String    @id @default(uuid()) @db.Uuid
+  workspaceId  String    @map("workspace_id") @db.Uuid
+  actorId      String    @map("actor_id") @db.Uuid
+  action       String
+  resourceType String    @map("resource_type")
+  resourceId   String    @map("resource_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  actor        User      @relation("AuditLogActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
