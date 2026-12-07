@@ -680,7 +680,7 @@ mod chat {
         build_chat_prompt, chat_answer_json_schema, enforce_excerpt_budget,
         validate_chat_answer_json,
     };
-    use pauta_desktop::ai::codex::run_codex_turn;
+    use pauta_desktop::ai::codex::{run_codex_turn, run_codex_turn_while};
     use pauta_desktop::sync::{SearchAccount, SearchHit, SearchSourceRef, SyncError};
     use serde_json::Value;
 
@@ -1108,6 +1108,7 @@ rl.on("line", (line) => {{
     send({{ id: msg.id, result: {{ thread: {{ id: "thr-chat" }} }} }});
   }} else if (msg.method === "turn/start") {{
     send({{ id: msg.id, result: {{ turn: {{ id: "turn-chat" }} }} }});
+    if (mode === "cancel") return;
     if (mode === "tool_attempt") {{
       send({{ method: "item/started", params: {{ item: {{ type: "webSearch" }} }} }});
     }}
@@ -1123,6 +1124,41 @@ rl.on("line", (line) => {{
             command: PathBuf::from("node"),
             prefix_args: vec![script_path.display().to_string()],
             timeout_ms: 15_000,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 12, failure_persistence: None, ..ProptestConfig::default() })]
+        #[test]
+        fn chat_cancela_runner_quando_o_escopo_muda(
+            stage in prop::sample::select(vec!["initialize", "thread/start", "turn/start"]),
+            question in "[a-z ]{1,40}",
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let capture = dir.path().join("cancel.jsonl");
+            let mut cfg = write_mock_chat_script(dir.path(), "cancel", &capture);
+            cfg.timeout_ms = 3_000;
+            let marker = format!("\"method\":\"{stage}\"");
+            let result = run_codex_turn_while(
+                &cfg,
+                &test_creds("tok_chat_sintetico"),
+                &question,
+                &chat_answer_json_schema(),
+                || {
+                    let Ok(lines) = std::fs::read_to_string(&capture) else {
+                        return true;
+                    };
+                    !lines.contains(&marker)
+                },
+            );
+            prop_assert_eq!(result, Err(CodexError::Cancelled));
+            if stage != "turn/start" {
+                let sent = std::fs::read_to_string(&capture).unwrap();
+                let started_turn = sent.lines().any(|line| {
+                    serde_json::from_str::<Value>(line).unwrap()["method"] == "turn/start"
+                });
+                prop_assert!(!started_turn);
+            }
         }
     }
 

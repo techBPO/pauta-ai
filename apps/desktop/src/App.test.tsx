@@ -2298,4 +2298,32 @@ describe("Pauta Desktop UI (Spec 006 — pergunta com citação)", () => {
     expect(props.onSelectCitation).not.toHaveBeenCalled();
     expect(screen.getByText(/Trecho indisponível/i)).toBeInTheDocument();
   });
+
+  it.each(["exibida", "em voo"])("limpa uma resposta %s ao desconectar o Codex", async (state) => {
+    const user = userEvent.setup();
+    let resolveAsk: (answer: MeetingAnswer) => void = () => {};
+    const props = {
+      meetingId: "m-sync-1",
+      scopeKey: "same-workspace",
+      segmentIds: ["seg-prazo"],
+      onAsk: () =>
+        new Promise<MeetingAnswer>((resolve) => {
+          resolveAsk = resolve;
+        }),
+      onSelectCitation: vi.fn(),
+      onOpenSettings: vi.fn(),
+    };
+    const { rerender } = render(<MeetingQuestionPanel {...props} codexConnected />);
+    await user.type(screen.getByLabelText(/Pergunta sobre a reunião/i), "Qual o prazo?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    if (state === "exibida") {
+      await act(async () => resolveAsk(ANSWERED));
+      expect(screen.getByText("O prazo ficou para quinze de março.")).toBeInTheDocument();
+    }
+
+    rerender(<MeetingQuestionPanel {...props} codexConnected={false} />);
+    if (state === "em voo") await act(async () => resolveAsk(ANSWERED));
+    expect(screen.queryByText("O prazo ficou para quinze de março.")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Pergunta sobre a reunião/i)).toHaveValue("");
+  });
 });

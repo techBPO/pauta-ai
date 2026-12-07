@@ -22,7 +22,7 @@ use crate::ai::chat::{
     ChatEnvironment, ChatError, ChatScope, MeetingAnswer, answer_meeting_question,
     revalidate_meeting_citation as confirm_citation,
 };
-use crate::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary, run_codex_turn};
+use crate::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary, run_codex_turn_while};
 use crate::ai::oauth::{
     CodexSessionGate, OAuthError, build_siwc_authorize_url, compute_s256_challenge,
     exchange_code_for_tokens, generate_pkce_verifier, parse_oauth_callback, refresh_codex_token,
@@ -1370,7 +1370,14 @@ impl ChatEnvironment for DesktopChatEnv {
         if self.scope().as_ref() != Some(scope) {
             return Err(ChatError::ScopeChanged);
         }
-        run_codex_turn(&self.runner, &creds, prompt, output_schema).map_err(ChatError::Codex)
+        run_codex_turn_while(&self.runner, &creds, prompt, output_schema, || {
+            self.scope_epoch.load(Ordering::SeqCst) == scope.epoch
+                && self.codex_session.generation() == self.codex_generation
+        })
+        .map_err(|error| match error {
+            CodexError::Cancelled => ChatError::ScopeChanged,
+            error => ChatError::Codex(error),
+        })
     }
 }
 

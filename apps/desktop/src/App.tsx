@@ -779,7 +779,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     if (!account.userId || !account.activeWorkspaceId) return null;
     if (meeting.workspaceId !== account.activeWorkspaceId) return null;
     if (!meeting.syncedAt && !meeting.remoteReadonly) return null;
-    return `${account.userId}|${account.activeWorkspaceId}|${appStatus.codexConnected}#${scopeGeneration}`;
+    return `${account.userId}|${account.activeWorkspaceId}#${scopeGeneration}`;
   };
 
   const handleAskQuestion = async (meetingId: string, question: string) => {

@@ -78,6 +78,8 @@ pub enum CodexError {
     Timeout,
     #[error("o processo codex app-server falhou")]
     ProcessFailed,
+    #[error("o turno foi cancelado após mudança de sessão")]
+    Cancelled,
 }
 
 impl CodexError {
@@ -92,6 +94,7 @@ impl CodexError {
             CodexError::InvalidOutput => "codex_invalid_output",
             CodexError::Timeout => "codex_timeout",
             CodexError::ProcessFailed => "codex_process_failed",
+            CodexError::Cancelled => "codex_cancelled",
         }
     }
 }
@@ -206,6 +209,25 @@ pub fn run_codex_turn(
     prompt: &str,
     output_schema: &Value,
 ) -> Result<String, CodexError> {
+    run_codex_turn_while(cfg, creds, prompt, output_schema, || true)
+}
+
+/// Cancela pelo caminho de encerramento do processo quando o escopo do turno muda.
+pub fn run_codex_turn_while(
+    cfg: &CodexRunnerConfig,
+    creds: &CodexCredentials,
+    prompt: &str,
+    output_schema: &Value,
+    is_current: impl Fn() -> bool,
+) -> Result<String, CodexError> {
+    let check_scope = || {
+        if is_current() {
+            Ok(())
+        } else {
+            Err(CodexError::Cancelled)
+        }
+    };
+    check_scope()?;
     let base = std::env::temp_dir().join(format!("pauta-codex-{}", uuid::Uuid::now_v7()));
     let codex_home = base.join("codex-home");
     let cwd = base.join("cwd");
@@ -237,6 +259,7 @@ pub fn run_codex_turn(
     cmd.env("CODEX_HOME", &codex_home);
     cmd.env("ACCESS_TOKEN", &creds.access_token);
 
+    check_scope()?;
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CodexError::BinaryNotFound
@@ -285,6 +308,7 @@ pub fn run_codex_turn(
                          turn_error: &mut Option<CodexError>|
      -> Result<Value, CodexError> {
         loop {
+            check_scope()?;
             let now = Instant::now();
             if now >= deadline {
                 return Err(CodexError::Timeout);
@@ -399,6 +423,7 @@ pub fn run_codex_turn(
             .to_owned();
 
         // 4. turn/start com outputSchema estrito
+        check_scope()?;
         let turn_req_id = next_id;
         send_json(
             &mut stdin,
@@ -428,6 +453,7 @@ pub fn run_codex_turn(
 
         // 5. Aguarda turn/completed
         while !turn_completed {
+            check_scope()?;
             let now = Instant::now();
             if now >= deadline {
                 return Err(CodexError::Timeout);
@@ -469,6 +495,7 @@ pub fn run_codex_turn(
             }
         }
 
+        check_scope()?;
         if tool_blocked {
             return Err(CodexError::ToolAttemptBlocked);
         }

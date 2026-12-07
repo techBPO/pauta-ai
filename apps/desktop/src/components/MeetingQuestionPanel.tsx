@@ -41,7 +41,7 @@ export function MeetingQuestionPanel({
   const [citationNotice, setCitationNotice] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
-  const scopeRef = useRef(`${scopeKey}::${meetingId}`);
+  const scopeRef = useRef(`${scopeKey}::${meetingId}::${codexConnected}`);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -53,14 +53,14 @@ export function MeetingQuestionPanel({
 
   // Troca de escopo ou de reunião: invalida o pedido em voo e limpa o que estava na tela.
   useEffect(() => {
-    scopeRef.current = `${scopeKey}::${meetingId}`;
+    scopeRef.current = `${scopeKey}::${meetingId}::${codexConnected}`;
     requestSeqRef.current += 1;
     setPending(false);
     setQuestion("");
     setAnswer(null);
     setError(null);
     setCitationNotice(null);
-  }, [scopeKey, meetingId]);
+  }, [scopeKey, meetingId, codexConnected]);
 
   const trimmed = question.trim();
   const canSubmit = codexConnected && !pending && trimmed.length > 0;
