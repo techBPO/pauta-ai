@@ -36,7 +36,11 @@ describe("governança mecânica do repositório (regras executáveis)", () => {
         f.endsWith("Cargo.lock"),
     );
 
-    const forbiddenDepPattern = /(?:^|["'/\s@])(n8n|9router)(?:["'/\s@:]|$)/im;
+    // Detecta pacote exato ou prefixado/sufixado com delimitadores comuns (ex.: n8n-nodes-base, @scope/n8n, 9router-cli).
+    const forbiddenDepPattern = /(?:^|["'/\s@_-])(n8n|9router)(?:["'/\s@:_-]|$)/im;
+    expect(forbiddenDepPattern.test('"n8n-nodes-base": "^1.0.0"')).toBe(true);
+    expect(forbiddenDepPattern.test('"9router-cli": "^0.1.0"')).toBe(true);
+    expect(forbiddenDepPattern.test('"fast-check": "^4.11.0"')).toBe(false);
     const violations = [];
 
     for (const file of manifestFiles) {

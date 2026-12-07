@@ -105,12 +105,36 @@ describe("design system executável (tokens WCAG, reduced-motion, fontes offline
   });
 
   it("condiciona todas as animações em index.css a prefers-reduced-motion", () => {
-    const animateBlocks = [...css.matchAll(/\.animate-[a-z-]+\s*\{([\s\S]*?\n)\}/g)];
-    expect(animateBlocks.length).toBeGreaterThan(0);
-    for (const [full, body] of animateBlocks) {
-      expect(full).toContain("prefers-reduced-motion: no-preference");
-      expect(body).toContain("animation:");
+    // Valida todo seletor que contenha `animation:` (ex.: `.animate-*`, `.shimmer-bar`),
+    // garantindo que cada declaração esteja dentro de `@media (prefers-reduced-motion: no-preference)`.
+    const animationLines = [...css.matchAll(/^[ \t]*animation\s*:/gm)];
+    expect(animationLines.length).toBeGreaterThan(0);
+
+    let depth = 0;
+    let inNoPreferenceDepth: number | null = null;
+    const unprotectedAnimations: number[] = [];
+    const lines = css.split(/\r?\n/);
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? "";
+      if (/@media\s*\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)/.test(line)) {
+        inNoPreferenceDepth = depth + 1;
+      }
+      if (/^[ \t]*animation\s*:/.test(line) && inNoPreferenceDepth === null) {
+        unprotectedAnimations.push(i + 1);
+      }
+      for (const ch of line) {
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (inNoPreferenceDepth !== null && depth < inNoPreferenceDepth) {
+            inNoPreferenceDepth = null;
+          }
+        }
+      }
     }
+
+    expect(unprotectedAnimations).toEqual([]);
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
   });
 
