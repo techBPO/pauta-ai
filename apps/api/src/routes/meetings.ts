@@ -1,7 +1,8 @@
 import { validateMeetingSummary } from "@pauta/ai-engine";
 import {
   acquireMeetingAdvisoryLock,
-  type Prisma,
+  acquireWorkspaceShareLock,
+  Prisma,
   type PrismaClient,
   type TransactionClient,
 } from "@pauta/database";
@@ -142,6 +143,13 @@ const updateSharingBodySchema = z.object({
 
 function isValidMeetingId(value: string): boolean {
   return MEETING_ID_REGEX.test(value);
+}
+
+function isPrismaUniqueViolation(err: unknown): boolean {
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+    return true;
+  }
+  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === "P2002";
 }
 
 function serializeMeeting(meeting: {
@@ -863,126 +871,138 @@ export function registerMeetingRoutes(
         );
     }
 
-    const outcome = await prisma.$transaction(async (tx) => {
-      await acquireMeetingAdvisoryLock(tx, meetingId);
+    let outcome:
+      | { kind: "ok"; segmentCount: number; gapCount: number }
+      | { kind: "error"; status: number; code: string; message: string };
+    try {
+      outcome = await prisma.$transaction(async (tx) => {
+        await acquireMeetingAdvisoryLock(tx, meetingId);
 
-      const access = await loadMeetingAccess(tx, meetingId, auth.userId);
-      if (access.kind === "missing") {
-        return access.error;
-      }
-
-      const decision = authorizeMeetingWrite(access.actor, access.target);
-      if (!decision.allowed) {
-        return {
-          kind: "error" as const,
-          status: decision.status,
-          code: decision.code,
-          message:
-            decision.status === 404
-              ? "Reunião não encontrada."
-              : "Sem permissão para sincronizar segmentos desta reunião.",
-        };
-      }
-
-      // Verifica colisões (outra reunião) e divergências (mesma reunião, payload diferente)
-      // devolvendo resposta uniforme sem confirmar existência em outra reunião.
-      const existingSegmentIds = new Set<string>();
-      if (segIds.length > 0) {
-        const existingSegs = await tx.transcriptSegment.findMany({
-          where: { id: { in: segIds } },
-        });
-        const existingById = new Map(existingSegs.map((s) => [s.id, s]));
-        for (const incoming of parsed.data.segments) {
-          const prev = existingById.get(incoming.id);
-          if (!prev) continue;
-          const sameContent =
-            prev.meetingId === meetingId &&
-            prev.startMs === incoming.startMs &&
-            prev.endMs === incoming.endMs &&
-            prev.text === incoming.text &&
-            prev.source === incoming.source &&
-            prev.speakerId === (incoming.speakerId ?? null) &&
-            prev.final === incoming.final;
-          if (!sameContent) {
-            return {
-              kind: "error" as const,
-              status: 409,
-              code: "conflict",
-              message: "Conflito de identificador no lote.",
-            };
-          }
-          existingSegmentIds.add(incoming.id);
+        const access = await loadMeetingAccess(tx, meetingId, auth.userId);
+        if (access.kind === "missing") {
+          return access.error;
         }
-      }
 
-      const existingGapIds = new Set<string>();
-      if (gapIds.length > 0) {
-        const existingGaps = await tx.captureGap.findMany({
-          where: { id: { in: gapIds } },
-        });
-        const existingById = new Map(existingGaps.map((g) => [g.id, g]));
-        for (const incoming of parsed.data.gaps) {
-          const prev = existingById.get(incoming.id);
-          if (!prev) continue;
-          const sameContent =
-            prev.meetingId === meetingId &&
-            prev.kind === incoming.kind &&
-            prev.source === incoming.source &&
-            prev.startMs === incoming.startMs &&
-            prev.durationMs === incoming.durationMs &&
-            prev.reason === incoming.reason;
-          if (!sameContent) {
-            return {
-              kind: "error" as const,
-              status: 409,
-              code: "conflict",
-              message: "Conflito de identificador no lote.",
-            };
-          }
-          existingGapIds.add(incoming.id);
+        const decision = authorizeMeetingWrite(access.actor, access.target);
+        if (!decision.allowed) {
+          return {
+            kind: "error" as const,
+            status: decision.status,
+            code: decision.code,
+            message:
+              decision.status === 404
+                ? "Reunião não encontrada."
+                : "Sem permissão para sincronizar segmentos desta reunião.",
+          };
         }
+
+        // Verifica colisões (outra reunião) e divergências (mesma reunião, payload diferente)
+        // devolvendo resposta uniforme sem confirmar existência em outra reunião.
+        const existingSegmentIds = new Set<string>();
+        if (segIds.length > 0) {
+          const existingSegs = await tx.transcriptSegment.findMany({
+            where: { id: { in: segIds } },
+          });
+          const existingById = new Map(existingSegs.map((s) => [s.id, s]));
+          for (const incoming of parsed.data.segments) {
+            const prev = existingById.get(incoming.id);
+            if (!prev) continue;
+            const sameContent =
+              prev.meetingId === meetingId &&
+              prev.startMs === incoming.startMs &&
+              prev.endMs === incoming.endMs &&
+              prev.text === incoming.text &&
+              prev.source === incoming.source &&
+              prev.speakerId === (incoming.speakerId ?? null) &&
+              prev.final === incoming.final;
+            if (!sameContent) {
+              return {
+                kind: "error" as const,
+                status: 409,
+                code: "conflict",
+                message: "Conflito de identificador no lote.",
+              };
+            }
+            existingSegmentIds.add(incoming.id);
+          }
+        }
+
+        const existingGapIds = new Set<string>();
+        if (gapIds.length > 0) {
+          const existingGaps = await tx.captureGap.findMany({
+            where: { id: { in: gapIds } },
+          });
+          const existingById = new Map(existingGaps.map((g) => [g.id, g]));
+          for (const incoming of parsed.data.gaps) {
+            const prev = existingById.get(incoming.id);
+            if (!prev) continue;
+            const sameContent =
+              prev.meetingId === meetingId &&
+              prev.kind === incoming.kind &&
+              prev.source === incoming.source &&
+              prev.startMs === incoming.startMs &&
+              prev.durationMs === incoming.durationMs &&
+              prev.reason === incoming.reason;
+            if (!sameContent) {
+              return {
+                kind: "error" as const,
+                status: 409,
+                code: "conflict",
+                message: "Conflito de identificador no lote.",
+              };
+            }
+            existingGapIds.add(incoming.id);
+          }
+        }
+
+        // Sem skipDuplicates: duplicatas legítimas desta reunião já foram filtradas sob advisory lock;
+        // qualquer violação P2002 aqui indica colisão concorrente com outra reunião e reverte para 409.
+        const newSegments = parsed.data.segments.filter((s) => !existingSegmentIds.has(s.id));
+        if (newSegments.length > 0) {
+          await tx.transcriptSegment.createMany({
+            data: newSegments.map((s) => ({
+              id: s.id,
+              meetingId,
+              startMs: s.startMs,
+              endMs: s.endMs,
+              text: s.text,
+              source: s.source,
+              speakerId: s.speakerId ?? null,
+              final: s.final,
+            })),
+          });
+        }
+
+        const newGaps = parsed.data.gaps.filter((g) => !existingGapIds.has(g.id));
+        if (newGaps.length > 0) {
+          await tx.captureGap.createMany({
+            data: newGaps.map((g) => ({
+              id: g.id,
+              meetingId,
+              kind: g.kind,
+              source: g.source,
+              startMs: g.startMs,
+              durationMs: g.durationMs,
+              reason: g.reason,
+            })),
+          });
+        }
+
+        const [segmentCount, gapCount] = await Promise.all([
+          tx.transcriptSegment.count({ where: { meetingId } }),
+          tx.captureGap.count({ where: { meetingId } }),
+        ]);
+
+        return { kind: "ok" as const, segmentCount, gapCount };
+      });
+    } catch (err) {
+      if (isPrismaUniqueViolation(err)) {
+        return reply
+          .code(409)
+          .send(createApiError("conflict", "Conflito de identificador no lote."));
       }
-
-      const newSegments = parsed.data.segments.filter((s) => !existingSegmentIds.has(s.id));
-      if (newSegments.length > 0) {
-        await tx.transcriptSegment.createMany({
-          data: newSegments.map((s) => ({
-            id: s.id,
-            meetingId,
-            startMs: s.startMs,
-            endMs: s.endMs,
-            text: s.text,
-            source: s.source,
-            speakerId: s.speakerId ?? null,
-            final: s.final,
-          })),
-          skipDuplicates: true,
-        });
-      }
-
-      const newGaps = parsed.data.gaps.filter((g) => !existingGapIds.has(g.id));
-      if (newGaps.length > 0) {
-        await tx.captureGap.createMany({
-          data: newGaps.map((g) => ({
-            id: g.id,
-            meetingId,
-            kind: g.kind,
-            source: g.source,
-            startMs: g.startMs,
-            durationMs: g.durationMs,
-            reason: g.reason,
-          })),
-          skipDuplicates: true,
-        });
-      }
-
-      const [segmentCount, gapCount] = await Promise.all([
-        tx.transcriptSegment.count({ where: { meetingId } }),
-        tx.captureGap.count({ where: { meetingId } }),
-      ]);
-
-      return { kind: "ok" as const, segmentCount, gapCount };
-    });
+      throw err;
+    }
 
     if (outcome.kind === "error") {
       return reply.code(outcome.status).send(createApiError(outcome.code, outcome.message));
@@ -1122,140 +1142,243 @@ export function registerMeetingRoutes(
         .send(createApiError("validation_error", "IDs duplicados em decisões ou tarefas."));
     }
 
-    const outcome = await prisma.$transaction(async (tx) => {
-      await acquireMeetingAdvisoryLock(tx, meetingId);
-
-      const access = await loadMeetingAccess(tx, meetingId, auth.userId);
-      if (access.kind === "missing") {
-        return access.error;
-      }
-
-      const decision = authorizeMeetingWrite(access.actor, access.target);
-      if (!decision.allowed) {
-        return {
-          kind: "error" as const,
-          status: decision.status,
-          code: decision.code,
-          message:
-            decision.status === 404
-              ? "Reunião não encontrada."
-              : "Sem permissão para sincronizar resumo desta reunião.",
+    let outcome:
+      | {
+          kind: "error";
+          status: number;
+          code: string;
+          message: string;
+          details?: Record<string, unknown>;
+        }
+      | {
+          kind: "ok";
+          status: number;
+          summary: Prisma.SummaryVersionGetPayload<{
+            include: { decisions: true; actionItems: true };
+          }>;
         };
-      }
+    try {
+      outcome = await prisma.$transaction(async (tx) => {
+        await acquireMeetingAdvisoryLock(tx, meetingId);
 
-      // INV-05: valida contra @pauta/ai-engine (todos os segmentIds existem na reunião e datas ISO reais).
-      // Passa "pending_review" apenas para o validador de contrato de saída de IA; o status revisado
-      // pelo usuário (validado por reviewStatusSchema) é preservado na persistência.
-      const meetingSegments = await tx.transcriptSegment.findMany({
-        where: { meetingId },
-        select: { id: true },
-      });
-      const allowedSegmentIds = new Set(meetingSegments.map((s) => s.id));
-      const aiValidation = validateMeetingSummary(
-        {
+        const access = await loadMeetingAccess(tx, meetingId, auth.userId);
+        if (access.kind === "missing") {
+          return access.error;
+        }
+
+        const decision = authorizeMeetingWrite(access.actor, access.target);
+        if (!decision.allowed) {
+          return {
+            kind: "error" as const,
+            status: decision.status,
+            code: decision.code,
+            message:
+              decision.status === 404
+                ? "Reunião não encontrada."
+                : "Sem permissão para sincronizar resumo desta reunião.",
+          };
+        }
+
+        // INV-05: valida contra @pauta/ai-engine (todos os segmentIds existem na reunião e datas ISO reais).
+        // Passa "pending_review" apenas para o validador de contrato de saída de IA; o status revisado
+        // pelo usuário (validado por reviewStatusSchema) é preservado na persistência.
+        const meetingSegments = await tx.transcriptSegment.findMany({
+          where: { meetingId },
+          select: { id: true },
+        });
+        const allowedSegmentIds = new Set(meetingSegments.map((s) => s.id));
+        const aiValidation = validateMeetingSummary(
+          {
+            summary: body.summary,
+            decisions: body.decisions.map((d) => ({ text: d.text, segmentIds: d.segmentIds })),
+            actionItems: body.actionItems.map((a) => ({
+              title: a.title,
+              assignee: a.assignee,
+              dueDate: a.dueDate,
+              segmentIds: a.segmentIds,
+              status: "pending_review",
+            })),
+            openQuestions: body.openQuestions,
+            topics: body.topics,
+          },
+          allowedSegmentIds,
+        );
+        if (!aiValidation.ok) {
+          return {
+            kind: "error" as const,
+            status: 400,
+            code: "validation_error",
+            message: "Resumo viola o schema ou referências de evidência (INV-05).",
+            details: { errors: aiValidation.errors },
+          };
+        }
+
+        const existingSummary = await tx.summaryVersion.findUnique({
+          where: { id: body.summaryVersionId },
+          include: {
+            decisions: { orderBy: { id: "asc" } },
+            actionItems: { orderBy: { id: "asc" } },
+          },
+        });
+
+        if (existingSummary && existingSummary.meetingId !== meetingId) {
+          return {
+            kind: "error" as const,
+            status: 409,
+            code: "conflict",
+            message: "Conflito de identificador no resumo.",
+          };
+        }
+
+        // Verifica colisões de IDs de Decision/ActionItem com outras versões ou reuniões.
+        if (decisionIds.length > 0) {
+          const foreignDecision = await tx.decision.findFirst({
+            where: {
+              id: { in: decisionIds },
+              OR: [
+                { meetingId: { not: meetingId } },
+                { summaryVersionId: { not: body.summaryVersionId } },
+              ],
+            },
+            select: { id: true },
+          });
+          if (foreignDecision) {
+            return {
+              kind: "error" as const,
+              status: 409,
+              code: "conflict",
+              message: "Conflito de identificador no resumo.",
+            };
+          }
+        }
+
+        if (actionItemIds.length > 0) {
+          const foreignAction = await tx.actionItem.findFirst({
+            where: {
+              id: { in: actionItemIds },
+              OR: [
+                { meetingId: { not: meetingId } },
+                { summaryVersionId: { not: body.summaryVersionId } },
+              ],
+            },
+            select: { id: true },
+          });
+          if (foreignAction) {
+            return {
+              kind: "error" as const,
+              status: 409,
+              code: "conflict",
+              message: "Conflito de identificador no resumo.",
+            };
+          }
+        }
+
+        if (!existingSummary) {
+          if (body.baseRevision !== undefined) {
+            return {
+              kind: "error" as const,
+              status: 409,
+              code: "stale_revision",
+              message: "Revisão do resumo está desatualizada.",
+              details: { currentRevision: 0 },
+            };
+          }
+          const created = await tx.summaryVersion.create({
+            data: {
+              id: body.summaryVersionId,
+              meetingId,
+              templateId: body.templateId,
+              summary: body.summary,
+              openQuestionsJson: body.openQuestions,
+              topicsJson: body.topics,
+              revision: 1,
+              decisions: {
+                create: body.decisions.map((d) => ({
+                  id: d.id,
+                  text: d.text,
+                  segmentIdsJson: d.segmentIds,
+                  status: d.status,
+                })),
+              },
+              actionItems: {
+                create: body.actionItems.map((a) => ({
+                  id: a.id,
+                  title: a.title,
+                  assignee: a.assignee,
+                  dueDate: a.dueDate,
+                  segmentIdsJson: a.segmentIds,
+                  status: a.status,
+                })),
+              },
+            },
+            include: {
+              decisions: { orderBy: { id: "asc" } },
+              actionItems: { orderBy: { id: "asc" } },
+            },
+          });
+          return { kind: "ok" as const, status: 201, summary: created };
+        }
+
+        const incomingFp = canonicalSummaryFingerprint({
+          templateId: body.templateId,
           summary: body.summary,
-          decisions: body.decisions.map((d) => ({ text: d.text, segmentIds: d.segmentIds })),
-          actionItems: body.actionItems.map((a) => ({
+          openQuestions: body.openQuestions,
+          topics: body.topics,
+          decisions: body.decisions,
+          actionItems: body.actionItems,
+        });
+        const existingFp = canonicalSummaryFingerprint({
+          templateId: existingSummary.templateId,
+          summary: existingSummary.summary,
+          openQuestions: existingSummary.openQuestionsJson as string[],
+          topics: existingSummary.topicsJson as string[],
+          decisions: existingSummary.decisions.map((d) => ({
+            id: d.id,
+            text: d.text,
+            segmentIds: d.segmentIdsJson as string[],
+            status: d.status,
+          })),
+          actionItems: existingSummary.actionItems.map((a) => ({
+            id: a.id,
             title: a.title,
             assignee: a.assignee,
             dueDate: a.dueDate,
-            segmentIds: a.segmentIds,
-            status: "pending_review",
+            segmentIds: a.segmentIdsJson as string[],
+            status: a.status,
           })),
-          openQuestions: body.openQuestions,
-          topics: body.topics,
-        },
-        allowedSegmentIds,
-      );
-      if (!aiValidation.ok) {
-        return {
-          kind: "error" as const,
-          status: 400,
-          code: "validation_error",
-          message: "Resumo viola o schema ou referências de evidência (INV-05).",
-          details: { errors: aiValidation.errors },
-        };
-      }
-
-      const existingSummary = await tx.summaryVersion.findUnique({
-        where: { id: body.summaryVersionId },
-        include: {
-          decisions: { orderBy: { id: "asc" } },
-          actionItems: { orderBy: { id: "asc" } },
-        },
-      });
-
-      if (existingSummary && existingSummary.meetingId !== meetingId) {
-        return {
-          kind: "error" as const,
-          status: 409,
-          code: "conflict",
-          message: "Conflito de identificador no resumo.",
-        };
-      }
-
-      // Verifica colisões de IDs de Decision/ActionItem com outras versões ou reuniões.
-      if (decisionIds.length > 0) {
-        const foreignDecision = await tx.decision.findFirst({
-          where: {
-            id: { in: decisionIds },
-            OR: [
-              { meetingId: { not: meetingId } },
-              { summaryVersionId: { not: body.summaryVersionId } },
-            ],
-          },
-          select: { id: true },
         });
-        if (foreignDecision) {
-          return {
-            kind: "error" as const,
-            status: 409,
-            code: "conflict",
-            message: "Conflito de identificador no resumo.",
-          };
-        }
-      }
 
-      if (actionItemIds.length > 0) {
-        const foreignAction = await tx.actionItem.findFirst({
-          where: {
-            id: { in: actionItemIds },
-            OR: [
-              { meetingId: { not: meetingId } },
-              { summaryVersionId: { not: body.summaryVersionId } },
-            ],
-          },
-          select: { id: true },
+        const verdict = evaluateOptimisticRevision({
+          currentRevision: existingSummary.revision,
+          baseRevision: body.baseRevision,
+          samePayload: incomingFp === existingFp,
         });
-        if (foreignAction) {
-          return {
-            kind: "error" as const,
-            status: 409,
-            code: "conflict",
-            message: "Conflito de identificador no resumo.",
-          };
-        }
-      }
 
-      if (!existingSummary) {
-        if (body.baseRevision !== undefined) {
+        if (verdict === "conflict") {
           return {
             kind: "error" as const,
             status: 409,
             code: "stale_revision",
             message: "Revisão do resumo está desatualizada.",
-            details: { currentRevision: 0 },
+            details: { currentRevision: existingSummary.revision },
           };
         }
-        const created = await tx.summaryVersion.create({
+
+        if (verdict === "noop") {
+          return { kind: "ok" as const, status: 200, summary: existingSummary };
+        }
+
+        await tx.decision.deleteMany({ where: { summaryVersionId: existingSummary.id } });
+        await tx.actionItem.deleteMany({ where: { summaryVersionId: existingSummary.id } });
+
+        const updated = await tx.summaryVersion.update({
+          where: { id: existingSummary.id },
           data: {
-            id: body.summaryVersionId,
-            meetingId,
             templateId: body.templateId,
             summary: body.summary,
             openQuestionsJson: body.openQuestions,
             topicsJson: body.topics,
-            revision: 1,
+            revision: existingSummary.revision + 1,
             decisions: {
               create: body.decisions.map((d) => ({
                 id: d.id,
@@ -1280,96 +1403,17 @@ export function registerMeetingRoutes(
             actionItems: { orderBy: { id: "asc" } },
           },
         });
-        return { kind: "ok" as const, status: 201, summary: created };
+
+        return { kind: "ok" as const, status: 200, summary: updated };
+      });
+    } catch (err) {
+      if (isPrismaUniqueViolation(err)) {
+        return reply
+          .code(409)
+          .send(createApiError("conflict", "Conflito de identificador no resumo."));
       }
-
-      const incomingFp = canonicalSummaryFingerprint({
-        templateId: body.templateId,
-        summary: body.summary,
-        openQuestions: body.openQuestions,
-        topics: body.topics,
-        decisions: body.decisions,
-        actionItems: body.actionItems,
-      });
-      const existingFp = canonicalSummaryFingerprint({
-        templateId: existingSummary.templateId,
-        summary: existingSummary.summary,
-        openQuestions: existingSummary.openQuestionsJson as string[],
-        topics: existingSummary.topicsJson as string[],
-        decisions: existingSummary.decisions.map((d) => ({
-          id: d.id,
-          text: d.text,
-          segmentIds: d.segmentIdsJson as string[],
-          status: d.status,
-        })),
-        actionItems: existingSummary.actionItems.map((a) => ({
-          id: a.id,
-          title: a.title,
-          assignee: a.assignee,
-          dueDate: a.dueDate,
-          segmentIds: a.segmentIdsJson as string[],
-          status: a.status,
-        })),
-      });
-
-      const verdict = evaluateOptimisticRevision({
-        currentRevision: existingSummary.revision,
-        baseRevision: body.baseRevision,
-        samePayload: incomingFp === existingFp,
-      });
-
-      if (verdict === "conflict") {
-        return {
-          kind: "error" as const,
-          status: 409,
-          code: "stale_revision",
-          message: "Revisão do resumo está desatualizada.",
-          details: { currentRevision: existingSummary.revision },
-        };
-      }
-
-      if (verdict === "noop") {
-        return { kind: "ok" as const, status: 200, summary: existingSummary };
-      }
-
-      await tx.decision.deleteMany({ where: { summaryVersionId: existingSummary.id } });
-      await tx.actionItem.deleteMany({ where: { summaryVersionId: existingSummary.id } });
-
-      const updated = await tx.summaryVersion.update({
-        where: { id: existingSummary.id },
-        data: {
-          templateId: body.templateId,
-          summary: body.summary,
-          openQuestionsJson: body.openQuestions,
-          topicsJson: body.topics,
-          revision: existingSummary.revision + 1,
-          decisions: {
-            create: body.decisions.map((d) => ({
-              id: d.id,
-              text: d.text,
-              segmentIdsJson: d.segmentIds,
-              status: d.status,
-            })),
-          },
-          actionItems: {
-            create: body.actionItems.map((a) => ({
-              id: a.id,
-              title: a.title,
-              assignee: a.assignee,
-              dueDate: a.dueDate,
-              segmentIdsJson: a.segmentIds,
-              status: a.status,
-            })),
-          },
-        },
-        include: {
-          decisions: { orderBy: { id: "asc" } },
-          actionItems: { orderBy: { id: "asc" } },
-        },
-      });
-
-      return { kind: "ok" as const, status: 200, summary: updated };
-    });
+      throw err;
+    }
 
     if (outcome.kind === "error") {
       return reply
@@ -1425,126 +1469,179 @@ export function registerMeetingRoutes(
     }
     const body = parsed.data;
 
-    const outcome = await prisma.$transaction(async (tx) => {
-      await acquireMeetingAdvisoryLock(tx, meetingId);
-
-      const access = await loadMeetingAccess(tx, meetingId, auth.userId);
-      if (access.kind === "missing") {
-        return access.error;
-      }
-
-      const decision = authorizeMeetingShare(access.actor, access.target);
-      if (!decision.allowed) {
-        return {
-          kind: "error" as const,
-          status: decision.status,
-          code: decision.code,
-          message:
-            decision.status === 404
-              ? "Reunião não encontrada."
-              : "Sem permissão para alterar compartilhamento desta reunião.",
+    type SharingOutcome =
+      | { kind: "retry"; workspaceId: string }
+      | {
+          kind: "error";
+          status: number;
+          code: string;
+          message: string;
+          details?: Record<string, unknown>;
+        }
+      | {
+          kind: "ok";
+          visibility: string;
+          sharedWithUserIds: string[];
+          syncRevision: number;
         };
-      }
 
-      const targetShareUserIds =
-        body.visibility !== "shared"
-          ? []
-          : [
-              ...new Set(
-                (body.sharedWithUserIds ?? []).filter(
-                  (uid) => isValidUuid(uid) && uid !== access.meeting.ownerId,
-                ),
-              ),
-            ];
+    let knownWorkspaceId: string | null = null;
+    let outcome: SharingOutcome = {
+      kind: "error",
+      status: 404,
+      code: "not_found",
+      message: "Reunião não encontrada.",
+    };
 
-      if (targetShareUserIds.length > 0) {
-        const activeMembers = await tx.membership.findMany({
-          where: {
-            workspaceId: access.meeting.workspaceId,
-            userId: { in: targetShareUserIds },
-          },
-          select: { userId: true },
-        });
-        if (activeMembers.length !== targetShareUserIds.length) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      outcome = await prisma.$transaction(async (tx): Promise<SharingOutcome> => {
+        // Hierarquia estrita de locks (Level 1 -> Level 2) para evitar deadlock E impedir
+        // MeetingShare residual em corrida com DELETE /v1/workspaces/:id/members/:userId:
+        // adquire FOR SHARE no workspace ANTES do advisory lock da reunião.
+        let lockedWorkspaceId: string | null = knownWorkspaceId;
+        if (!lockedWorkspaceId) {
+          const meta = await tx.meeting.findUnique({
+            where: { id: meetingId },
+            select: { workspaceId: true },
+          });
+          lockedWorkspaceId = meta?.workspaceId ?? null;
+        }
+        if (lockedWorkspaceId) {
+          await acquireWorkspaceShareLock(tx, lockedWorkspaceId);
+        }
+
+        await acquireMeetingAdvisoryLock(tx, meetingId);
+
+        const access = await loadMeetingAccess(tx, meetingId, auth.userId);
+        if (access.kind === "missing") {
+          return access.error;
+        }
+
+        if (lockedWorkspaceId !== access.meeting.workspaceId) {
+          return { kind: "retry", workspaceId: access.meeting.workspaceId };
+        }
+
+        const decision = authorizeMeetingShare(access.actor, access.target);
+        if (!decision.allowed) {
           return {
-            kind: "error" as const,
-            status: 400,
-            code: "validation_error",
-            message: "Todos os usuários compartilhados devem ser membros ativos do workspace.",
+            kind: "error",
+            status: decision.status,
+            code: decision.code,
+            message:
+              decision.status === 404
+                ? "Reunião não encontrada."
+                : "Sem permissão para alterar compartilhamento desta reunião.",
           };
         }
-      }
 
-      const currentShareIds = access.meeting.shares.map((s) => s.userId);
-      const samePayload =
-        access.meeting.visibility === body.visibility &&
-        sortedStringArraysEqual(currentShareIds, targetShareUserIds);
+        const targetShareUserIds =
+          body.visibility !== "shared"
+            ? []
+            : [
+                ...new Set(
+                  (body.sharedWithUserIds ?? []).filter(
+                    (uid) => isValidUuid(uid) && uid !== access.meeting.ownerId,
+                  ),
+                ),
+              ];
 
-      const verdict = evaluateOptimisticRevision({
-        currentRevision: access.meeting.syncRevision,
-        baseRevision: body.baseRevision,
-        samePayload,
-      });
+        if (targetShareUserIds.length > 0) {
+          const activeMembers = await tx.membership.findMany({
+            where: {
+              workspaceId: access.meeting.workspaceId,
+              userId: { in: targetShareUserIds },
+            },
+            select: { userId: true },
+          });
+          if (activeMembers.length !== targetShareUserIds.length) {
+            return {
+              kind: "error",
+              status: 400,
+              code: "validation_error",
+              message: "Todos os usuários compartilhados devem ser membros ativos do workspace.",
+            };
+          }
+        }
 
-      if (verdict === "conflict") {
-        return {
-          kind: "error" as const,
-          status: 409,
-          code: "stale_revision",
-          message: "Revisão da reunião está desatualizada.",
-          details: { currentRevision: access.meeting.syncRevision },
-        };
-      }
+        const currentShareIds = access.meeting.shares.map((s) => s.userId);
+        const samePayload =
+          access.meeting.visibility === body.visibility &&
+          sortedStringArraysEqual(currentShareIds, targetShareUserIds);
 
-      if (verdict === "noop") {
-        return {
-          kind: "ok" as const,
-          visibility: access.meeting.visibility,
-          sharedWithUserIds: currentShareIds,
-          syncRevision: access.meeting.syncRevision,
-        };
-      }
-
-      await tx.meetingShare.deleteMany({ where: { meetingId } });
-      if (targetShareUserIds.length > 0) {
-        await tx.meetingShare.createMany({
-          data: targetShareUserIds.map((userId) => ({
-            meetingId,
-            userId,
-            grantedById: auth.userId,
-          })),
-          skipDuplicates: true,
+        const verdict = evaluateOptimisticRevision({
+          currentRevision: access.meeting.syncRevision,
+          baseRevision: body.baseRevision,
+          samePayload,
         });
+
+        if (verdict === "conflict") {
+          return {
+            kind: "error",
+            status: 409,
+            code: "stale_revision",
+            message: "Revisão da reunião está desatualizada.",
+            details: { currentRevision: access.meeting.syncRevision },
+          };
+        }
+
+        if (verdict === "noop") {
+          return {
+            kind: "ok",
+            visibility: access.meeting.visibility,
+            sharedWithUserIds: currentShareIds,
+            syncRevision: access.meeting.syncRevision,
+          };
+        }
+
+        await tx.meetingShare.deleteMany({ where: { meetingId } });
+        if (targetShareUserIds.length > 0) {
+          await tx.meetingShare.createMany({
+            data: targetShareUserIds.map((userId) => ({
+              meetingId,
+              userId,
+              grantedById: auth.userId,
+            })),
+            skipDuplicates: true,
+          });
+        }
+
+        const updated = await tx.meeting.update({
+          where: { id: meetingId },
+          data: {
+            visibility: body.visibility,
+            syncRevision: access.meeting.syncRevision + 1,
+          },
+          select: { visibility: true, syncRevision: true },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            workspaceId: access.meeting.workspaceId,
+            actorId: auth.userId,
+            action: "meeting.sharing.updated",
+            resourceType: "meeting",
+            resourceId: meetingId,
+          },
+        });
+
+        return {
+          kind: "ok",
+          visibility: updated.visibility,
+          sharedWithUserIds: targetShareUserIds,
+          syncRevision: updated.syncRevision,
+        };
+      });
+
+      if (outcome.kind !== "retry") break;
+      knownWorkspaceId = outcome.workspaceId;
+    }
+
+    if (outcome.kind !== "ok") {
+      if (outcome.kind === "retry") {
+        return reply
+          .code(409)
+          .send(createApiError("conflict", "Conflito concorrente ao atualizar compartilhamento."));
       }
-
-      const updated = await tx.meeting.update({
-        where: { id: meetingId },
-        data: {
-          visibility: body.visibility,
-          syncRevision: access.meeting.syncRevision + 1,
-        },
-        select: { visibility: true, syncRevision: true },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          workspaceId: access.meeting.workspaceId,
-          actorId: auth.userId,
-          action: "meeting.sharing.updated",
-          resourceType: "meeting",
-          resourceId: meetingId,
-        },
-      });
-
-      return {
-        kind: "ok" as const,
-        visibility: updated.visibility,
-        sharedWithUserIds: targetShareUserIds,
-        syncRevision: updated.syncRevision,
-      };
-    });
-
-    if (outcome.kind === "error") {
       return reply
         .code(outcome.status)
         .send(createApiError(outcome.code, outcome.message, outcome.details));

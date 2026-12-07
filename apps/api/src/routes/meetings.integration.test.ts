@@ -785,6 +785,19 @@ describe("@pauta/api (PostgreSQL integration — meetings sync, sharing & deleti
     // Eve (owner de OUTRO workspace) recebe 404 em todas (nunca 410 nem recria!).
     expect(await hitAllWriteRoutes(eve.accessToken, ws2)).toEqual([404, 404, 404, 404, 404]);
 
+    // Rebaixa Alice (autora da exclusão) para viewer: passa a receber 403 em todas as rotas mutadoras.
+    expect(
+      (
+        await app.inject({
+          method: "PATCH",
+          url: `/v1/workspaces/${ws1}/members/${alice.user.id}`,
+          headers: { authorization: `Bearer ${bob.accessToken}` },
+          payload: { role: "viewer" },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(await hitAllWriteRoutes(alice.accessToken, ws1)).toEqual([403, 403, 403, 403, 403]);
+
     // Remove Alice do ws1: como ex-membro, passa a receber 404 em todas as rotas (nunca 410).
     expect(
       (
@@ -1115,6 +1128,251 @@ describe("@pauta/api (PostgreSQL integration — meetings sync, sharing & deleti
     expect(foreignCollisionRes.json().error.message).toBe(divergentRes.json().error.message);
     expect(foreignCollisionRes.json().error.message).not.toMatch(/outra reuni/i);
 
+    // Duplicata no mesmo lote, divergência e colisão entre reuniões para gaps.
+    const dupGapId = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mA}/segments`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            gaps: [
+              {
+                id: dupGapId,
+                kind: "stream_drop",
+                source: "microphone",
+                startMs: 100,
+                durationMs: 200,
+                reason: "r1",
+              },
+              {
+                id: dupGapId,
+                kind: "stream_drop",
+                source: "microphone",
+                startMs: 100,
+                durationMs: 300,
+                reason: "r2",
+              },
+            ],
+          },
+        })
+      ).statusCode,
+    ).toBe(400);
+
+    const gapA = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mA}/segments`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            gaps: [
+              {
+                id: gapA,
+                kind: "network_drop",
+                source: "system",
+                startMs: 200,
+                durationMs: 400,
+                reason: "drop",
+              },
+            ],
+          },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const divergentGap = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mA}/segments`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+      payload: {
+        gaps: [
+          {
+            id: gapA,
+            kind: "network_drop",
+            source: "system",
+            startMs: 200,
+            durationMs: 999,
+            reason: "changed",
+          },
+        ],
+      },
+    });
+    expect(divergentGap.statusCode).toBe(409);
+
+    const foreignGap = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${mB}/segments`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+      payload: {
+        gaps: [
+          {
+            id: gapA,
+            kind: "network_drop",
+            source: "system",
+            startMs: 200,
+            durationMs: 400,
+            reason: "drop",
+          },
+        ],
+      },
+    });
+    expect(foreignGap.statusCode).toBe(409);
+    expect(foreignGap.json().error.message).toBe(divergentGap.json().error.message);
+    expect(foreignGap.json().error.message).not.toMatch(/outra reuni/i);
+
+    // Colisão de summaryVersionId, decision.id e actionItem.id entre reuniões -> 409 uniforme sem vazar.
+    const sumA = createLocalId();
+    const decA = createLocalId();
+    const actA = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mA}/summary`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            summaryVersionId: sumA,
+            templateId: "general",
+            summary: "Resumo A",
+            decisions: [{ id: decA, text: "D1", segmentIds: [segA], status: "pending_review" }],
+            actionItems: [
+              {
+                id: actA,
+                title: "A1",
+                assignee: null,
+                dueDate: null,
+                segmentIds: [segA],
+                status: "pending_review",
+              },
+            ],
+            openQuestions: [],
+            topics: [],
+          },
+        })
+      ).statusCode,
+    ).toBe(201);
+
+    const segB = createLocalId();
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${mB}/segments`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            segments: [{ id: segB, startMs: 0, endMs: 500, text: "seg B", source: "system" }],
+          },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    for (const collisionPayload of [
+      {
+        summaryVersionId: sumA,
+        templateId: "general",
+        summary: "Resumo B",
+        decisions: [],
+        actionItems: [],
+        openQuestions: [],
+        topics: [],
+      },
+      {
+        summaryVersionId: createLocalId(),
+        templateId: "general",
+        summary: "Resumo B",
+        decisions: [{ id: decA, text: "D1", segmentIds: [segB], status: "pending_review" }],
+        actionItems: [],
+        openQuestions: [],
+        topics: [],
+      },
+      {
+        summaryVersionId: createLocalId(),
+        templateId: "general",
+        summary: "Resumo B",
+        decisions: [],
+        actionItems: [
+          {
+            id: actA,
+            title: "A1",
+            assignee: null,
+            dueDate: null,
+            segmentIds: [segB],
+            status: "pending_review",
+          },
+        ],
+        openQuestions: [],
+        topics: [],
+      },
+    ]) {
+      const res = await app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${mB}/summary`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        payload: collisionPayload,
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error.message).toBe("Conflito de identificador no resumo.");
+      expect(res.json().error.message).not.toMatch(/outra reuni/i);
+    }
+
+    // Colisão concorrente entre reuniões diferentes: exatamente um vence e o outro recebe 409 (nunca 200 silencioso nem 500 P2002).
+    const raceSegId = createLocalId();
+    const [segRaceA, segRaceB] = await Promise.all([
+      app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${mA}/segments`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        payload: {
+          segments: [{ id: raceSegId, startMs: 2000, endMs: 2500, text: "race", source: "system" }],
+        },
+      }),
+      app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${mB}/segments`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        payload: {
+          segments: [{ id: raceSegId, startMs: 2000, endMs: 2500, text: "race", source: "system" }],
+        },
+      }),
+    ]);
+    expect([segRaceA.statusCode, segRaceB.statusCode].sort()).toEqual([200, 409]);
+
+    const raceSumId = createLocalId();
+    const [sumRaceA, sumRaceB] = await Promise.all([
+      app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${mA}/summary`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        payload: {
+          summaryVersionId: raceSumId,
+          templateId: "general",
+          summary: "Race A",
+          decisions: [],
+          actionItems: [],
+          openQuestions: [],
+          topics: [],
+        },
+      }),
+      app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${mB}/summary`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        payload: {
+          summaryVersionId: raceSumId,
+          templateId: "general",
+          summary: "Race B",
+          decisions: [],
+          actionItems: [],
+          openQuestions: [],
+          topics: [],
+        },
+      }),
+    ]);
+    expect([sumRaceA.statusCode, sumRaceB.statusCode].sort()).toEqual([201, 409]);
+
     // 3. Paginação determinística em empate de startedAt (limit=1, limit=50, limit=51 -> 400).
     const tiePage1 = await app.inject({
       method: "GET",
@@ -1221,6 +1479,66 @@ describe("@pauta/api (PostgreSQL integration — meetings sync, sharing & deleti
       expect(removeRes.statusCode).toBe(204);
       expect([200, 404, 410]).toContain(shareRes.statusCode);
       expect([204, 404]).toContain(deleteRes.statusCode);
+
+      // Corrida específica contra MeetingShare residual: owner compartilha sua própria reunião
+      // com um membro que está sendo removido simultaneamente. Ao fim, zero shares residuais!
+      const recipient = await setupUser(`lock-recip-${i}@example.com`, `Recip ${i}`);
+      expect(
+        (
+          await app.inject({
+            method: "POST",
+            url: `/v1/workspaces/${workspaceId}/members`,
+            headers: { authorization: `Bearer ${owner.accessToken}` },
+            payload: { email: `lock-recip-${i}@example.com`, role: "member" },
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      const ownerMeetingId = createLocalId();
+      expect(
+        (
+          await app.inject({
+            method: "PUT",
+            url: `/v1/meetings/${ownerMeetingId}`,
+            headers: { authorization: `Bearer ${owner.accessToken}` },
+            payload: {
+              workspaceId,
+              title: `Owner Meeting ${i}`,
+              visibility: "private",
+              status: "transcribed",
+              startedAt: "2026-12-06T20:10:00.000Z",
+            },
+          })
+        ).statusCode,
+      ).toBe(201);
+
+      const [removeRecipRes, shareToRecipRes] = await Promise.all([
+        app.inject({
+          method: "DELETE",
+          url: `/v1/workspaces/${workspaceId}/members/${recipient.user.id}`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+        }),
+        app.inject({
+          method: "PUT",
+          url: `/v1/meetings/${ownerMeetingId}/sharing`,
+          headers: { authorization: `Bearer ${owner.accessToken}` },
+          payload: {
+            visibility: "shared",
+            sharedWithUserIds: [recipient.user.id],
+            baseRevision: 1,
+          },
+        }),
+      ]);
+
+      expect(removeRecipRes.statusCode).toBe(204);
+      // Ou /sharing rodou antes (200) e DELETE member revogou o share em seguida,
+      // ou DELETE member rodou antes e /sharing viu que o destinatário já não é membro (400).
+      expect([200, 400]).toContain(shareToRecipRes.statusCode);
+      expect(
+        await db.prisma.meetingShare.count({
+          where: { userId: recipient.user.id, meeting: { workspaceId } },
+        }),
+      ).toBe(0);
     }
   });
 });

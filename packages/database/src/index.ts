@@ -100,3 +100,22 @@ export async function acquireWorkspaceRowLock(
   `;
   return rows.length > 0;
 }
+
+/**
+ * Adquire lock compartilhado (`FOR SHARE`) na linha do workspace para operações que
+ * criam `MeetingShare` referenciando membros ativos (`PUT /v1/meetings/:id/sharing`).
+ *
+ * - Compatível com outros `FOR SHARE` e `FOR KEY SHARE` (não serializa `/sharing` entre si).
+ * - Incompatível com `FOR NO KEY UPDATE` de `acquireWorkspaceRowLock`, garantindo que
+ *   nenhum `MeetingShare` residual seja gravado em corrida com `DELETE /workspaces/:id/members/:userId`.
+ * - Deve ser adquirido ANTES de `acquireMeetingAdvisoryLock` para manter hierarquia estrita sem deadlock.
+ */
+export async function acquireWorkspaceShareLock(
+  tx: TransactionClient,
+  workspaceId: string,
+): Promise<boolean> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId}::uuid FOR SHARE
+  `;
+  return rows.length > 0;
+}
