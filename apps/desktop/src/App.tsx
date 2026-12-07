@@ -75,6 +75,17 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [view, setView] = useState<ViewState>({ kind: "empty" });
   const [selectedDetail, setSelectedDetail] = useState<MeetingDetailDto | null>(null);
+  // Geração do escopo da conta Pauta: muda a cada reconciliação de conta/workspace e a
+  // cada troca de usuário ou workspace, descartando respostas de pergunta em voo (Spec 006).
+  const [scopeGeneration, setScopeGeneration] = useState(0);
+  const scopeUserId = appStatus?.account?.connected ? appStatus.account.userId : null;
+  const scopeWorkspaceId = appStatus?.account?.connected
+    ? appStatus.account.activeWorkspaceId
+    : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a geração muda quando conta ou workspace mudam.
+  useEffect(() => {
+    setScopeGeneration((g) => g + 1);
+  }, [scopeUserId, scopeWorkspaceId]);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -389,6 +400,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   };
 
   const reconcileAccountAndMeetings = async () => {
+    setScopeGeneration((g) => g + 1);
     const [status, list] = await Promise.all([
       backend.getAppStatus().catch(() => null),
       backend.listMeetings().catch(() => null),
@@ -759,6 +771,23 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     return saved;
   };
 
+  /** A pergunta só aparece para reunião sincronizada do workspace ativo, com conta conectada. */
+  const questionScopeKeyFor = (meeting: MeetingDetailDto["meeting"]): string | null => {
+    const account = appStatus?.account;
+    if (!backend.askMeetingQuestion || !account?.connected) return null;
+    if (!account.userId || !account.activeWorkspaceId) return null;
+    if (meeting.workspaceId !== account.activeWorkspaceId) return null;
+    if (!meeting.syncedAt && !meeting.remoteReadonly) return null;
+    return `${account.userId}|${account.activeWorkspaceId}#${scopeGeneration}`;
+  };
+
+  const handleAskQuestion = async (meetingId: string, question: string) => {
+    if (!backend.askMeetingQuestion) {
+      throw { code: "not_supported", message: "Perguntas não estão disponíveis nesta versão." };
+    }
+    return backend.askMeetingQuestion(meetingId, question);
+  };
+
   const handleGenerateSummary = async (meetingId: string, templateId: string) => {
     const version = await backend.generateMeetingSummary(meetingId, templateId);
     const [detail] = await Promise.all([backend.getMeeting(meetingId), refreshMeetings()]);
@@ -930,6 +959,8 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             onSaveCustomTemplate={handleSaveCustomTemplate}
             onUpdateActionItem={handleUpdateActionItem}
             onUpdateDecisionStatus={handleUpdateDecisionStatus}
+            questionScopeKey={questionScopeKeyFor(selectedDetail.meeting)}
+            onAskQuestion={handleAskQuestion}
           />
         ) : (
           <div className="animate-surface-in flex flex-1 flex-col items-center justify-center p-8 text-center">

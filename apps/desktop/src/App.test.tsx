@@ -4,6 +4,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
+import { MeetingQuestionPanel } from "./components/MeetingQuestionPanel.tsx";
 import type {
   ActionItemStatus,
   AppStatus,
@@ -12,6 +13,7 @@ import type {
   DownloadProgress,
   GapEventPayload,
   LevelEventPayload,
+  MeetingAnswer,
   MeetingDetailDto,
   MeetingDto,
   ModelInfo,
@@ -2036,5 +2038,239 @@ describe("Pauta Desktop UI (Spec 005 — Conta, Workspaces, Sync e Compartilhame
     expect(
       await screen.findByRole("button", { name: /Entrar na conta Pauta/i }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("Pauta Desktop UI (Spec 006 — pergunta com citação)", () => {
+  const WORKSPACE_ID = "00000000-0000-7000-8000-0000000000aa";
+  const USER_ID = "00000000-0000-7000-8000-00000000000a";
+
+  const CONNECTED_STATUS: AppStatus = {
+    ...READY_STATUS,
+    codexConnected: true,
+    codexAccountLabel: "dev@example.com",
+    account: {
+      connected: true,
+      sessionExpired: false,
+      apiBaseUrl: "http://127.0.0.1:3000",
+      userId: USER_ID,
+      userEmail: "dev@example.com",
+      userName: "Dev",
+      activeWorkspaceId: WORKSPACE_ID,
+      activeWorkspaceName: "Time",
+      activeWorkspaceRole: "member",
+      pendingSyncCount: 0,
+      lastSyncedAt: null,
+    },
+  };
+
+  function syncedMeeting(overrides: Partial<MeetingDetailDto["meeting"]> = {}): MeetingDetailDto {
+    return {
+      meeting: {
+        id: "m-sync-1",
+        title: "Renovação do contrato",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-07T10:00:00Z",
+        endedAt: "2026-12-07T10:30:00Z",
+        durationMs: 1_800_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 2,
+        workspaceId: WORKSPACE_ID,
+        visibility: "workspace",
+        ownerId: USER_ID,
+        syncRevision: 1,
+        syncedAt: "2026-12-07T10:31:00Z",
+        remoteReadonly: false,
+        ...overrides,
+      },
+      segments: [
+        {
+          id: "seg-abertura",
+          source: "microphone",
+          startMs: 0,
+          endMs: 4_000,
+          text: "Bom dia a todos.",
+          final: true,
+        },
+        {
+          id: "seg-prazo",
+          source: "system",
+          startMs: 65_000,
+          endMs: 69_000,
+          text: "O prazo do contrato ficou para quinze de março.",
+          final: true,
+        },
+      ],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    };
+  }
+
+  const ANSWERED: MeetingAnswer = {
+    status: "answered",
+    answer: "O prazo ficou para quinze de março.",
+    citations: [
+      {
+        label: "S1",
+        meetingId: "m-sync-1",
+        meetingTitle: "Renovação do contrato",
+        segmentId: "seg-prazo",
+        startMs: 65_000,
+        endMs: 69_000,
+      },
+    ],
+  };
+
+  it("só envia ao selecionar Perguntar, mostra a resposta e o clique na fonte destaca o trecho no timestamp", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(CONNECTED_STATUS, [syncedMeeting()]);
+    const ask = vi.fn(async () => structuredClone(ANSWERED));
+    backend.askMeetingQuestion = ask;
+    render(<App backend={backend} />);
+
+    await user.click(await screen.findByText("Renovação do contrato"));
+    expect(
+      await screen.findByText(/pergunta e os trechos autorizados recuperados desta reunião/i),
+    ).toBeInTheDocument();
+    const field = screen.getByLabelText(/Pergunta sobre a reunião/i);
+    await user.type(field, "Qual é o prazo do contrato?");
+    expect(ask).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask).toHaveBeenCalledWith("m-sync-1", "Qual é o prazo do contrato?");
+    expect(await screen.findByText("O prazo ficou para quinze de março.")).toBeInTheDocument();
+
+    const source = screen.getByRole("button", { name: /Fonte S1 01:05 — Renovação do contrato/i });
+    expect(source).toHaveTextContent("01:05");
+
+    const scrollIntoViewMock = vi.fn();
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+    try {
+      await user.click(screen.getByRole("button", { name: /^Transcrição/i }));
+      await user.click(source);
+      const node = document.querySelector('[data-segment-id="seg-prazo"]');
+      expect(node).toHaveAttribute("data-highlighted", "true");
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
+  it("mostra insuficiência de evidência e erros 429/403 sem alterar a transcrição", async () => {
+    const user = userEvent.setup();
+    const { backend } = createMockBackend(CONNECTED_STATUS, [syncedMeeting()]);
+    const ask = vi
+      .fn<NonNullable<typeof backend.askMeetingQuestion>>()
+      .mockResolvedValueOnce({ status: "insufficient_evidence", answer: null, citations: [] })
+      .mockRejectedValueOnce({
+        code: "subscription_sharing_usage_limit_exceeded",
+        message: "limite de uso do plano ChatGPT atingido (429); tente novamente mais tarde",
+      })
+      .mockRejectedValueOnce({
+        code: "subscription_sharing_user_not_eligible",
+        message: "sua conta ChatGPT não está elegível para o uso via Codex App Server (403)",
+      });
+    backend.askMeetingQuestion = ask;
+    render(<App backend={backend} />);
+
+    await user.click(await screen.findByText("Renovação do contrato"));
+    await user.type(screen.getByLabelText(/Pergunta sobre a reunião/i), "Quem assinou?");
+    const button = screen.getByRole("button", { name: /^Perguntar$/i });
+
+    await user.click(button);
+    expect(await screen.findByText(/Não há evidência suficiente/i)).toBeInTheDocument();
+
+    await user.click(button);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/429/);
+    await user.click(button);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/403/));
+
+    // A transcrição continua íntegra e a reunião não muda de status.
+    expect(screen.getByText("O prazo do contrato ficou para quinze de março.")).toBeInTheDocument();
+    expect(backend.generateMeetingSummary).not.toHaveBeenCalled();
+  });
+
+  it("não oferece pergunta sem conta/workspace, em reunião local não sincronizada ou de outro workspace; sem Codex pede conexão", async () => {
+    const user = userEvent.setup();
+    const cases: Array<[AppStatus, MeetingDetailDto]> = [
+      [READY_STATUS, syncedMeeting()],
+      [CONNECTED_STATUS, syncedMeeting({ syncedAt: null, workspaceId: null })],
+      [CONNECTED_STATUS, syncedMeeting({ workspaceId: "00000000-0000-7000-8000-0000000000bb" })],
+    ];
+    for (const [status, meeting] of cases) {
+      const { backend } = createMockBackend(status, [meeting]);
+      backend.askMeetingQuestion = vi.fn(async () => structuredClone(ANSWERED));
+      render(<App backend={backend} />);
+      await user.click(await screen.findByText("Renovação do contrato"));
+      expect(await screen.findByLabelText(/Anotações manuais/i)).toBeInTheDocument();
+      expect(screen.queryByLabelText(/Pergunta sobre a reunião/i)).not.toBeInTheDocument();
+      cleanup();
+    }
+
+    const { backend } = createMockBackend(
+      { ...CONNECTED_STATUS, codexConnected: false, codexAccountLabel: null },
+      [syncedMeeting()],
+    );
+    const ask = vi.fn(async () => structuredClone(ANSWERED));
+    backend.askMeetingQuestion = ask;
+    render(<App backend={backend} />);
+    await user.click(await screen.findByText("Renovação do contrato"));
+    await user.type(await screen.findByLabelText(/Pergunta sobre a reunião/i), "Qual o prazo?");
+    expect(screen.getByRole("button", { name: /^Perguntar$/i })).toBeDisabled();
+    expect(screen.getByText(/Conecte sua conta ChatGPT/i)).toBeInTheDocument();
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("descarta resposta em voo quando o escopo muda (inclusive A → B → A) e limpa a resposta exibida", async () => {
+    const user = userEvent.setup();
+    let resolveAsk: (a: MeetingAnswer) => void = () => {};
+    const onAsk = vi.fn(
+      () =>
+        new Promise<MeetingAnswer>((resolve) => {
+          resolveAsk = resolve;
+        }),
+    );
+    const props = {
+      meetingId: "m-sync-1",
+      codexConnected: true,
+      segmentIds: ["seg-prazo"],
+      onAsk,
+      onSelectCitation: vi.fn(),
+      onOpenSettings: vi.fn(),
+    };
+    const { rerender } = render(<MeetingQuestionPanel {...props} scopeKey="A|ws#1" />);
+    await user.type(screen.getByLabelText(/Pergunta sobre a reunião/i), "Qual o prazo?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+
+    // A → B → A durante o turno: a chave volta igual, mas a geração mudou.
+    rerender(<MeetingQuestionPanel {...props} scopeKey="B|ws#2" />);
+    rerender(<MeetingQuestionPanel {...props} scopeKey="A|ws#3" />);
+    await act(async () => resolveAsk(structuredClone(ANSWERED)));
+    expect(screen.queryByText("O prazo ficou para quinze de março.")).not.toBeInTheDocument();
+
+    // Resposta exibida é limpa ao trocar de escopo.
+    await user.type(screen.getByLabelText(/Pergunta sobre a reunião/i), "Qual o prazo?");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    await act(async () => resolveAsk(structuredClone(ANSWERED)));
+    expect(screen.getByText("O prazo ficou para quinze de março.")).toBeInTheDocument();
+    rerender(<MeetingQuestionPanel {...props} scopeKey="B|ws#4" />);
+    expect(screen.queryByText("O prazo ficou para quinze de março.")).not.toBeInTheDocument();
+
+    // Citação de trecho ausente do detalhe autorizado não navega.
+    rerender(<MeetingQuestionPanel {...props} scopeKey="B|ws#4" segmentIds={[]} />);
+    await user.type(screen.getByLabelText(/Pergunta sobre a reunião/i), "x");
+    await user.click(screen.getByRole("button", { name: /^Perguntar$/i }));
+    await act(async () => resolveAsk(structuredClone(ANSWERED)));
+    await user.click(screen.getByRole("button", { name: /Fonte S1 01:05/i }));
+    expect(props.onSelectCitation).not.toHaveBeenCalled();
+    expect(screen.getByText(/Trecho indisponível/i)).toBeInTheDocument();
   });
 });

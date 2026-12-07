@@ -107,6 +107,24 @@ export interface SummaryVersion {
   createdAt: string;
 }
 
+export type MeetingAnswerStatus = "answered" | "insufficient_evidence";
+
+/** Fonte de uma resposta; título e timestamp vêm da API, nunca do Codex. */
+export interface MeetingCitation {
+  label: string;
+  meetingId: string;
+  meetingTitle: string;
+  segmentId: string;
+  startMs: number;
+  endMs: number;
+}
+
+export interface MeetingAnswer {
+  status: MeetingAnswerStatus;
+  answer: string | null;
+  citations: MeetingCitation[];
+}
+
 export interface CodexStatus {
   connected: boolean;
   accountLabel: string | null;
@@ -236,6 +254,7 @@ export interface DesktopBackend {
     instructions: string,
   ): Promise<SummaryTemplate>;
   generateMeetingSummary(meetingId: string, templateId: string): Promise<SummaryVersion>;
+  askMeetingQuestion?(meetingId: string, question: string): Promise<MeetingAnswer>;
   updateActionItem(
     id: string,
     title: string,
@@ -344,6 +363,8 @@ export function createTauriBackend(): DesktopBackend {
       invoke<SummaryTemplate>("save_custom_template", { id, name, instructions }),
     generateMeetingSummary: (meetingId, templateId) =>
       invoke<SummaryVersion>("generate_meeting_summary", { meetingId, templateId }),
+    askMeetingQuestion: (meetingId, question) =>
+      invoke<MeetingAnswer>("ask_meeting_question", { meetingId, question }),
     updateActionItem: (id, title, assignee, dueDate, status) =>
       invoke<void>("update_action_item", { id, title, assignee, dueDate, status }),
     updateDecisionStatus: (id, status) => invoke<void>("update_decision_status", { id, status }),
