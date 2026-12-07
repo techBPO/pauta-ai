@@ -1,0 +1,207 @@
+import { createServer } from "node:net";
+import { describe, expect, it } from "vitest";
+import {
+  checkTcpReachable,
+  parseDisposablePostgresTarget,
+  planDatabaseVerifySteps,
+} from "./db-verify.mjs";
+
+describe("parseDisposablePostgresTarget", () => {
+  it("aceita URLs PostgreSQL descartáveis em loopback e host de serviço local", () => {
+    expect(
+      parseDisposablePostgresTarget("postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_test"),
+    ).toEqual({
+      host: "127.0.0.1",
+      port: 5432,
+      database: "pauta_test",
+    });
+
+    expect(parseDisposablePostgresTarget("postgres://pauta:dev@localhost/pauta_dev")).toEqual({
+      host: "localhost",
+      port: 5432,
+      database: "pauta_dev",
+    });
+
+    expect(parseDisposablePostgresTarget("postgresql://pauta:dev@postgres:5433/pauta_ci")).toEqual({
+      host: "postgres",
+      port: 5433,
+      database: "pauta_ci",
+    });
+
+    expect(parseDisposablePostgresTarget("postgresql://pauta:dev@[::1]:5432/pauta_v6")).toEqual({
+      host: "::1",
+      port: 5432,
+      database: "pauta_v6",
+    });
+  });
+
+  it("rejeita protocolos que não sejam PostgreSQL, URLs inválidas ou sem nome de banco", () => {
+    expect(() => parseDisposablePostgresTarget("http://127.0.0.1:5432/pauta")).toThrow(
+      /PostgreSQL/i,
+    );
+    expect(() => parseDisposablePostgresTarget("nao-e-uma-url")).toThrow(/inválida/i);
+    expect(() => parseDisposablePostgresTarget("postgresql://pauta:dev@127.0.0.1:5432/")).toThrow(
+      /banco/i,
+    );
+  });
+
+  it("rejeita hosts remotos para impedir migrations em banco real (AGENTS.md)", () => {
+    expect(() =>
+      parseDisposablePostgresTarget("postgresql://user:pass@prod.db.example.com:5432/pauta"),
+    ).toThrow(/descartável/i);
+    expect(() =>
+      parseDisposablePostgresTarget("postgresql://user:pass@10.0.0.5:5432/pauta"),
+    ).toThrow(/descartável/i);
+  });
+});
+
+describe("planDatabaseVerifySteps", () => {
+  it("retorna mode=none quando não há pacotes de banco nem exigência de CI", () => {
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: false,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: false,
+      hasDatabaseIntegrationScript: false,
+      hasApiIntegrationScript: false,
+      databaseUrl: "",
+      requireDbTests: false,
+    });
+
+    expect(plan.mode).toBe("none");
+    expect(plan.steps).toEqual([]);
+  });
+
+  it("retorna mode=probe_only na Fatia 0 quando PAUTA_REQUIRE_DB_TESTS=1 e DATABASE_URL descartável está presente", () => {
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: false,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: false,
+      hasDatabaseIntegrationScript: false,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_test",
+      requireDbTests: true,
+    });
+
+    expect(plan.mode).toBe("probe_only");
+    expect(plan.target).toEqual({
+      host: "127.0.0.1",
+      port: 5432,
+      database: "pauta_test",
+    });
+    expect(plan.steps).toEqual([]);
+  });
+
+  it("falha explicitamente quando PAUTA_REQUIRE_DB_TESTS=1 e DATABASE_URL está ausente", () => {
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: true,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: true,
+      databaseUrl: "   ",
+      requireDbTests: true,
+    });
+
+    expect(plan.mode).toBe("fail");
+    expect(plan.reason).toMatch(/PAUTA_REQUIRE_DB_TESTS=1/);
+  });
+
+  it("falha explicitamente quando DATABASE_URL aponta para host remoto não descartável", () => {
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: false,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: false,
+      databaseUrl: "postgresql://pauta:secret@db.production.internal:5432/pauta",
+      requireDbTests: false,
+    });
+
+    expect(plan.mode).toBe("fail");
+    expect(plan.reason).toMatch(/descartável/i);
+  });
+
+  it("pula com aviso quando pacotes existem mas DATABASE_URL está ausente sem PAUTA_REQUIRE_DB_TESTS", () => {
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: true,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: true,
+      databaseUrl: undefined,
+      requireDbTests: false,
+    });
+
+    expect(plan.mode).toBe("skip");
+    expect(plan.steps).toEqual([]);
+  });
+
+  it("planeja migration e testes de integração na ordem correta quando pacotes e DATABASE_URL existem", () => {
+    const plan = planDatabaseVerifySteps({
+      hasDatabasePackage: true,
+      hasApiApp: true,
+      hasDatabaseMigrateScript: true,
+      hasDatabaseIntegrationScript: true,
+      hasApiIntegrationScript: true,
+      databaseUrl: "postgresql://pauta:pauta_dev_local@127.0.0.1:5432/pauta_test",
+      requireDbTests: true,
+    });
+
+    expect(plan.mode).toBe("run");
+    expect(plan.target).toEqual({
+      host: "127.0.0.1",
+      port: 5432,
+      database: "pauta_test",
+    });
+    expect(plan.steps).toEqual([
+      {
+        label: "Migrations descartáveis (@pauta/database)",
+        args: ["--filter", "@pauta/database", "run", "db:migrate:test"],
+      },
+      {
+        label: "Integração PostgreSQL (@pauta/database)",
+        args: ["--filter", "@pauta/database", "run", "test:integration"],
+      },
+      {
+        label: "Integração PostgreSQL (@pauta/api)",
+        args: ["--filter", "@pauta/api", "run", "test:integration"],
+      },
+    ]);
+  });
+});
+
+describe("checkTcpReachable", () => {
+  it("confirma conectividade TCP em porta local aberta", async () => {
+    const server = createServer();
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("falha ao obter porta local de teste");
+    }
+
+    try {
+      await expect(
+        checkTcpReachable({ host: "127.0.0.1", port: address.port, timeoutMs: 1000 }),
+      ).resolves.toBeUndefined();
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("falha com mensagem clara quando a porta está fechada", async () => {
+    const server = createServer();
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("falha ao obter porta local de teste");
+    }
+    const closedPort = address.port;
+    await new Promise((resolve) => server.close(resolve));
+
+    await expect(
+      checkTcpReachable({ host: "127.0.0.1", port: closedPort, timeoutMs: 500 }),
+    ).rejects.toThrow(/127\.0\.0\.1/);
+  });
+});

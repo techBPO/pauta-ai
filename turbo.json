@@ -1,5 +1,12 @@
 {
   "$schema": "https://turbo.build/schema.json",
+  "globalPassThroughEnv": [
+    "DATABASE_URL",
+    "PAUTA_REQUIRE_DB_TESTS",
+    "PAUTA_AUTH_SECRET",
+    "PAUTA_API_PORT",
+    "PAUTA_API_HOST"
+  ],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
@@ -10,6 +17,10 @@
     },
     "test": {
       "dependsOn": ["^build"]
+    },
+    "test:integration": {
+      "dependsOn": ["^build"],
+      "cache": false
     },
     "dev": {
       "cache": false,
