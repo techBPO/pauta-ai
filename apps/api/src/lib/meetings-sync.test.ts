@@ -26,7 +26,7 @@ describe("meetings-sync helpers (unit & property tests)", () => {
           max: new Date("2035-01-01T00:00:00.000Z"),
           noInvalidDate: true,
         }),
-        fc.string({ minLength: 1, maxLength: 64 }),
+        fc.stringMatching(/^[A-Za-z0-9._-]{1,64}$/),
         (startedAt, id) => {
           const encoded = encodeMeetingCursor(startedAt, id);
           const decoded = decodeMeetingCursor(encoded);
@@ -38,6 +38,9 @@ describe("meetings-sync helpers (unit & property tests)", () => {
 
     expect(decodeMeetingCursor("")).toBeNull();
     expect(decodeMeetingCursor("nao-eh-json-base64")).toBeNull();
+    expect(
+      decodeMeetingCursor(encodeMeetingCursor(new Date("2026-12-06T00:00:00.000Z"), "   ")),
+    ).toBeNull();
     expect(
       decodeMeetingCursor(
         Buffer.from(JSON.stringify({ startedAt: "invalid", id: "1" })).toString("base64url"),
