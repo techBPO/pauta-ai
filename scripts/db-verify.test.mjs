@@ -1,7 +1,9 @@
 import { createServer } from "node:net";
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   checkTcpReachable,
+  collectExtraDatabaseUrls,
   findForbiddenPrismaConnections,
   parseDisposablePostgresTarget,
   planDatabaseVerifySteps,
@@ -215,7 +217,7 @@ describe("planDatabaseVerifySteps", () => {
     expect(badDirect.reason).toMatch(/DIRECT_URL/);
   });
 
-  it("falha quando schema/config do Prisma declara shadowDatabaseUrl ou directUrl", () => {
+  it("falha quando schema/config do Prisma declara shadowDatabaseUrl, directUrl ou url fora de DATABASE_URL", () => {
     expect(
       findForbiddenPrismaConnections(
         'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n  shadowDatabaseUrl = env("SHADOW_DATABASE_URL")\n}',
@@ -228,6 +230,35 @@ describe("planDatabaseVerifySteps", () => {
       ),
     ).toEqual(["directUrl"]);
 
+    expect(
+      findForbiddenPrismaConnections(
+        'datasource db {\n  provider = "postgresql"\n  url = env("PROD_DATABASE_URL")\n}',
+      ),
+    ).toEqual(["url:non-DATABASE_URL"]);
+
+    expect(
+      findForbiddenPrismaConnections(
+        'export default defineConfig({ datasource: { url: "postgresql://prod.example.com:5432/pauta" } })',
+      ),
+    ).toEqual(["url:non-DATABASE_URL"]);
+
+    // Allowlist: referências exclusivas a DATABASE_URL passam limpas
+    expect(
+      findForbiddenPrismaConnections(
+        'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}',
+      ),
+    ).toEqual([]);
+    expect(
+      findForbiddenPrismaConnections(
+        'export default defineConfig({ datasource: { url: env("DATABASE_URL") } })',
+      ),
+    ).toEqual([]);
+    expect(
+      findForbiddenPrismaConnections(
+        "export default defineConfig({ datasource: { url: process.env.DATABASE_URL } })",
+      ),
+    ).toEqual([]);
+
     const plan = planDatabaseVerifySteps({
       hasDatabasePackage: true,
       hasApiApp: false,
@@ -235,11 +266,69 @@ describe("planDatabaseVerifySteps", () => {
       hasDatabaseIntegrationScript: true,
       hasApiIntegrationScript: false,
       databaseUrl: "postgresql://pauta:dev@127.0.0.1:5432/pauta_test",
-      forbiddenPrismaConnections: ["shadowDatabaseUrl"],
+      forbiddenPrismaConnections: ["url:non-DATABASE_URL"],
       requireDbTests: true,
     });
     expect(plan.mode).toBe("fail");
-    expect(plan.reason).toMatch(/shadowDatabaseUrl/);
+    expect(plan.reason).toMatch(/url:non-DATABASE_URL/);
+  });
+
+  it("propriedades (fast-check): nunca aprova host remoto, override de query ou datasource fora de DATABASE_URL", () => {
+    const allowedHosts = new Set(["127.0.0.1", "localhost", "::1", "postgres", "pauta-postgres"]);
+    const remoteHostArb = fc
+      .tuple(
+        fc.stringMatching(/^[a-z][a-z0-9-]{1,12}$/),
+        fc.constantFrom("example.com", "prod.internal", "rds.amazonaws.com", "db.localdomain"),
+      )
+      .map(([sub, domain]) => `${sub}.${domain}`)
+      .filter((host) => !allowedHosts.has(host));
+
+    fc.assert(
+      fc.property(remoteHostArb, fc.integer({ min: 1024, max: 65535 }), (host, port) => {
+        const url = `postgresql://pauta:dev@${host}:${port}/pauta_test`;
+        expect(() => parseDisposablePostgresTarget(url)).toThrow();
+      }),
+      { numRuns: 50 },
+    );
+
+    const forbiddenParamArb = fc.constantFrom(
+      "host",
+      "HOST",
+      "Host",
+      "hostaddr",
+      "HOSTADDR",
+      "port",
+      "PORT",
+      "service",
+      "SERVICE",
+    );
+    fc.assert(
+      fc.property(forbiddenParamArb, remoteHostArb, (param, value) => {
+        const url = `postgresql://pauta:dev@127.0.0.1:5432/pauta_test?${param}=${encodeURIComponent(value)}`;
+        expect(() => parseDisposablePostgresTarget(url)).toThrow();
+      }),
+      { numRuns: 50 },
+    );
+
+    const otherEnvNameArb = fc
+      .stringMatching(/^[A-Z][A-Z0-9_]{2,20}$/)
+      .filter((name) => name !== "DATABASE_URL");
+
+    fc.assert(
+      fc.property(otherEnvNameArb, (envName) => {
+        const schemaContent = `datasource db {\n  provider = "postgresql"\n  url = env("${envName}")\n}`;
+        expect(findForbiddenPrismaConnections(schemaContent)).toContain("url:non-DATABASE_URL");
+
+        const configContent = `export default defineConfig({ datasource: { url: process.env.${envName} } });`;
+        expect(findForbiddenPrismaConnections(configContent)).toContain("url:non-DATABASE_URL");
+
+        const collected = collectExtraDatabaseUrls({
+          [envName]: "postgresql://u:p@prod.example.com:5432/real",
+        });
+        expect(collected[envName]).toBe("postgresql://u:p@prod.example.com:5432/real");
+      }),
+      { numRuns: 50 },
+    );
   });
 
   it("falha explicitamente quando DATABASE_URL aponta para host remoto não descartável", () => {

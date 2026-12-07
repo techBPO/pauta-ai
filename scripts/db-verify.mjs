@@ -79,13 +79,22 @@ export function parseDisposablePostgresTarget(rawUrl, envName = "DATABASE_URL") 
   return { host, port, database };
 }
 
+const ALLOWED_PRISMA_URL_RHS =
+  /^(?:env\(\s*["']DATABASE_URL["']\s*\)|process\.env\.DATABASE_URL|process\.env\[\s*["']DATABASE_URL["']\s*\])$/;
+
 export function collectExtraDatabaseUrls(env) {
   const result = {};
   if (!env || typeof env !== "object") return result;
-  for (const key of EXTRA_DATABASE_ENV_KEYS) {
-    const value = env[key];
-    if (typeof value === "string" && value.trim()) {
-      result[key] = value.trim();
+  for (const [key, value] of Object.entries(env)) {
+    if (key === "DATABASE_URL" || typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    const looksLikeDbVar =
+      EXTRA_DATABASE_ENV_KEYS.includes(key) ||
+      /(?:DATABASE|POSTGRES|PG)_?URL$/i.test(key) ||
+      /^postgres(?:ql)?:\/\//i.test(trimmed);
+    if (looksLikeDbVar) {
+      result[key] = trimmed;
     }
   }
   return result;
@@ -93,12 +102,23 @@ export function collectExtraDatabaseUrls(env) {
 
 export function findForbiddenPrismaConnections(content) {
   if (typeof content !== "string" || !content) return [];
-  const withoutComments = content.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  // Remove comentários de bloco e linha preservando "://" dentro de literais de URL.
+  const withoutComments = content
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1");
   const found = new Set();
-  const pattern = /\b(shadowDatabaseUrl|directUrl)\b\s*[:=]/g;
-  for (const match of withoutComments.matchAll(pattern)) {
+
+  for (const match of withoutComments.matchAll(/\b(shadowDatabaseUrl|directUrl)\b\s*[:=]/g)) {
     if (match[1]) found.add(match[1]);
   }
+
+  for (const match of withoutComments.matchAll(/\burl\b\s*[:=]\s*([^\n\r,}]+)/g)) {
+    const rhs = (match[1] ?? "").trim().replace(/;+$/, "").trim();
+    if (!ALLOWED_PRISMA_URL_RHS.test(rhs)) {
+      found.add("url:non-DATABASE_URL");
+    }
+  }
+
   return [...found];
 }
 
