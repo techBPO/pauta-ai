@@ -1615,16 +1615,13 @@ impl Storage {
         Ok(())
     }
 
-    /// Purga imediatamente todas as reuniões `remote_readonly` que pertencem a outro workspace
-    /// ou deixaram de aparecer na listagem autorizada do servidor (revogação offline -> online, R4.2).
-    pub fn purge_revoked_remote_readonly(
-        &mut self,
+    fn purge_revoked_remote_readonly_in_tx(
+        tx: &rusqlite::Transaction<'_>,
         active_workspace_id: Option<&str>,
         active_remote_ids: &HashSet<String>,
     ) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, workspace_id FROM meetings WHERE remote_readonly = 1")?;
+        let mut stmt =
+            tx.prepare("SELECT id, workspace_id FROM meetings WHERE remote_readonly = 1")?;
         let candidates: Vec<(String, Option<String>)> = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1635,9 +1632,72 @@ impl Storage {
             let belongs_to_active_ws =
                 active_workspace_id.is_some() && ws_id.as_deref() == active_workspace_id;
             if !belongs_to_active_ws || !active_remote_ids.contains(&id) {
-                self.delete_meeting(&id)?;
+                tx.execute(
+                    "DELETE FROM summary_action_items WHERE meeting_id = ?1",
+                    [&id],
+                )?;
+                tx.execute("DELETE FROM summary_decisions WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM summary_versions WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM meeting_notes WHERE meeting_id = ?1", [&id])?;
+                tx.execute(
+                    "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+                    [&id],
+                )?;
+                tx.execute("DELETE FROM capture_gaps WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM sync_queue WHERE meeting_id = ?1", [&id])?;
+                tx.execute("DELETE FROM meetings WHERE id = ?1", [&id])?;
                 purged.push(id);
             }
+        }
+        Ok(purged)
+    }
+
+    /// Purga imediatamente todas as reuniões `remote_readonly` que pertencem a outro workspace
+    /// ou deixaram de aparecer na listagem autorizada do servidor (revogação offline -> online, R4.2).
+    pub fn purge_revoked_remote_readonly(
+        &mut self,
+        active_workspace_id: Option<&str>,
+        active_remote_ids: &HashSet<String>,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let purged =
+            Self::purge_revoked_remote_readonly_in_tx(&tx, active_workspace_id, active_remote_ids)?;
+        tx.commit()?;
+        if !purged.is_empty() {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(purged)
+    }
+
+    /// Aplica alterações de preferências de conta/workspace e purga reuniões `remote_readonly`
+    /// fora do workspace alvo dentro de uma única transação SQLite (sem estado parcial em caso de erro).
+    pub fn apply_workspace_change_and_purge(
+        &mut self,
+        settings_to_set: &[(&str, &str)],
+        settings_to_delete: &[&str],
+        active_workspace_id: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let purged = Self::purge_revoked_remote_readonly_in_tx(
+            &tx,
+            active_workspace_id,
+            &HashSet::new(),
+        )?;
+        for key in settings_to_delete {
+            tx.execute("DELETE FROM app_settings WHERE key = ?1", [*key])?;
+        }
+        for (key, value) in settings_to_set {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![*key, *value],
+            )?;
+        }
+        tx.commit()?;
+        if !purged.is_empty() {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         }
         Ok(purged)
     }

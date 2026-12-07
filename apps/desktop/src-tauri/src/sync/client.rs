@@ -148,17 +148,87 @@ pub fn validate_api_base_url(raw: &str) -> Result<String, SyncError> {
     Err(SyncError::InvalidBaseUrl)
 }
 
-fn estimate_segment_bytes(seg: &TranscriptSegment) -> usize {
-    // Estimativa conservadora (considera escape JSON e chaves fixas).
-    160 + seg.id.len() + seg.text.len().saturating_mul(2) + seg.speaker_id.as_deref().map_or(0, str::len)
+const SEGMENTS_BATCH_ENVELOPE_BYTES: usize = br#"{"segments":[],"gaps":[]}"#.len();
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentBatchWire<'a> {
+    id: &'a str,
+    start_ms: u64,
+    end_ms: u64,
+    text: &'a str,
+    source: &'a str,
+    speaker_id: Option<&'a str>,
+    #[serde(rename = "final")]
+    is_final: bool,
 }
 
-fn estimate_gap_bytes(gap: &CaptureGap) -> usize {
-    160 + gap.id.len() + gap.reason.len().saturating_mul(2)
+impl<'a> From<&'a TranscriptSegment> for SegmentBatchWire<'a> {
+    fn from(s: &'a TranscriptSegment) -> Self {
+        Self {
+            id: &s.id,
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            text: &s.text,
+            source: s.source.as_str(),
+            speaker_id: s.speaker_id.as_deref(),
+            is_final: s.is_final,
+        }
+    }
 }
 
-/// Divide segmentos e lacunas em lotes compatíveis com os limites da API (contagem e bytes),
-/// preservando a ordem exata de entrada (requisito de monotonicidade INV-02).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GapBatchWire<'a> {
+    id: &'a str,
+    kind: &'a str,
+    source: &'a str,
+    start_ms: u64,
+    duration_ms: u64,
+    reason: &'a str,
+}
+
+impl<'a> From<&'a CaptureGap> for GapBatchWire<'a> {
+    fn from(g: &'a CaptureGap) -> Self {
+        Self {
+            id: &g.id,
+            kind: g.kind.as_str(),
+            source: g.source.as_str(),
+            start_ms: g.start_ms,
+            duration_ms: g.duration_ms,
+            reason: &g.reason,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentsBatchWire<'a> {
+    segments: Vec<SegmentBatchWire<'a>>,
+    gaps: Vec<GapBatchWire<'a>>,
+}
+
+impl<'a> SegmentsBatchWire<'a> {
+    fn from_slices(segments: &'a [TranscriptSegment], gaps: &'a [CaptureGap]) -> Self {
+        Self {
+            segments: segments.iter().map(SegmentBatchWire::from).collect(),
+            gaps: gaps.iter().map(GapBatchWire::from).collect(),
+        }
+    }
+}
+
+fn serialized_segment_bytes(seg: &TranscriptSegment) -> usize {
+    serde_json::to_vec(&SegmentBatchWire::from(seg))
+        .map_or(MAX_SEGMENTS_BATCH_BYTES, |v| v.len())
+}
+
+fn serialized_gap_bytes(gap: &CaptureGap) -> usize {
+    serde_json::to_vec(&GapBatchWire::from(gap))
+        .map_or(MAX_SEGMENTS_BATCH_BYTES, |v| v.len())
+}
+
+/// Divide segmentos e lacunas em lotes compatíveis com os limites reais da API (contagem e bytes
+/// JSON serializados), preservando a ordem exata de entrada (requisito de monotonicidade INV-02).
 pub fn split_segments_and_gaps_into_batches<'a>(
     segments: &'a [TranscriptSegment],
     gaps: &'a [CaptureGap],
@@ -168,13 +238,17 @@ pub fn split_segments_and_gaps_into_batches<'a>(
     let mut seg_start = 0usize;
     while seg_start < segments.len() {
         let mut seg_end = seg_start;
-        let mut bytes = 64usize;
+        let mut bytes = SEGMENTS_BATCH_ENVELOPE_BYTES;
         while seg_end < segments.len() && (seg_end - seg_start) < MAX_SEGMENTS_PER_BATCH {
-            let item_bytes = estimate_segment_bytes(&segments[seg_end]);
-            if seg_end > seg_start && bytes.saturating_add(item_bytes) > MAX_SEGMENTS_BATCH_BYTES {
+            let item_bytes = serialized_segment_bytes(&segments[seg_end]);
+            let comma = usize::from(seg_end > seg_start);
+            if seg_end > seg_start
+                && bytes.saturating_add(comma).saturating_add(item_bytes)
+                    > MAX_SEGMENTS_BATCH_BYTES
+            {
                 break;
             }
-            bytes = bytes.saturating_add(item_bytes);
+            bytes = bytes.saturating_add(comma).saturating_add(item_bytes);
             seg_end += 1;
         }
         batches.push((&segments[seg_start..seg_end], &[]));
@@ -184,13 +258,17 @@ pub fn split_segments_and_gaps_into_batches<'a>(
     let mut gap_start = 0usize;
     while gap_start < gaps.len() {
         let mut gap_end = gap_start;
-        let mut bytes = 64usize;
+        let mut bytes = SEGMENTS_BATCH_ENVELOPE_BYTES;
         while gap_end < gaps.len() && (gap_end - gap_start) < MAX_GAPS_PER_BATCH {
-            let item_bytes = estimate_gap_bytes(&gaps[gap_end]);
-            if gap_end > gap_start && bytes.saturating_add(item_bytes) > MAX_SEGMENTS_BATCH_BYTES {
+            let item_bytes = serialized_gap_bytes(&gaps[gap_end]);
+            let comma = usize::from(gap_end > gap_start);
+            if gap_end > gap_start
+                && bytes.saturating_add(comma).saturating_add(item_bytes)
+                    > MAX_SEGMENTS_BATCH_BYTES
+            {
                 break;
             }
-            bytes = bytes.saturating_add(item_bytes);
+            bytes = bytes.saturating_add(comma).saturating_add(item_bytes);
             gap_end += 1;
         }
         batches.push((&[], &gaps[gap_start..gap_end]));
@@ -1127,14 +1205,19 @@ impl SyncClient {
                 }
             }
             match page.next_cursor {
-                Some(next) if !next.is_empty() => {
+                Some(next) if next.trim().is_empty() => {
+                    // Cursor vazio em vez de None indica resposta incompleta/malformada;
+                    // não purga cópias em listagem incompleta.
+                    break;
+                }
+                Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
                         // Proteção contra cursor cíclico; não purga cópias em listagem incompleta.
                         break;
                     }
                     cursor = Some(next);
                 }
-                _ => {
+                None => {
                     reached_end = true;
                     break;
                 }
@@ -1234,25 +1317,9 @@ impl SyncClient {
         for (seg_batch, gap_batch) in
             split_segments_and_gaps_into_batches(&detail.segments, &detail.gaps)
         {
-            let segs_body = json!({
-                "segments": seg_batch.iter().map(|s| json!({
-                    "id": s.id,
-                    "startMs": s.start_ms,
-                    "endMs": s.end_ms,
-                    "text": s.text,
-                    "source": s.source.as_str(),
-                    "speakerId": s.speaker_id,
-                    "final": s.is_final,
-                })).collect::<Vec<_>>(),
-                "gaps": gap_batch.iter().map(|g| json!({
-                    "id": g.id,
-                    "kind": g.kind.as_str(),
-                    "source": g.source.as_str(),
-                    "startMs": g.start_ms,
-                    "durationMs": g.duration_ms,
-                    "reason": g.reason,
-                })).collect::<Vec<_>>(),
-            });
+            let segs_body =
+                serde_json::to_value(SegmentsBatchWire::from_slices(seg_batch, gap_batch))
+                    .map_err(|_| SyncError::InvalidResponse)?;
             let (s_status, s_text, _) = self.authed_request(
                 "PUT",
                 &format!("/v1/meetings/{}/segments", m.id),

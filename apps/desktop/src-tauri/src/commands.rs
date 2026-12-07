@@ -1355,18 +1355,27 @@ async fn pauta_login(
 
 #[tauri::command]
 async fn pauta_logout(state: State<'_, AppState>) -> CmdResult<()> {
+    // Primeiro purga cópias remote_readonly e limpa preferências de workspace atomicamente
+    // numa única transação SQLite: se falhar antes do commit, nenhum estado parcial é persistido
+    // e a sessão remota permanece intacta.
+    {
+        let mut s = state.storage();
+        s.apply_workspace_change_and_purge(
+            &[],
+            &[
+                SETTING_PAUTA_WORKSPACE_ID,
+                SETTING_PAUTA_WORKSPACE_NAME,
+                SETTING_PAUTA_WORKSPACE_ROLE,
+                SETTING_PAUTA_SESSION_EXPIRED,
+            ],
+            None,
+        )?;
+    }
+
     let sync = state.sync.clone();
     tauri::async_runtime::spawn_blocking(move || sync.logout())
         .await
         .map_err(|_| CommandError::new("internal", "falha interna"))??;
-
-    let mut s = state.storage();
-    s.delete_setting(SETTING_PAUTA_WORKSPACE_ID)?;
-    s.delete_setting(SETTING_PAUTA_WORKSPACE_NAME)?;
-    s.delete_setting(SETTING_PAUTA_WORKSPACE_ROLE)?;
-    s.delete_setting(SETTING_PAUTA_SESSION_EXPIRED)?;
-    // Purga cópias remote_readonly de outros membros ao sair da conta (mantém reuniões próprias locais).
-    s.purge_revoked_remote_readonly(None, &std::collections::HashSet::new())?;
     Ok(())
 }
 
@@ -1401,9 +1410,15 @@ async fn pauta_create_workspace(
     match res {
         Ok(ws) => {
             let mut s = state.storage();
-            s.set_setting(SETTING_PAUTA_WORKSPACE_ID, &ws.id)?;
-            s.set_setting(SETTING_PAUTA_WORKSPACE_NAME, &ws.name)?;
-            s.set_setting(SETTING_PAUTA_WORKSPACE_ROLE, &ws.role)?;
+            s.apply_workspace_change_and_purge(
+                &[
+                    (SETTING_PAUTA_WORKSPACE_ID, &ws.id),
+                    (SETTING_PAUTA_WORKSPACE_NAME, &ws.name),
+                    (SETTING_PAUTA_WORKSPACE_ROLE, &ws.role),
+                ],
+                &[],
+                Some(&ws.id),
+            )?;
             Ok(ws)
         }
         Err(SyncError::SessionExpired) => {
@@ -1426,12 +1441,18 @@ async fn pauta_select_workspace(
         .filter(|s| !s.is_empty());
 
     let Some(ws_id) = target_id else {
-        // Retorna explicitamente ao modo 100% local (sem workspace ativo) e purga cópias remotas.
+        // Retorna explicitamente ao modo 100% local (sem workspace ativo) e purga cópias remotas
+        // na mesma transação SQLite.
         let mut s = state.storage();
-        s.delete_setting(SETTING_PAUTA_WORKSPACE_ID)?;
-        s.delete_setting(SETTING_PAUTA_WORKSPACE_NAME)?;
-        s.delete_setting(SETTING_PAUTA_WORKSPACE_ROLE)?;
-        s.purge_revoked_remote_readonly(None, &std::collections::HashSet::new())?;
+        s.apply_workspace_change_and_purge(
+            &[],
+            &[
+                SETTING_PAUTA_WORKSPACE_ID,
+                SETTING_PAUTA_WORKSPACE_NAME,
+                SETTING_PAUTA_WORKSPACE_ROLE,
+            ],
+            None,
+        )?;
         return Ok(None);
     };
 
@@ -1444,11 +1465,16 @@ async fn pauta_select_workspace(
         .find(|w| w.id == ws_id)
         .ok_or_else(|| CommandError::new("not_found", "Workspace não encontrado."))?;
     let mut s = state.storage();
-    s.set_setting(SETTING_PAUTA_WORKSPACE_ID, &ws.id)?;
-    s.set_setting(SETTING_PAUTA_WORKSPACE_NAME, &ws.name)?;
-    s.set_setting(SETTING_PAUTA_WORKSPACE_ROLE, &ws.role)?;
-    // Remove cópias remote_readonly de outro workspace ao trocar o workspace ativo.
-    s.purge_revoked_remote_readonly(Some(&ws.id), &std::collections::HashSet::new())?;
+    // Atualiza o workspace ativo e remove cópias remote_readonly de outro workspace atomicamente.
+    s.apply_workspace_change_and_purge(
+        &[
+            (SETTING_PAUTA_WORKSPACE_ID, &ws.id),
+            (SETTING_PAUTA_WORKSPACE_NAME, &ws.name),
+            (SETTING_PAUTA_WORKSPACE_ROLE, &ws.role),
+        ],
+        &[],
+        Some(&ws.id),
+    )?;
     Ok(Some(ws))
 }
 

@@ -388,19 +388,35 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     }
   };
 
+  const reconcileAccountAndMeetings = async () => {
+    const [status, list] = await Promise.all([
+      backend.getAppStatus().catch(() => null),
+      backend.listMeetings().catch(() => null),
+    ]);
+    if (status) {
+      setAppStatus(status);
+      if (!status.account?.connected) {
+        setWorkspaces([]);
+      }
+    }
+    if (list) {
+      setMeetings(list);
+      if (selectedDetail && !list.some((m) => m.id === selectedDetail.meeting.id)) {
+        setSelectedDetail(null);
+        setView({ kind: "empty" });
+      }
+    }
+  };
+
   const handlePautaLogout = async () => {
     if (!backend.pautaLogout) return;
     setSettingsError(null);
     try {
       await backend.pautaLogout();
-      setWorkspaces([]);
-      await Promise.all([refreshAppStatus(), refreshMeetings()]);
-      if (selectedDetail?.meeting.remoteReadonly) {
-        setSelectedDetail(null);
-        setView({ kind: "empty" });
-      }
     } catch (err) {
       setSettingsError(extractErrorMessage(err));
+    } finally {
+      await reconcileAccountAndMeetings();
     }
   };
 
@@ -410,10 +426,11 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     try {
       const created = await backend.pautaCreateWorkspace(name, slug);
       setWorkspaces((prev) => [...prev.filter((w) => w.id !== created.id), created]);
-      await refreshAppStatus();
     } catch (err) {
       setSettingsError(extractErrorMessage(err));
       throw err;
+    } finally {
+      await reconcileAccountAndMeetings();
     }
   };
 
@@ -433,18 +450,10 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
     setSettingsError(null);
     try {
       await backend.pautaSelectWorkspace(workspaceId);
-      const [, list] = await Promise.all([refreshAppStatus(), backend.listMeetings()]);
-      setMeetings(list);
-      if (
-        selectedDetail &&
-        (selectedDetail.meeting.remoteReadonly ||
-          !list.some((m) => m.id === selectedDetail.meeting.id))
-      ) {
-        setSelectedDetail(null);
-        setView({ kind: "empty" });
-      }
     } catch (err) {
       setSettingsError(extractErrorMessage(err));
+    } finally {
+      await reconcileAccountAndMeetings();
     }
   };
 

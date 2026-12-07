@@ -20,7 +20,7 @@ use pauta_desktop::storage::{
 };
 use pauta_desktop::stt::{SttProvider, TranscriptSegment};
 use pauta_desktop::sync::{
-    MAX_GAPS_PER_BATCH, MAX_SEGMENTS_PER_BATCH, SyncClient, SyncError,
+    MAX_GAPS_PER_BATCH, MAX_SEGMENTS_BATCH_BYTES, MAX_SEGMENTS_PER_BATCH, SyncClient, SyncError,
     split_segments_and_gaps_into_batches, validate_api_base_url,
 };
 use proptest::prelude::*;
@@ -762,21 +762,149 @@ fn paginacao_incompleta_ciclica_nunca_purga_copias_autorizadas_e_lote_grande_e_d
     assert!(storage.lock().unwrap().meeting("rem-keep").unwrap().is_some());
 }
 
+#[test]
+fn paginacao_com_cursor_vazio_nao_purga_copias_autorizadas() {
+    let ws_id = "ws-empty-cursor";
+    let server = MockServer::start(move |req| {
+        if req.method == "GET" && req.path == "/v1/auth/me" {
+            return (
+                200,
+                json!({
+                    "user": { "id": "u-1", "email": "a@b.com", "name": "Alice" },
+                    "workspaces": [{ "id": ws_id, "name": "WS", "slug": "ws", "role": "owner" }]
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "GET" && req.path.starts_with("/v1/meetings?") {
+            // Cursor vazio `Some("")` indica resposta incompleta/malformada -> NUNCA pode purgar!
+            return (200, json!({ "items": [], "nextCursor": "" }).to_string());
+        }
+        (404, "{}".into())
+    });
+
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_remote_readonly_meeting(&RemoteMeetingSnapshot {
+            id: "rem-empty-cursor".into(),
+            workspace_id: ws_id.into(),
+            owner_id: "other".into(),
+            title: "Deve sobreviver a nextCursor vazio".into(),
+            visibility: MeetingVisibility::Workspace,
+            stt_provider: SttProvider::LocalWhisper,
+            status: MeetingStatus::Transcribed,
+            failed_stage: None,
+            started_at_ms: 1_700_000_000_000,
+            ended_at_ms: None,
+            duration_ms: 0,
+            billable_duration_ms: 0,
+            interrupted: false,
+            sync_revision: 1,
+            segments: vec![],
+            gaps: vec![],
+            note: None,
+            latest_summary: None,
+        })
+        .unwrap();
+
+    let storage = Mutex::new(storage);
+    let secrets = Arc::new(MemorySecretStore::new());
+    secrets
+        .set_pauta_session(&sample_creds(&server.base_url, "tok", "ref", now_ms() + 600_000))
+        .unwrap();
+    let client = SyncClient::new(secrets, Logger::new(Arc::new(MemoryLogSink::default())));
+
+    let report = client.sync_now(&storage, Some(ws_id)).unwrap();
+    assert_eq!(report.purged_revoked, 0);
+    assert!(
+        storage
+            .lock()
+            .unwrap()
+            .meeting("rem-empty-cursor")
+            .unwrap()
+            .is_some()
+    );
+}
+
+fn serialize_batch_len(
+    seg_batch: &[TranscriptSegment],
+    gap_batch: &[pauta_desktop::capture::CaptureGap],
+) -> usize {
+    let body = json!({
+        "segments": seg_batch.iter().map(|s| json!({
+            "id": s.id,
+            "startMs": s.start_ms,
+            "endMs": s.end_ms,
+            "text": s.text,
+            "source": s.source.as_str(),
+            "speakerId": s.speaker_id,
+            "final": s.is_final,
+        })).collect::<Vec<_>>(),
+        "gaps": gap_batch.iter().map(|g| json!({
+            "id": g.id,
+            "kind": g.kind.as_str(),
+            "source": g.source.as_str(),
+            "startMs": g.start_ms,
+            "durationMs": g.duration_ms,
+            "reason": g.reason,
+        })).collect::<Vec<_>>(),
+    });
+    serde_json::to_vec(&body).unwrap().len()
+}
+
+#[test]
+fn lotes_de_segmentos_respeitam_256kib_real_com_caracteres_de_controle() {
+    // Cada caractere '\u{0000}' expande para 6 bytes em JSON ("\u0000").
+    // Dois segmentos de 25.000 caracteres somam ~300 KiB em JSON (> 256 KiB),
+    // mesmo que `len * 2` estimasse apenas ~100 KiB.
+    let segments: Vec<TranscriptSegment> = (0..2u64)
+        .map(|i| TranscriptSegment {
+            id: format!("seg-ctrl-{i}"),
+            start_ms: i * 1000,
+            end_ms: i * 1000 + 500,
+            text: "\u{0000}".repeat(25_000),
+            source: AudioSource::Microphone,
+            is_final: true,
+            speaker_id: None,
+        })
+        .collect();
+
+    let batches = split_segments_and_gaps_into_batches(&segments, &[]);
+    assert_eq!(batches.len(), 2);
+    for (s_batch, g_batch) in batches {
+        let real_len = serialize_batch_len(s_batch, g_batch);
+        assert!(
+            real_len <= MAX_SEGMENTS_BATCH_BYTES,
+            "lote excedeu 256 KiB reais: {real_len} > {MAX_SEGMENTS_BATCH_BYTES}"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn propriedade_split_segments_and_gaps_preserva_ordem_e_respeita_limites(
-        seg_count in 0usize..620,
-        gap_count in 0usize..310,
+        seg_count in 0usize..120,
+        gap_count in 0usize..60,
+        seg_ctrl_len in 0usize..800,
+        gap_ctrl_len in 0usize..400,
     ) {
         let segments: Vec<TranscriptSegment> = (0..seg_count)
-            .map(|i| TranscriptSegment {
-                id: format!("s-{i}"),
-                start_ms: (i as u64) * 100,
-                end_ms: (i as u64) * 100 + 50,
-                text: "x".repeat((i % 7) * 50),
-                source: AudioSource::Microphone,
-                is_final: true,
-                speaker_id: None,
+            .map(|i| {
+                let ch = match i % 4 {
+                    0 => "\u{0000}",
+                    1 => "\u{001f}",
+                    2 => "\"\\",
+                    _ => "é",
+                };
+                TranscriptSegment {
+                    id: format!("s-{i}"),
+                    start_ms: (i as u64) * 100,
+                    end_ms: (i as u64) * 100 + 50,
+                    text: ch.repeat((i % 5) * (seg_ctrl_len / 4 + 1)),
+                    source: AudioSource::Microphone,
+                    is_final: true,
+                    speaker_id: None,
+                }
             })
             .collect();
         let gaps: Vec<pauta_desktop::capture::CaptureGap> = (0..gap_count)
@@ -786,7 +914,7 @@ proptest! {
                 source: AudioSource::System,
                 start_ms: (i as u64) * 200,
                 duration_ms: 100,
-                reason: "drop".into(),
+                reason: "\u{0007}".repeat((i % 4) * (gap_ctrl_len / 3 + 1)),
             })
             .collect();
 
@@ -797,6 +925,13 @@ proptest! {
             prop_assert!(s_batch.len() <= MAX_SEGMENTS_PER_BATCH);
             prop_assert!(g_batch.len() <= MAX_GAPS_PER_BATCH);
             prop_assert!(!s_batch.is_empty() || !g_batch.is_empty());
+            let real_len = serialize_batch_len(s_batch, g_batch);
+            prop_assert!(
+                real_len <= MAX_SEGMENTS_BATCH_BYTES,
+                "lote excedeu limite real de bytes: {} > {}",
+                real_len,
+                MAX_SEGMENTS_BATCH_BYTES
+            );
             for s in s_batch {
                 flat_seg_ids.push(s.id.clone());
             }
@@ -849,5 +984,89 @@ fn purge_revoked_remote_readonly_limpa_outro_workspace_e_mantem_proprias() {
     assert_eq!(purged, vec!["rem-b".to_owned()]);
     assert!(storage.meeting("rem-a").unwrap().is_some());
     assert!(storage.meeting("rem-b").unwrap().is_none());
+    assert!(storage.meeting(&own.id).unwrap().is_some());
+}
+
+#[test]
+fn apply_workspace_change_and_purge_e_atomico_em_erro_e_sucesso() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("atomic-ws.sqlite3");
+    let mut storage = Storage::open(&db_path).unwrap();
+    let own = storage.create_meeting("Minha", TranscriptionMode::Live).unwrap();
+    storage.set_setting("pauta_workspace_id", "ws-old").unwrap();
+    storage
+        .upsert_remote_readonly_meeting(&RemoteMeetingSnapshot {
+            id: "rem-old".into(),
+            workspace_id: "ws-old".into(),
+            owner_id: "other".into(),
+            title: "Remota antiga".into(),
+            visibility: MeetingVisibility::Workspace,
+            stt_provider: SttProvider::LocalWhisper,
+            status: MeetingStatus::Transcribed,
+            failed_stage: None,
+            started_at_ms: 1_700_000_000_000,
+            ended_at_ms: None,
+            duration_ms: 0,
+            billable_duration_ms: 0,
+            interrupted: false,
+            sync_revision: 1,
+            segments: vec![],
+            gaps: vec![],
+            note: None,
+            latest_summary: None,
+        })
+        .unwrap();
+
+    // Injeta falha durante atualização de app_settings para provar rollback atômico da purga.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_ws_role BEFORE INSERT ON app_settings \
+             WHEN NEW.key = 'pauta_workspace_role' \
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+    }
+
+    let err = storage
+        .apply_workspace_change_and_purge(
+            &[
+                ("pauta_workspace_id", "ws-new"),
+                ("pauta_workspace_role", "owner"),
+            ],
+            &[],
+            Some("ws-new"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StorageError::Sqlite(_)));
+    // Nenhum estado parcial foi persistido: workspace permanece ws-old e rem-old sobrevive.
+    assert_eq!(
+        storage.get_setting("pauta_workspace_id").unwrap().as_deref(),
+        Some("ws-old")
+    );
+    assert!(storage.meeting("rem-old").unwrap().is_some());
+    assert!(storage.meeting(&own.id).unwrap().is_some());
+
+    // Remove gatilho de erro: agora purga e troca de workspace cometem atomicamente.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_ws_role;").unwrap();
+    }
+    let purged = storage
+        .apply_workspace_change_and_purge(
+            &[
+                ("pauta_workspace_id", "ws-new"),
+                ("pauta_workspace_role", "owner"),
+            ],
+            &[],
+            Some("ws-new"),
+        )
+        .unwrap();
+    assert_eq!(purged, vec!["rem-old".to_owned()]);
+    assert_eq!(
+        storage.get_setting("pauta_workspace_id").unwrap().as_deref(),
+        Some("ws-new")
+    );
+    assert!(storage.meeting("rem-old").unwrap().is_none());
     assert!(storage.meeting(&own.id).unwrap().is_some());
 }

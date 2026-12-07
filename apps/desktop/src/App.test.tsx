@@ -1937,4 +1937,104 @@ describe("Pauta Desktop UI (Spec 005 — Conta, Workspaces, Sync e Compartilhame
     expect(await screen.findByRole("alert")).toHaveTextContent(/inválidos/i);
     expect(pwdInput).toHaveValue("");
   });
+
+  it("Spec 005 regressão: erro em troca de workspace ou logout ainda reidrata status e lista reais do backend", async () => {
+    const user = userEvent.setup();
+    const readonlyMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "m-ro-err",
+        title: "Reunião Remota",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        sttProvider: "local_whisper",
+        billableDurationMs: 0,
+        startedAt: "2026-12-06T18:00:00Z",
+        endedAt: "2026-12-06T18:10:00Z",
+        durationMs: 600_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 0,
+        workspaceId: "ws-a",
+        ownerId: "user-bob",
+        visibility: "workspace",
+        syncRevision: 1,
+        syncedAt: "2026-12-06T18:11:00Z",
+        remoteReadonly: true,
+      },
+      segments: [],
+      gaps: [],
+      notes: "Notas remotas",
+      latestSummary: null,
+    };
+
+    let account = {
+      connected: true,
+      sessionExpired: false,
+      apiBaseUrl: "http://127.0.0.1:3001",
+      userId: "user-alice" as string | null,
+      userEmail: "alice@example.com" as string | null,
+      userName: "Alice" as string | null,
+      activeWorkspaceId: "ws-a" as string | null,
+      activeWorkspaceName: "WS A" as string | null,
+      activeWorkspaceRole: "owner" as "owner" | "admin" | "member" | "viewer" | null,
+      pendingSyncCount: 0,
+      lastSyncedAt: null as string | null,
+    };
+    const store = new Map<string, MeetingDetailDto>([
+      [readonlyMeeting.meeting.id, readonlyMeeting],
+    ]);
+    const { backend } = createMockBackend({ ...READY_STATUS, account }, [readonlyMeeting]);
+    backend.getAppStatus = vi.fn(async () => ({ ...READY_STATUS, account: { ...account } }));
+    backend.listMeetings = vi.fn(async () => Array.from(store.values()).map((d) => d.meeting));
+    backend.getMeeting = vi.fn(async (id: string) => {
+      const found = store.get(id);
+      if (!found) throw { code: "not_found", message: "Não encontrada" };
+      return found;
+    });
+    backend.pautaListWorkspaces = vi.fn(async () => [
+      { id: "ws-a", name: "WS A", slug: "ws-a", role: "owner" as const },
+      { id: "ws-b", name: "WS B", slug: "ws-b", role: "owner" as const },
+    ]);
+    // Simula falha após commit parcial no backend (ex.: checkpoint WAL): workspace mudou e readonly foi purgada.
+    backend.pautaSelectWorkspace = vi.fn(async () => {
+      account = { ...account, activeWorkspaceId: "ws-b", activeWorkspaceName: "WS B" };
+      store.delete(readonlyMeeting.meeting.id);
+      throw { code: "sqlite_error", message: "falha no checkpoint" };
+    });
+    backend.pautaLogout = vi.fn(async () => {
+      account = {
+        ...account,
+        connected: false,
+        userId: null,
+        userEmail: null,
+        userName: null,
+        activeWorkspaceId: null,
+        activeWorkspaceName: null,
+        activeWorkspaceRole: null,
+      };
+      throw { code: "secret_error", message: "falha ao remover credencial" };
+    });
+
+    render(<App backend={backend} />);
+    await screen.findByText("Reunião Remota");
+    await user.click(screen.getByText("Reunião Remota"));
+    expect(await screen.findByText("Notas remotas")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+    const wsSelect = (await screen.findByLabelText(/Workspace ativo/i)) as HTMLSelectElement;
+    expect(wsSelect.value).toBe("ws-a");
+
+    await user.selectOptions(wsSelect, "ws-b");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/checkpoint/i);
+    // Mesmo com erro, a UI reidratou o workspace real do backend ("ws-b") e limpou o detalhe purgado.
+    await waitFor(() => expect(wsSelect.value).toBe("ws-b"));
+
+    // Agora testa erro em logout após mudança no backend: UI deve refletir desconexão e limpar workspaces.
+    await user.click(screen.getByRole("button", { name: /^Sair$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/credencial/i);
+    expect(
+      await screen.findByRole("button", { name: /Entrar na conta Pauta/i }),
+    ).toBeInTheDocument();
+  });
 });
