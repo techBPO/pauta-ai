@@ -1,0 +1,608 @@
+import {
+  assertDisposableDatabaseUrl,
+  createDatabaseClient,
+  type DatabaseHandle,
+} from "@pauta/database";
+import { createLocalId } from "@pauta/shared";
+import fc from "fast-check";
+import type { FastifyInstance } from "fastify";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { ApiConfig } from "../config.ts";
+import { buildServer } from "../server.ts";
+
+const databaseUrl = process.env.DATABASE_URL?.trim();
+assertDisposableDatabaseUrl(databaseUrl, "DATABASE_URL");
+
+const TEST_CONFIG: ApiConfig = {
+  databaseUrl: databaseUrl ?? "",
+  authSecret: "pauta-test-auth-secret-minimum-32-bytes-long-0006",
+  host: "127.0.0.1",
+  port: 0,
+  accessTokenTtlSec: 900,
+  refreshTokenTtlSec: 3600,
+  refreshGraceWindowSec: 15,
+};
+
+// Canários sintéticos: nunca podem aparecer nos logs da API (INV-12).
+const QUERY_CANARY = "zibelinacanario";
+const SEGMENT_CANARY = "quixabeiracanario";
+
+interface Hit {
+  meetingId: string;
+  meetingTitle: string;
+  meetingStartedAt: string;
+  segmentId: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+  truncated: boolean;
+}
+
+describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, Spec 006)", () => {
+  let db: DatabaseHandle;
+  let app: FastifyInstance;
+  let logLines: string[];
+
+  beforeAll(async () => {
+    db = createDatabaseClient(TEST_CONFIG.databaseUrl);
+    logLines = [];
+    app = buildServer({
+      prisma: db.prisma,
+      config: TEST_CONFIG,
+      logSink: (line) => logLines.push(line),
+    });
+    await app.ready();
+  });
+
+  beforeEach(async () => {
+    logLines.length = 0;
+    await db.prisma.$executeRawUnsafe(`
+      TRUNCATE TABLE
+        "audit_logs", "action_items", "decisions", "summary_versions", "notes",
+        "capture_gaps", "transcript_segments", "meeting_shares",
+        "deleted_meeting_tombstones", "meetings", "memberships", "workspaces",
+        "auth_sessions", "users"
+      CASCADE
+    `);
+  });
+
+  afterAll(async () => {
+    await app.close();
+    await db.disconnect();
+  });
+
+  async function setupUser(email: string, name: string) {
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/auth/register",
+      payload: { email, name, password: "SenhaForteBusca!2026" },
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json() as { user: { id: string }; accessToken: string };
+  }
+
+  async function createWorkspace(token: string, slug: string): Promise<string> {
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/workspaces",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { name: `WS ${slug}`, slug },
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json().workspace.id as string;
+  }
+
+  async function addMember(token: string, workspaceId: string, email: string, role: string) {
+    const res = await app.inject({
+      method: "POST",
+      url: `/v1/workspaces/${workspaceId}/members`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { email, role },
+    });
+    expect(res.statusCode).toBe(201);
+  }
+
+  async function putMeeting(
+    token: string,
+    workspaceId: string,
+    title: string,
+    visibility: "private" | "workspace",
+    segments: Array<{ id: string; startMs: number; text: string; final?: boolean }>,
+  ): Promise<string> {
+    const id = createLocalId();
+    const put = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${id}`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        workspaceId,
+        title,
+        visibility,
+        status: "transcribed",
+        startedAt: "2026-12-07T10:00:00.000Z",
+      },
+    });
+    expect(put.statusCode).toBe(201);
+    if (segments.length > 0) {
+      const seg = await app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${id}/segments`,
+        headers: { authorization: `Bearer ${token}` },
+        payload: {
+          segments: segments.map((s) => ({
+            id: s.id,
+            startMs: s.startMs,
+            endMs: s.startMs + 4_000,
+            text: s.text,
+            source: "microphone",
+            final: s.final ?? true,
+          })),
+        },
+      });
+      expect(seg.statusCode).toBeLessThan(300);
+    }
+    return id;
+  }
+
+  function search(token: string, payload: unknown) {
+    return app.inject({
+      method: "POST",
+      url: "/v1/search",
+      headers: { authorization: `Bearer ${token}` },
+      payload: payload as Record<string, unknown>,
+    });
+  }
+
+  function revalidate(token: string, payload: unknown) {
+    return app.inject({
+      method: "POST",
+      url: "/v1/search/revalidate",
+      headers: { authorization: `Bearer ${token}` },
+      payload: payload as Record<string, unknown>,
+    });
+  }
+
+  /** Workspace com dono, membro e viewer; reunião aberta ao workspace com fatos conhecidos. */
+  async function seedScenario() {
+    const owner = await setupUser("dona@example.com", "Dona");
+    const member = await setupUser("membro@example.com", "Membro");
+    const viewer = await setupUser("leitora@example.com", "Leitora");
+    const outsider = await setupUser("externo@example.com", "Externo");
+    const workspaceId = await createWorkspace(owner.accessToken, "ws-busca");
+    const otherWorkspaceId = await createWorkspace(outsider.accessToken, "ws-outro");
+    await addMember(owner.accessToken, workspaceId, "membro@example.com", "member");
+    await addMember(owner.accessToken, workspaceId, "leitora@example.com", "viewer");
+
+    const openMeetingId = await putMeeting(
+      member.accessToken,
+      workspaceId,
+      "Renovação do contrato",
+      "workspace",
+      [
+        { id: "seg-abertura", startMs: 0, text: "Bom dia a todos, vamos começar." },
+        {
+          id: "seg-prazo",
+          startMs: 65_000,
+          text: "O prazo do contrato ficou para quinze de março.",
+        },
+        {
+          id: "seg-parcial",
+          startMs: 70_000,
+          text: "O prazo do contrato parcial ainda não foi fechado.",
+          final: false,
+        },
+        { id: "seg-orcamento", startMs: 120_000, text: "O orçamento aprovado foi de cem mil." },
+      ],
+    );
+    const privateMeetingId = await putMeeting(
+      member.accessToken,
+      workspaceId,
+      "Privada do membro",
+      "private",
+      [{ id: "seg-privado", startMs: 1_000, text: "O prazo do contrato privado é sigiloso." }],
+    );
+    const foreignMeetingId = await putMeeting(
+      outsider.accessToken,
+      otherWorkspaceId,
+      "Outro tenant",
+      "workspace",
+      [{ id: "seg-estrangeiro", startMs: 2_000, text: "O prazo do contrato de outro tenant." }],
+    );
+    return {
+      owner,
+      member,
+      viewer,
+      outsider,
+      workspaceId,
+      otherWorkspaceId,
+      openMeetingId,
+      privateMeetingId,
+      foreignMeetingId,
+    };
+  }
+
+  it("encontra o fato do segmento final com timestamp e título da fonte, ignora parcial e não loga conteúdo", async () => {
+    const s = await seedScenario();
+    const res = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [s.openMeetingId],
+      query: `  Qual é o prazo do contrato? ${QUERY_CANARY}  `,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    const items = res.json().items as Hit[];
+    expect(items.map((h) => h.segmentId)).toEqual(["seg-prazo"]);
+    expect(items[0]).toEqual({
+      meetingId: s.openMeetingId,
+      meetingTitle: "Renovação do contrato",
+      meetingStartedAt: "2026-12-07T10:00:00.000Z",
+      segmentId: "seg-prazo",
+      startMs: 65_000,
+      endMs: 69_000,
+      text: "O prazo do contrato ficou para quinze de março.",
+      truncated: false,
+    });
+
+    // Pergunta com termos extras ainda recupera pela interseção de lexemas.
+    const extra = await search(s.member.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [s.openMeetingId],
+      query: "Quanto foi o orçamento combinado na reunião de ontem?",
+    });
+    expect((extra.json().items as Hit[]).map((h) => h.segmentId)).toEqual(["seg-orcamento"]);
+
+    const joined = logLines.join("\n");
+    expect(joined).not.toContain(QUERY_CANARY);
+    expect(joined).not.toContain("prazo");
+    expect(joined).not.toContain("contrato");
+  });
+
+  it("200 vazio só para escopo autorizado sem resultado; 404 idêntico para inexistente, privada, admin, outro tenant e excluída", async () => {
+    const s = await seedScenario();
+    const empty = await search(s.member.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [s.openMeetingId],
+      query: "helicóptero amarelo",
+    });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toEqual({ items: [] });
+
+    const notFound = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [createLocalId()],
+      query: "prazo do contrato",
+    });
+    expect(notFound.statusCode).toBe(404);
+    expect(notFound.headers["cache-control"]).toBe("no-store");
+    const notFoundBody = notFound.json();
+
+    const cases: Array<[string, string, string]> = [
+      // Viewer não lê a privada de outro membro.
+      [s.viewer.accessToken, s.workspaceId, s.privateMeetingId],
+      // Dona do workspace não tem bypass para reunião privada (Spec 005).
+      [s.owner.accessToken, s.workspaceId, s.privateMeetingId],
+      // Reunião de outro tenant pelo workspace do ator.
+      [s.viewer.accessToken, s.workspaceId, s.foreignMeetingId],
+      // Ator sem membership no workspace solicitado.
+      [s.outsider.accessToken, s.workspaceId, s.openMeetingId],
+      // Reunião existente, mas workspace solicitado diferente.
+      [s.outsider.accessToken, s.otherWorkspaceId, s.openMeetingId],
+    ];
+    for (const [token, workspaceId, meetingId] of cases) {
+      const res = await search(token, {
+        workspaceId,
+        meetingIds: [meetingId],
+        query: "prazo do contrato",
+      });
+      expect(res.statusCode).toBe(404);
+      expect(res.json()).toEqual(notFoundBody);
+    }
+
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/v1/meetings/${s.openMeetingId}`,
+      headers: { authorization: `Bearer ${s.member.accessToken}` },
+    });
+    expect(del.statusCode).toBe(204);
+    const afterDelete = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [s.openMeetingId],
+      query: "prazo do contrato",
+    });
+    expect(afterDelete.statusCode).toBe(404);
+    expect(afterDelete.json()).toEqual(notFoundBody);
+  });
+
+  it("compartilhamento explícito libera a busca e a retirada da concessão revoga busca e revalidação", async () => {
+    const s = await seedScenario();
+    const meetingId = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Compartilhada",
+      "private",
+      [{ id: "seg-compartilhado", startMs: 9_000, text: "Prazo do contrato compartilhado." }],
+    );
+    const share = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${meetingId}/sharing`,
+      headers: { authorization: `Bearer ${s.member.accessToken}` },
+      payload: { visibility: "shared", sharedWithUserIds: [s.viewer.user.id], baseRevision: 1 },
+    });
+    expect(share.statusCode).toBe(200);
+
+    const allowed = await search(s.viewer.accessToken, {
+      workspaceId: s.workspaceId,
+      meetingIds: [meetingId],
+      query: "prazo do contrato",
+    });
+    expect((allowed.json().items as Hit[]).map((h) => h.segmentId)).toEqual(["seg-compartilhado"]);
+    // A dona do workspace não está na concessão.
+    expect(
+      (
+        await search(s.owner.accessToken, {
+          workspaceId: s.workspaceId,
+          meetingIds: [meetingId],
+          query: "prazo do contrato",
+        })
+      ).statusCode,
+    ).toBe(404);
+
+    const sources = {
+      workspaceId: s.workspaceId,
+      sources: [{ meetingId, segmentId: "seg-compartilhado" }],
+    };
+    const ok = await revalidate(s.viewer.accessToken, sources);
+    expect(ok.statusCode).toBe(204);
+    expect(ok.headers["cache-control"]).toBe("no-store");
+
+    const unshare = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${meetingId}/sharing`,
+      headers: { authorization: `Bearer ${s.member.accessToken}` },
+      payload: { visibility: "private", sharedWithUserIds: [], baseRevision: 2 },
+    });
+    expect(unshare.statusCode).toBe(200);
+    expect((await revalidate(s.viewer.accessToken, sources)).statusCode).toBe(404);
+    expect(
+      (
+        await search(s.viewer.accessToken, {
+          workspaceId: s.workspaceId,
+          meetingIds: [meetingId],
+          query: "prazo do contrato",
+        })
+      ).statusCode,
+    ).toBe(404);
+  });
+
+  it("revalidação: 204 só com todas as fontes autorizadas; 404 uniforme para par trocado, parcial, removido do workspace ou purga", async () => {
+    const s = await seedScenario();
+    const pair = (segmentId: string, meetingId = s.openMeetingId) => ({ meetingId, segmentId });
+    const body = (sources: unknown[]) => ({ workspaceId: s.workspaceId, sources });
+
+    expect(
+      (await revalidate(s.viewer.accessToken, body([pair("seg-prazo"), pair("seg-orcamento")])))
+        .statusCode,
+    ).toBe(204);
+
+    const lost = await revalidate(
+      s.viewer.accessToken,
+      body([pair("seg-prazo"), pair("seg-parcial")]),
+    );
+    expect(lost.statusCode).toBe(404);
+    const lostBody = lost.json();
+    for (const sources of [
+      [pair("seg-privado", s.openMeetingId)],
+      [pair("seg-privado", s.privateMeetingId)],
+      [pair("seg-estrangeiro", s.foreignMeetingId)],
+      [pair("seg-inexistente")],
+    ]) {
+      const res = await revalidate(s.viewer.accessToken, body(sources));
+      expect(res.statusCode).toBe(404);
+      expect(res.json()).toEqual(lostBody);
+    }
+
+    // Validação estrita: duplicadas, vazio, acima do teto e campos extras.
+    for (const invalid of [
+      body([pair("seg-prazo"), pair("seg-prazo")]),
+      body([]),
+      body(Array.from({ length: 13 }, (_, i) => pair(`seg-${i}`))),
+      { ...body([pair("seg-prazo")]), extra: true },
+      { workspaceId: "nao-uuid", sources: [pair("seg-prazo")] },
+    ]) {
+      expect((await revalidate(s.viewer.accessToken, invalid)).statusCode).toBe(400);
+    }
+
+    // Remoção do membro: a mesma fonte deixa de ser confirmada.
+    const remove = await app.inject({
+      method: "DELETE",
+      url: `/v1/workspaces/${s.workspaceId}/members/${s.viewer.user.id}`,
+      headers: { authorization: `Bearer ${s.owner.accessToken}` },
+    });
+    expect(remove.statusCode).toBe(204);
+    const removed = await revalidate(s.viewer.accessToken, body([pair("seg-prazo")]));
+    expect(removed.statusCode).toBe(404);
+    expect(removed.json()).toEqual(lostBody);
+
+    // Purga do workspace remove os segmentos por cascata.
+    await db.prisma.workspace.delete({ where: { id: s.workspaceId } });
+    expect((await revalidate(s.member.accessToken, body([pair("seg-prazo")]))).statusCode).toBe(
+      404,
+    );
+  });
+
+  it("valida o corpo estrito e aplica limites de quantidade, bytes UTF-8 e desempate estável", async () => {
+    const s = await seedScenario();
+    const base = { workspaceId: s.workspaceId, meetingIds: [s.openMeetingId], query: "prazo" };
+    for (const invalid of [
+      { ...base, meetingIds: [] },
+      { ...base, meetingIds: [s.openMeetingId, s.privateMeetingId] },
+      { ...base, query: "   " },
+      { ...base, query: "a".repeat(501) },
+      { ...base, limit: 13 },
+      { ...base, limit: 0 },
+      { ...base, extra: "x" },
+      { ...base, workspaceId: "nao-uuid" },
+      { ...base, meetingIds: ["../segredo"] },
+    ]) {
+      const res = await search(s.member.accessToken, invalid);
+      expect(res.statusCode).toBe(400);
+      expect(res.headers["cache-control"]).toBe("no-store");
+    }
+    expect(
+      (await app.inject({ method: "POST", url: "/v1/search", payload: base })).statusCode,
+    ).toBe(401);
+
+    // 30 trechos empatados: limite padrão 8, máximo 12, desempate por startMs e depois ID.
+    const tied = Array.from({ length: 30 }, (_, i) => ({
+      id: `seg-empate-${String(i).padStart(2, "0")}`,
+      startMs: i < 2 ? 5_000 : 10_000 + i * 1_000,
+      text: "Revisar a cláusula de reajuste.",
+    }));
+    // Envio monotônico por fonte (INV-02), mas com o ID maior primeiro no mesmo startMs.
+    const [first, second, ...rest] = tied;
+    if (!first || !second) throw new Error("fixture de empate incompleta");
+    const tiedMeeting = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Empates",
+      "workspace",
+      [second, first, ...rest],
+    );
+    const tiedBase = { workspaceId: s.workspaceId, meetingIds: [tiedMeeting], query: "cláusula" };
+    const def = (await search(s.member.accessToken, tiedBase)).json().items as Hit[];
+    expect(def.map((h) => h.segmentId)).toEqual([
+      "seg-empate-00",
+      "seg-empate-01",
+      "seg-empate-02",
+      "seg-empate-03",
+      "seg-empate-04",
+      "seg-empate-05",
+      "seg-empate-06",
+      "seg-empate-07",
+    ]);
+    const max = (await search(s.member.accessToken, { ...tiedBase, limit: 12 })).json()
+      .items as Hit[];
+    expect(max).toHaveLength(12);
+
+    // Correspondência completa vem antes de correspondência parcial.
+    const rankMeeting = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Ranking",
+      "workspace",
+      [
+        { id: "seg-a-parcial", startMs: 0, text: "A multa foi discutida." },
+        { id: "seg-b-completa", startMs: 9_000, text: "A multa rescisória foi aprovada." },
+      ],
+    );
+    const ranked = (
+      await search(s.member.accessToken, {
+        workspaceId: s.workspaceId,
+        meetingIds: [rankMeeting],
+        query: "multa rescisória",
+      })
+    ).json().items as Hit[];
+    expect(ranked.map((h) => h.segmentId)).toEqual(["seg-b-completa", "seg-a-parcial"]);
+
+    // Bytes: trecho longo com caracteres multibyte é cortado em fronteira UTF-8.
+    const long = `${SEGMENT_CANARY} ${"ação ".repeat(800)}`;
+    const longMeeting = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Longa",
+      "workspace",
+      Array.from({ length: 12 }, (_, i) => ({
+        id: `seg-longo-${i}`,
+        startMs: i * 1_000,
+        text: long,
+      })),
+    );
+    const longHits = (
+      await search(s.member.accessToken, {
+        workspaceId: s.workspaceId,
+        meetingIds: [longMeeting],
+        query: SEGMENT_CANARY,
+        limit: 12,
+      })
+    ).json().items as Hit[];
+    const encoder = new TextEncoder();
+    let total = 0;
+    for (const hit of longHits) {
+      const bytes = encoder.encode(hit.text).length;
+      expect(bytes).toBeLessThanOrEqual(1_200);
+      expect(hit.truncated).toBe(true);
+      expect(long.startsWith(hit.text)).toBe(true);
+      total += bytes;
+    }
+    expect(longHits.length).toBeGreaterThan(0);
+    expect(longHits.length).toBeLessThan(12);
+    expect(total).toBeLessThanOrEqual(8_000);
+    expect(logLines.join("\n")).not.toContain(SEGMENT_CANARY);
+  });
+
+  it("propriedade: adicionar, reordenar ou alterar segmentos inacessíveis não muda os resultados do ator", async () => {
+    const s = await seedScenario();
+    const request = {
+      workspaceId: s.workspaceId,
+      meetingIds: [s.openMeetingId],
+      query: "prazo do contrato",
+      limit: 12,
+    };
+    const baseline = (await search(s.viewer.accessToken, request)).json();
+    const inaccessibleMeetings = [s.privateMeetingId, s.foreignMeetingId];
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(
+          fc.record({
+            target: fc.constantFrom("private", "foreign", "partial"),
+            startMs: fc.integer({ min: 0, max: 200_000 }),
+            words: fc.array(fc.constantFrom("prazo", "contrato", "março", "multa", "sigilo"), {
+              minLength: 1,
+              maxLength: 8,
+            }),
+          }),
+          { minLength: 1, maxLength: 10 },
+        ),
+        async (extras) => {
+          const ids: string[] = [];
+          for (const [idx, extra] of extras.entries()) {
+            const id = `seg-prop-${idx}-${createLocalId()}`;
+            ids.push(id);
+            const meetingId =
+              extra.target === "private"
+                ? s.privateMeetingId
+                : extra.target === "foreign"
+                  ? s.foreignMeetingId
+                  : s.openMeetingId;
+            await db.prisma.transcriptSegment.create({
+              data: {
+                id,
+                meetingId,
+                startMs: extra.startMs,
+                endMs: extra.startMs + 1_000,
+                text: extra.words.join(" "),
+                source: "microphone",
+                // Parciais da reunião autorizada também ficam fora do corpus.
+                final: extra.target !== "partial",
+              },
+            });
+          }
+          // Altera o texto dos segmentos já existentes das reuniões inacessíveis.
+          await db.prisma.transcriptSegment.updateMany({
+            where: { meetingId: { in: inaccessibleMeetings } },
+            data: { text: "prazo do contrato prazo do contrato" },
+          });
+          try {
+            const res = await search(s.viewer.accessToken, request);
+            expect(res.statusCode).toBe(200);
+            expect(res.json()).toEqual(baseline);
+          } finally {
+            await db.prisma.transcriptSegment.deleteMany({ where: { id: { in: ids } } });
+          }
+        },
+      ),
+      { numRuns: 15 },
+    );
+  });
+});

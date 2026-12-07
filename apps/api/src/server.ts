@@ -7,6 +7,7 @@ import { registerSafeRequestLogging } from "./plugins/logger.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
 import { registerHealthRoutes } from "./routes/health.ts";
 import { registerMeetingRoutes } from "./routes/meetings.ts";
+import { registerSearchRoutes } from "./routes/search.ts";
 import { registerWorkspaceRoutes } from "./routes/workspaces.ts";
 
 export interface BuildServerOptions {
@@ -75,6 +76,7 @@ export function buildServer(options: BuildServerOptions): FastifyInstance {
   registerAuthRoutes(app, { prisma, config, requireAuth });
   registerWorkspaceRoutes(app, { prisma, requireAuth });
   registerMeetingRoutes(app, { prisma, requireAuth });
+  registerSearchRoutes(app, { prisma, requireAuth });
 
   return app;
 }
