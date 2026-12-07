@@ -79,10 +79,19 @@ export function formatGapSummary(gap: CaptureGap): string {
   return `Lacuna de ${gap.durationMs} ms (${sourceLabel} · ${reason})`;
 }
 
+export const AUDIO_SOURCE_SPEAKER_LABELS = {
+  microphone: "Você",
+  system: "Remoto",
+} as const;
+
+export function formatSpeakerSource(source: "microphone" | "system"): "Você" | "Remoto" {
+  return AUDIO_SOURCE_SPEAKER_LABELS[source];
+}
+
 export function formatTranscriptForCopy(segments: readonly TranscriptSegment[]): string {
   return segments
     .map((seg) => {
-      const base = seg.source === "microphone" ? "Você" : "Remoto";
+      const base = formatSpeakerSource(seg.source);
       const speaker = seg.speakerId ? `${base} · ${seg.speakerId}` : base;
       return `[${formatDurationMs(seg.startMs)}] ${speaker}: ${seg.text}`;
     })

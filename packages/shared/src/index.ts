@@ -30,6 +30,8 @@ export {
   type CaptureGapKind,
   DEEPGRAM_REGIONS,
   type DeepgramRegion,
+  type FinalTranscriptSegment,
+  filterFinalSegments,
   MEETING_STATUSES,
   type Meeting,
   type MeetingFailureStage,

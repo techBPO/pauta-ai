@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { formatSpeakerSource } from "./lib/format.ts";
 
 const DESKTOP_SRC = resolve(import.meta.dirname);
 const INDEX_CSS_PATH = resolve(DESKTOP_SRC, "index.css");
@@ -126,5 +127,24 @@ describe("design system executável (tokens WCAG, reduced-motion, fontes offline
     }
 
     expect(violations).toEqual([]);
+  });
+
+  it("usa rótulos canônicos Você/Remoto para interlocutores e números tabulares em componentes com timestamps", () => {
+    expect(formatSpeakerSource("microphone")).toBe("Você");
+    expect(formatSpeakerSource("system")).toBe("Remoto");
+
+    const componentsDir = resolve(DESKTOP_SRC, "components");
+    const missingTabular: string[] = [];
+    for (const file of walkSourceFiles(componentsDir)) {
+      if (!file.endsWith(".tsx")) continue;
+      const content = readFileSync(file, "utf8");
+      if (
+        content.includes("formatDurationMs(") &&
+        !/font-mono-tabular|tabular-nums/.test(content)
+      ) {
+        missingTabular.push(file);
+      }
+    }
+    expect(missingTabular).toEqual([]);
   });
 });

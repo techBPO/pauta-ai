@@ -207,4 +207,19 @@ describe("governança mecânica do repositório (regras executáveis)", () => {
     expect(missingTargets).toEqual([]);
     expect(testedWithoutTestFile).toEqual([]);
   });
+
+  it("mantém AGENTS.md enxuto (<= 1500 bytes) para evitar regressão de prosa não verificável", () => {
+    const agentsPath = resolve(ROOT, "AGENTS.md");
+    expect(existsSync(agentsPath)).toBe(true);
+    const bytes = Buffer.byteLength(readFileSync(agentsPath, "utf8"), "utf8");
+    expect(bytes).toBeLessThanOrEqual(1500);
+  });
+
+  it("garante que os testes de propriedade de autorização exercitam ownerIsActiveMember", () => {
+    const authzTestPath = "packages/shared/src/authz.test.ts";
+    const content = readUtf8(authzTestPath);
+    expect(content).toContain("ownerIsActiveMember");
+    expect(content).toMatch(/ownerIsActiveMember:\s*false/);
+    expect(content).toMatch(/ownerIsActiveMember:\s*true/);
+  });
 });
