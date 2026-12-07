@@ -5,6 +5,7 @@
 //! - Validador estrito de saída JSON (`deny_unknown_fields`, datas reais AAAA-MM-DD ou null,
 //!   `segmentIds` existentes na transcrição e `status = "pending_review"`).
 
+pub mod chat;
 pub mod codex;
 pub mod oauth;
 

@@ -1185,3 +1185,169 @@ fn apply_workspace_change_and_purge_e_atomico_em_erro_e_sucesso() {
     assert!(storage.meeting("rem-old").unwrap().is_none());
     assert!(storage.meeting(&own.id).unwrap().is_some());
 }
+
+// ---------------------------------------------------------------------------
+// Spec 006 — Fatia 1: busca textual e revalidação das fontes de um turno.
+
+mod search {
+    use super::*;
+    use pauta_desktop::sync::SearchSourceRef;
+
+    const WS: &str = "00000000-0000-7000-8000-0000000000aa";
+    const MEETING: &str = "0193a000-0000-7000-8000-00000000c0de";
+    const QUERY_CANARY: &str = "consultacanaria5531";
+    const TEXT_CANARY: &str = "segmentocanario8802";
+
+    fn connected_client(server: &MockServer) -> (SyncClient, Arc<MemoryLogSink>) {
+        let secrets = Arc::new(MemorySecretStore::new());
+        secrets
+            .set_pauta_session(&sample_creds(
+                &server.base_url,
+                "tok-busca",
+                "ref",
+                now_ms() + 600_000,
+            ))
+            .unwrap();
+        let sink = Arc::new(MemoryLogSink::default());
+        (SyncClient::new(secrets, Logger::new(sink.clone())), sink)
+    }
+
+    fn hits_body(meeting_id: &str) -> String {
+        json!({
+            "items": [{
+                "meetingId": meeting_id,
+                "meetingTitle": "Renovação do contrato",
+                "meetingStartedAt": "2026-12-07T10:00:00.000Z",
+                "segmentId": "seg-prazo",
+                "startMs": 65_000,
+                "endMs": 69_000,
+                "text": format!("O prazo ficou para março. {TEXT_CANARY}"),
+                "truncated": false
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn busca_envia_pergunta_no_corpo_e_devolve_fonte_sem_logar_conteudo() {
+        let server = MockServer::start(|req| {
+            if req.path == "/v1/search" {
+                (200, hits_body(MEETING))
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let (client, sink) = connected_client(&server);
+        let question = format!("Qual é o prazo? {QUERY_CANARY}");
+        let hits = client.search_meeting(WS, MEETING, &question).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].segment_id, "seg-prazo");
+        assert_eq!(hits[0].start_ms, 65_000);
+        assert_eq!(hits[0].meeting_title, "Renovação do contrato");
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/v1/search");
+        assert_eq!(reqs[0].auth.as_deref(), Some("Bearer tok-busca"));
+        let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(
+            body,
+            json!({ "workspaceId": WS, "meetingIds": [MEETING], "query": question })
+        );
+
+        let logs = sink.lines.lock().unwrap().join("\n");
+        assert!(!logs.contains(QUERY_CANARY));
+        assert!(!logs.contains(TEXT_CANARY));
+        assert!(!logs.contains("tok-busca"));
+    }
+
+    #[test]
+    fn busca_sem_sessao_nao_faz_rede_e_404_vira_erro_uniforme() {
+        let server = MockServer::start(|_| {
+            (
+                404,
+                json!({ "error": { "code": "not_found", "message": "x" } }).to_string(),
+            )
+        });
+        let secrets = Arc::new(MemorySecretStore::new());
+        let offline = SyncClient::new(secrets, Logger::new(Arc::new(MemoryLogSink::default())));
+        assert!(matches!(
+            offline.search_meeting(WS, MEETING, "prazo"),
+            Err(SyncError::NotConnected)
+        ));
+        assert!(matches!(
+            offline.revalidate_sources(
+                WS,
+                &[SearchSourceRef {
+                    meeting_id: MEETING.into(),
+                    segment_id: "s".into()
+                }]
+            ),
+            Err(SyncError::NotConnected)
+        ));
+        assert!(server.requests().is_empty());
+
+        let (client, _) = connected_client(&server);
+        let err = client.search_meeting(WS, MEETING, "prazo").unwrap_err();
+        assert_eq!(err.code(), "not_found");
+    }
+
+    #[test]
+    fn revalidacao_confirma_com_204_e_recusa_com_404() {
+        let status = Arc::new(Mutex::new(204u16));
+        let status_clone = status.clone();
+        let server = MockServer::start(move |req| {
+            assert_eq!(req.path, "/v1/search/revalidate");
+            let code = *status_clone.lock().unwrap();
+            if code == 204 {
+                (204, String::new())
+            } else {
+                (
+                    404,
+                    json!({ "error": { "code": "not_found", "message": "x" } }).to_string(),
+                )
+            }
+        });
+        let (client, _) = connected_client(&server);
+        let sources = vec![
+            SearchSourceRef {
+                meeting_id: MEETING.into(),
+                segment_id: "seg-prazo".into(),
+            },
+            SearchSourceRef {
+                meeting_id: MEETING.into(),
+                segment_id: "seg-orcamento".into(),
+            },
+        ];
+        client.revalidate_sources(WS, &sources).unwrap();
+        let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "workspaceId": WS,
+                "sources": [
+                    { "meetingId": MEETING, "segmentId": "seg-prazo" },
+                    { "meetingId": MEETING, "segmentId": "seg-orcamento" }
+                ]
+            })
+        );
+
+        *status.lock().unwrap() = 404;
+        assert_eq!(
+            client.revalidate_sources(WS, &sources).unwrap_err().code(),
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn busca_recusa_resposta_malformada_da_api() {
+        let server =
+            MockServer::start(|_| (200, json!({ "items": [{ "meetingId": 1 }] }).to_string()));
+        let (client, _) = connected_client(&server);
+        assert!(matches!(
+            client.search_meeting(WS, MEETING, "prazo"),
+            Err(SyncError::InvalidResponse)
+        ));
+    }
+}

@@ -356,6 +356,35 @@ pub struct SyncReport {
     pub pending_remaining: u64,
 }
 
+/// Trecho autorizado devolvido por `POST /v1/search` (Spec 006). Título e timestamp vêm
+/// da API, nunca do Codex.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchHit {
+    pub meeting_id: String,
+    pub meeting_title: String,
+    pub meeting_started_at: String,
+    pub segment_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Par reunião/segmento enviado à revalidação de um turno.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchSourceRef {
+    pub meeting_id: String,
+    pub segment_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchApiResponse {
+    items: Vec<SearchHit>,
+}
+
 #[derive(Serialize)]
 struct RegisterRequestBody<'a> {
     name: &'a str,
@@ -987,6 +1016,56 @@ impl SyncClient {
             shared_with_user_ids: parsed.shared_with_user_ids,
             sync_revision: parsed.sync_revision,
         })
+    }
+
+    /// `POST /v1/search` (Spec 006): busca textual numa reunião do workspace ativo.
+    /// A pergunta segue só no corpo; nem ela nem os trechos entram em logs.
+    pub fn search_meeting(
+        &self,
+        workspace_id: &str,
+        meeting_id: &str,
+        query: &str,
+    ) -> Result<Vec<SearchHit>, SyncError> {
+        let payload = json!({
+            "workspaceId": workspace_id,
+            "meetingIds": [meeting_id],
+            "query": query,
+        });
+        let (status, mut text, _) = self.authed_request("POST", "/v1/search", Some(&payload))?;
+        self.logger
+            .info("sync.search", &[("status", LogValue::from(status as u64))]);
+        if !(200..300).contains(&status) {
+            let err = Self::parse_api_error(status, &text);
+            zero_string(&mut text);
+            return Err(err);
+        }
+        let parsed = serde_json::from_str::<SearchApiResponse>(&text);
+        zero_string(&mut text);
+        Ok(parsed.map_err(|_| SyncError::InvalidResponse)?.items)
+    }
+
+    /// `POST /v1/search/revalidate`: `Ok` só quando a API confirma (`204`) todas as fontes.
+    pub fn revalidate_sources(
+        &self,
+        workspace_id: &str,
+        sources: &[SearchSourceRef],
+    ) -> Result<(), SyncError> {
+        let payload = json!({ "workspaceId": workspace_id, "sources": sources });
+        let (status, mut text, _) =
+            self.authed_request("POST", "/v1/search/revalidate", Some(&payload))?;
+        self.logger.info(
+            "sync.search_revalidate",
+            &[("status", LogValue::from(status as u64))],
+        );
+        let result = if status == 204 {
+            Ok(())
+        } else if (200..300).contains(&status) {
+            Err(SyncError::InvalidResponse)
+        } else {
+            Err(Self::parse_api_error(status, &text))
+        };
+        zero_string(&mut text);
+        result
     }
 
     /// Executa um ciclo completo de sincronização opt-in (INV-04) SEM segurar o mutex do SQLite
