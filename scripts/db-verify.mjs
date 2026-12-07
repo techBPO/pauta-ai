@@ -108,14 +108,39 @@ export function findForbiddenPrismaConnections(content) {
     .replace(/(^|[^:])\/\/.*$/gm, "$1");
   const found = new Set();
 
-  for (const match of withoutComments.matchAll(/\b(shadowDatabaseUrl|directUrl)\b\s*[:=]/g)) {
+  // 1. Conexões secundárias proibidas em qualquer forma (com ou sem aspas/colchetes).
+  for (const match of withoutComments.matchAll(/\b(shadowDatabaseUrl|directUrl)\b/g)) {
     if (match[1]) found.add(match[1]);
   }
 
-  for (const match of withoutComments.matchAll(/\burl\b\s*[:=]\s*([^\n\r,}]+)/g)) {
+  // 2. Literais postgres:// ou postgresql:// hardcoded não são permitidos em schema/config.
+  if (/\bpostgres(?:ql)?:\/\//i.test(withoutComments)) {
+    found.add("literal:postgres-url");
+  }
+
+  // 3. Qualquer chave url (sem aspas, com aspas ou computada) precisa apontar só para DATABASE_URL.
+  const urlKeyPattern = /(?:\[\s*["'`]url["'`]\s*\]|["'`]url["'`]|\burl\b)\s*[:=]\s*([^\n\r,}]+)/g;
+  for (const match of withoutComments.matchAll(urlKeyPattern)) {
     const rhs = (match[1] ?? "").trim().replace(/;+$/, "").trim();
     if (!ALLOWED_PRISMA_URL_RHS.test(rhs)) {
       found.add("url:non-DATABASE_URL");
+    }
+  }
+
+  // 4. Qualquer leitura de env(...) ou process.env no arquivo Prisma precisa ser DATABASE_URL.
+  for (const match of withoutComments.matchAll(/\benv\(\s*["'`]([^"'`]+)["'`]\s*\)/g)) {
+    if (match[1] && match[1] !== "DATABASE_URL") {
+      found.add(`env:${match[1]}`);
+    }
+  }
+  for (const match of withoutComments.matchAll(/\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    if (match[1] && match[1] !== "DATABASE_URL") {
+      found.add(`env:${match[1]}`);
+    }
+  }
+  for (const match of withoutComments.matchAll(/\bprocess\.env\[\s*["'`]([^"'`]+)["'`]\s*\]/g)) {
+    if (match[1] && match[1] !== "DATABASE_URL") {
+      found.add(`env:${match[1]}`);
     }
   }
 

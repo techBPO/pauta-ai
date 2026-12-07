@@ -222,25 +222,49 @@ describe("planDatabaseVerifySteps", () => {
       findForbiddenPrismaConnections(
         'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n  shadowDatabaseUrl = env("SHADOW_DATABASE_URL")\n}',
       ),
-    ).toEqual(["shadowDatabaseUrl"]);
+    ).toEqual(["shadowDatabaseUrl", "env:SHADOW_DATABASE_URL"]);
 
     expect(
       findForbiddenPrismaConnections(
         "export default defineConfig({ datasource: { directUrl: 'postgresql://prod/db' } })",
       ),
-    ).toEqual(["directUrl"]);
+    ).toEqual(["directUrl", "literal:postgres-url"]);
 
     expect(
       findForbiddenPrismaConnections(
         'datasource db {\n  provider = "postgresql"\n  url = env("PROD_DATABASE_URL")\n}',
       ),
-    ).toEqual(["url:non-DATABASE_URL"]);
+    ).toEqual(["url:non-DATABASE_URL", "env:PROD_DATABASE_URL"]);
 
     expect(
       findForbiddenPrismaConnections(
         'export default defineConfig({ datasource: { url: "postgresql://prod.example.com:5432/pauta" } })',
       ),
-    ).toEqual(["url:non-DATABASE_URL"]);
+    ).toEqual(["literal:postgres-url", "url:non-DATABASE_URL"]);
+
+    expect(
+      findForbiddenPrismaConnections(
+        'export default defineConfig({ datasource: { "url": "postgresql://prod.example.com:5432/pauta" } })',
+      ),
+    ).toContain("url:non-DATABASE_URL");
+
+    expect(
+      findForbiddenPrismaConnections(
+        "export default defineConfig({ datasource: { ['url']: 'postgresql://prod.example.com:5432/pauta' } })",
+      ),
+    ).toContain("url:non-DATABASE_URL");
+
+    expect(
+      findForbiddenPrismaConnections(
+        'const target = process.env.PROD_DB;\nexport default defineConfig({ datasource: { ["url"]: target } });',
+      ).length,
+    ).toBeGreaterThan(0);
+
+    expect(
+      findForbiddenPrismaConnections(
+        'export default defineConfig({ datasource: { "shadowDatabaseUrl": env("DATABASE_URL") } })',
+      ),
+    ).toContain("shadowDatabaseUrl");
 
     // Allowlist: referências exclusivas a DATABASE_URL passam limpas
     expect(
@@ -315,18 +339,25 @@ describe("planDatabaseVerifySteps", () => {
       .filter((name) => name !== "DATABASE_URL");
 
     fc.assert(
-      fc.property(otherEnvNameArb, (envName) => {
-        const schemaContent = `datasource db {\n  provider = "postgresql"\n  url = env("${envName}")\n}`;
-        expect(findForbiddenPrismaConnections(schemaContent)).toContain("url:non-DATABASE_URL");
+      fc.property(
+        otherEnvNameArb,
+        fc.constantFrom("url", '"url"', "'url'", '["url"]', "['url']", "[`url`]"),
+        (envName, urlKey) => {
+          const schemaContent = `datasource db {\n  provider = "postgresql"\n  url = env("${envName}")\n}`;
+          expect(findForbiddenPrismaConnections(schemaContent)).toContain("url:non-DATABASE_URL");
 
-        const configContent = `export default defineConfig({ datasource: { url: process.env.${envName} } });`;
-        expect(findForbiddenPrismaConnections(configContent)).toContain("url:non-DATABASE_URL");
+          const configContent = `export default defineConfig({ datasource: { ${urlKey}: process.env.${envName} } });`;
+          expect(findForbiddenPrismaConnections(configContent).length).toBeGreaterThan(0);
 
-        const collected = collectExtraDatabaseUrls({
-          [envName]: "postgresql://u:p@prod.example.com:5432/real",
-        });
-        expect(collected[envName]).toBe("postgresql://u:p@prod.example.com:5432/real");
-      }),
+          const literalConfig = `export default defineConfig({ datasource: { ${urlKey}: "postgresql://u:p@prod.example.com:5432/db" } });`;
+          expect(findForbiddenPrismaConnections(literalConfig).length).toBeGreaterThan(0);
+
+          const collected = collectExtraDatabaseUrls({
+            [envName]: "postgresql://u:p@prod.example.com:5432/real",
+          });
+          expect(collected[envName]).toBe("postgresql://u:p@prod.example.com:5432/real");
+        },
+      ),
       { numRuns: 50 },
     );
   });
