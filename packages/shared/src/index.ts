@@ -39,6 +39,23 @@ export {
   type TranscriptSegment,
 } from "./meeting.ts";
 export {
+  applySnippetBudget,
+  type RevalidateSourcesRequest,
+  SEARCH_LIMIT_DEFAULT,
+  SEARCH_LIMIT_MAX,
+  SEARCH_MEETING_SELECTION_MAX,
+  SEARCH_QUERY_MAX_CHARS,
+  SEARCH_REVALIDATE_MAX_SOURCES,
+  SEARCH_SNIPPET_MAX_BYTES,
+  SEARCH_TOTAL_MAX_BYTES,
+  type SearchHit,
+  type SearchRequest,
+  type SearchResponse,
+  type SearchSourceRef,
+  truncateUtf8,
+  utf8ByteLength,
+} from "./search.ts";
+export {
   canTransitionMeetingStatus,
   createInitialMeetingState,
   type MeetingEvent,
