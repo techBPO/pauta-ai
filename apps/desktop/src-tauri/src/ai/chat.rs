@@ -589,7 +589,7 @@ pub fn search_workspace_excerpts(
     query: &str,
     logger: &Logger,
 ) -> Result<Vec<SearchHit>, ChatError> {
-    let result = (|| {
+    let result = (|| -> Result<Vec<SearchHit>, ChatError> {
         let query = validate_question(query)?;
         let scope = env.scope().ok_or(ChatError::PautaNotConnected)?;
         let mut hits = env.search(&scope, None, query).map_err(|e| match e {
