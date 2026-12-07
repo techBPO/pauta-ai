@@ -2,8 +2,10 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   applySnippetBudget,
+  normalizeMeetingSelection,
   SEARCH_LIMIT_DEFAULT,
   SEARCH_LIMIT_MAX,
+  SEARCH_MEETING_SELECTION_MAX,
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_REVALIDATE_MAX_SOURCES,
   SEARCH_SNIPPET_MAX_BYTES,
@@ -98,6 +100,35 @@ describe("contrato de busca (Spec 006 — Fatia 1)", () => {
           expect(total).toBeLessThanOrEqual(totalBytes);
         },
       ),
+    );
+  });
+});
+
+describe("seleção de reuniões da busca (Spec 006 — Fatia 2)", () => {
+  it("fixa o teto da seleção explícita em 5 reuniões", () => {
+    expect(SEARCH_MEETING_SELECTION_MAX).toBe(5);
+  });
+
+  it("deduplica preservando a ordem da primeira ocorrência", () => {
+    expect(normalizeMeetingSelection(["m-b", "m-a", "m-b", "m-c", "m-a"])).toEqual([
+      "m-b",
+      "m-a",
+      "m-c",
+    ]);
+    expect(normalizeMeetingSelection([])).toEqual([]);
+  });
+
+  it("propriedade: a seleção normalizada é idempotente, sem repetição e com o mesmo conjunto", () => {
+    fc.assert(
+      fc.property(fc.array(fc.constantFrom("m-1", "m-2", "m-3", "m-4", "m-5", "m-6")), (ids) => {
+        const out = normalizeMeetingSelection(ids);
+        expect(new Set(out).size).toBe(out.length);
+        expect(new Set(out)).toEqual(new Set(ids));
+        expect(normalizeMeetingSelection(out)).toEqual(out);
+        // Ordem estável: cada item aparece na posição da primeira ocorrência relativa.
+        const firsts = ids.filter((id, idx) => ids.indexOf(id) === idx);
+        expect(out).toEqual(firsts);
+      }),
     );
   });
 });

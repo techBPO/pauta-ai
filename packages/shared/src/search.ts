@@ -1,14 +1,18 @@
 /**
- * Contrato da busca textual e da revalidação de fontes (Spec 006 — Fatia 1).
+ * Contrato da busca textual e da revalidação de fontes (Spec 006 — Fatias 1 e 2).
  *
  * A pergunta vai no corpo do `POST`, nunca na URL. Os limites valem antes do envio ao
  * Codex e são reaplicados pelo desktop ao receber a resposta.
+ *
+ * `meetingIds` omitido é a busca global no workspace ativo; presente, é uma seleção
+ * explícita (deduplicada, de 1 a `SEARCH_MEETING_SELECTION_MAX` reuniões) que falha por
+ * inteiro com `404` se qualquer reunião estiver fora do alcance do ator.
  */
 
 /** Tamanho máximo da pergunta, em caracteres, após `trim`. */
 export const SEARCH_QUERY_MAX_CHARS = 500;
-/** Na Fatia 1 a seleção explícita tem exatamente uma reunião. */
-export const SEARCH_MEETING_SELECTION_MAX = 1;
+/** Teto da seleção explícita de reuniões para uma busca ou pergunta. */
+export const SEARCH_MEETING_SELECTION_MAX = 5;
 export const SEARCH_LIMIT_DEFAULT = 8;
 export const SEARCH_LIMIT_MAX = 12;
 /** Teto de bytes UTF-8 por trecho devolvido. */
@@ -20,7 +24,8 @@ export const SEARCH_REVALIDATE_MAX_SOURCES = SEARCH_LIMIT_MAX;
 
 export interface SearchRequest {
   workspaceId: string;
-  meetingIds: string[];
+  /** Omitido: busca global no workspace. Presente: seleção explícita. */
+  meetingIds?: string[];
   query: string;
   limit?: number;
 }
@@ -48,6 +53,11 @@ export interface SearchSourceRef {
 export interface RevalidateSourcesRequest {
   workspaceId: string;
   sources: SearchSourceRef[];
+}
+
+/** Remove IDs repetidos da seleção, preservando a ordem da primeira ocorrência. */
+export function normalizeMeetingSelection(ids: readonly string[]): string[] {
+  return [...new Set(ids)];
 }
 
 const encoder = new TextEncoder();
