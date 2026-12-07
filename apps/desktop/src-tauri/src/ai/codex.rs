@@ -177,6 +177,35 @@ pub fn run_codex_summary(
     allowed_segment_ids: &HashSet<String>,
     logger: &Logger,
 ) -> Result<MeetingSummaryOutput, CodexError> {
+    let result = run_codex_turn(cfg, creds, prompt, &summary_json_schema())
+        .and_then(|raw| validate_summary_json(&raw, allowed_segment_ids));
+
+    match &result {
+        Ok(out) => logger.info(
+            "codex.summary_completed",
+            &[
+                ("decisions", LogValue::from(out.decisions.len())),
+                ("action_items", LogValue::from(out.action_items.len())),
+            ],
+        ),
+        Err(e) => logger.warn(
+            "codex.summary_failed",
+            &[("code", LogValue::Code(e.code()))],
+        ),
+    }
+
+    result
+}
+
+/// Transporte comum: um turno numa thread efêmera, `read-only`, sem ferramentas e com
+/// `outputSchema` estrito. Devolve o texto bruto da última mensagem do agente; quem chama
+/// valida o JSON. Não registra logs (cada fluxo registra só seus próprios códigos).
+pub fn run_codex_turn(
+    cfg: &CodexRunnerConfig,
+    creds: &CodexCredentials,
+    prompt: &str,
+    output_schema: &Value,
+) -> Result<String, CodexError> {
     let base = std::env::temp_dir().join(format!("pauta-codex-{}", uuid::Uuid::now_v7()));
     let codex_home = base.join("codex-home");
     let cwd = base.join("cwd");
@@ -310,7 +339,7 @@ pub fn run_codex_summary(
         }
     };
 
-    let result: Result<MeetingSummaryOutput, CodexError> = (|| {
+    let result: Result<String, CodexError> = (|| {
         // 1. initialize
         let init_id = next_id;
         next_id += 1;
@@ -379,7 +408,7 @@ pub fn run_codex_summary(
                 "params": {
                     "threadId": thread_id,
                     "input": [{ "type": "text", "text": prompt, "text_elements": [] }],
-                    "outputSchema": summary_json_schema()
+                    "outputSchema": output_schema
                 }
             }),
         )?;
@@ -446,28 +475,13 @@ pub fn run_codex_summary(
         if let Some(err) = turn_error {
             return Err(err);
         }
-        let raw_output = final_message.ok_or(CodexError::InvalidOutput)?;
-        validate_summary_json(&raw_output, allowed_segment_ids)
+        final_message.ok_or(CodexError::InvalidOutput)
     })();
 
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader_handle.join();
-
-    match &result {
-        Ok(out) => logger.info(
-            "codex.summary_completed",
-            &[
-                ("decisions", LogValue::from(out.decisions.len())),
-                ("action_items", LogValue::from(out.action_items.len())),
-            ],
-        ),
-        Err(e) => logger.warn(
-            "codex.summary_failed",
-            &[("code", LogValue::Code(e.code()))],
-        ),
-    }
 
     result
 }
