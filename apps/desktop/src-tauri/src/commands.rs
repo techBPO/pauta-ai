@@ -20,7 +20,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::ai::chat::{
     ChatEnvironment, ChatError, ChatScope, MeetingAnswer, answer_meeting_question,
-    revalidate_meeting_citation as confirm_citation,
+    answer_meetings_question, revalidate_meeting_citation as confirm_citation,
+    search_workspace_excerpts,
 };
 use crate::ai::codex::{CodexError, CodexRunnerConfig, run_codex_summary, run_codex_turn_while};
 use crate::ai::oauth::{
@@ -39,8 +40,8 @@ use crate::secrets::{SecretError, SecretStore, WindowsCredentialStore};
 use crate::session::{RecordingSession, SessionConfig, SessionError, SessionObserver};
 use crate::state::{FailureStage, MeetingEvent, MeetingStatus, TranscriptionMode};
 use crate::storage::{
-    Meeting, MeetingDetailDto, MeetingDto, MeetingVisibility, Storage, StorageError, iso8601_utc,
-    now_ms,
+    Meeting, MeetingDetailDto, MeetingDto, MeetingVisibility, Storage, StorageError, SyncOperation,
+    iso8601_utc, now_ms,
 };
 use crate::stt::deepgram::DeepgramConfig;
 use crate::stt::live::WindowConfig;
@@ -1332,14 +1333,24 @@ impl ChatEnvironment for DesktopChatEnv {
         }
     }
 
+    fn pending_local_deletions(&self) -> Result<std::collections::HashSet<String>, SyncError> {
+        let storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(storage
+            .list_sync_queue()?
+            .into_iter()
+            .filter(|item| item.operation == SyncOperation::DeleteMeeting)
+            .map(|item| item.meeting_id)
+            .collect())
+    }
+
     fn search(
         &self,
         scope: &ChatScope,
-        meeting_id: &str,
+        meeting_ids: Option<&[String]>,
         question: &str,
     ) -> Result<Vec<SearchHit>, SyncError> {
         self.sync
-            .search_meeting(&scope.account, &scope.workspace_id, meeting_id, question)
+            .search(&scope.account, &scope.workspace_id, meeting_ids, question)
     }
 
     fn revalidate(&self, scope: &ChatScope, sources: &[SearchSourceRef]) -> Result<(), SyncError> {
@@ -1396,9 +1407,13 @@ async fn ask_meeting_question(
     })
     .await
     .map_err(|_| CommandError::new("internal", "falha interna"))?;
+    finish_chat_command(&state, res)
+}
 
+/// Sessão Pauta expirada durante busca ou pergunta: invalida o escopo e marca a sessão.
+fn finish_chat_command<T>(state: &AppState, res: Result<T, ChatError>) -> CmdResult<T> {
     match res {
-        Ok(answer) => Ok(answer),
+        Ok(value) => Ok(value),
         Err(ChatError::Sync(SyncError::SessionExpired)) => {
             state.bump_scope();
             let _ = state
@@ -1408,6 +1423,69 @@ async fn ask_meeting_question(
         }
         Err(err) => Err(err.into()),
     }
+}
+
+/// Busca textual global no workspace ativo (Spec 006 — Fatia 2). Exige só a sessão Pauta;
+/// nunca chama o Codex e não grava termos nem resultados no SQLite.
+#[tauri::command]
+async fn search_workspace(state: State<'_, AppState>, query: String) -> CmdResult<Vec<SearchHit>> {
+    let env = DesktopChatEnv::new(&state);
+    let logger = state.logger.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        search_workspace_excerpts(&env, &query, &logger)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?;
+    finish_chat_command(&state, res)
+}
+
+#[tauri::command]
+async fn get_search_source(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    segment_id: String,
+) -> CmdResult<MeetingDetailDto> {
+    let env = DesktopChatEnv::new(&state);
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        let scope = env.scope().ok_or(ChatError::PautaNotConnected)?;
+        if env
+            .pending_local_deletions()
+            .map_err(ChatError::Sync)?
+            .contains(&meeting_id)
+        {
+            return Err(ChatError::MeetingNotAvailable);
+        }
+        let source = SearchSourceRef { meeting_id, segment_id };
+        let detail = env
+            .sync
+            .get_search_source(&scope.account, &scope.workspace_id, &source)
+            .map_err(ChatError::Sync)?;
+        if env.scope().as_ref() != Some(&scope) {
+            return Err(ChatError::ScopeChanged);
+        }
+        Ok(detail)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?;
+    finish_chat_command(&state, response)
+}
+
+/// Pergunta explícita sobre uma seleção de reuniões do workspace ativo (Fatia 2). Mesmas
+/// garantias de `ask_meeting_question`, sem gravar pergunta nem resposta no SQLite.
+#[tauri::command]
+async fn ask_meetings_question(
+    state: State<'_, AppState>,
+    meeting_ids: Vec<String>,
+    question: String,
+) -> CmdResult<MeetingAnswer> {
+    let env = DesktopChatEnv::new(&state);
+    let logger = state.logger.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        answer_meetings_question(&env, &meeting_ids, &question, &logger)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?;
+    finish_chat_command(&state, res)
 }
 
 #[tauri::command]
@@ -1881,6 +1959,9 @@ pub fn run() {
             save_custom_template,
             generate_meeting_summary,
             ask_meeting_question,
+            ask_meetings_question,
+            search_workspace,
+            get_search_source,
             revalidate_meeting_citation,
             update_action_item,
             update_decision_status,

@@ -2,6 +2,7 @@ import { Prisma, type PrismaClient } from "@pauta/database";
 import {
   applySnippetBudget,
   createApiError,
+  normalizeMeetingSelection,
   SEARCH_LIMIT_DEFAULT,
   SEARCH_LIMIT_MAX,
   SEARCH_MEETING_SELECTION_MAX,
@@ -23,11 +24,13 @@ const segmentIdSchema = z.string().min(1).max(128);
 const searchBodySchema = z
   .object({
     workspaceId: z.string().uuid(),
+    // Omitido: busca global no workspace. Presente: seleção explícita deduplicada.
     meetingIds: z
       .array(meetingIdSchema)
       .min(1)
       .max(SEARCH_MEETING_SELECTION_MAX)
-      .refine((ids) => new Set(ids).size === ids.length),
+      .transform((ids) => normalizeMeetingSelection(ids))
+      .optional(),
     query: z.string().trim().min(1).max(SEARCH_QUERY_MAX_CHARS),
     limit: z.number().int().min(1).max(SEARCH_LIMIT_MAX).default(SEARCH_LIMIT_DEFAULT),
   })
@@ -51,18 +54,24 @@ const revalidateBodySchema = z
 const NOT_FOUND_MESSAGE = "Reunião não encontrada.";
 
 /**
- * Reuniões que o ator lê hoje, dentro do workspace solicitado e da seleção explícita.
- * Mesmo predicado de `GET /v1/meetings` (INV-07): membership atual, tenant e visibilidade
- * própria/workspace/compartilhamento explícito, sem bypass de `owner` ou `admin`.
+ * Reuniões que o ator lê hoje, dentro do workspace solicitado e, se houver, da seleção
+ * explícita. Mesmo predicado de `GET /v1/meetings` (INV-07): membership atual, tenant e
+ * visibilidade própria/workspace/compartilhamento explícito, sem bypass de `owner` ou `admin`.
  */
-function authorizedMeetingsSql(userId: string, workspaceId: string, meetingIds: string[]) {
+function authorizedMeetingsSql(
+  userId: string,
+  workspaceId: string,
+  meetingIds: string[] | undefined,
+) {
+  const selection =
+    meetingIds === undefined ? Prisma.empty : Prisma.sql`AND m.id = ANY(${meetingIds}::text[])`;
   return Prisma.sql`
     SELECT m.id, m.title, m.started_at
     FROM meetings m
     JOIN memberships am
       ON am.workspace_id = m.workspace_id AND am.user_id = ${userId}::uuid
     WHERE m.workspace_id = ${workspaceId}::uuid
-      AND m.id = ANY(${meetingIds}::text[])
+      ${selection}
       AND (
         m.owner_id = ${userId}::uuid
         OR m.visibility = 'workspace'
@@ -77,6 +86,7 @@ function authorizedMeetingsSql(userId: string, workspaceId: string, meetingIds: 
 }
 
 interface SearchRow {
+  is_member: boolean;
   authorized_meetings: number;
   meeting_id: string | null;
   meeting_title: string | null;
@@ -143,7 +153,11 @@ export function registerSearchRoutes(
         ORDER BY matched DESC, full_match DESC, full_rank DESC, start_ms ASC, id ASC
         LIMIT ${limit}
       )
-      SELECT (SELECT count(*)::int FROM authorized_meetings) AS authorized_meetings,
+      SELECT EXISTS (
+               SELECT 1 FROM memberships mb
+               WHERE mb.workspace_id = ${workspaceId}::uuid AND mb.user_id = ${auth.userId}::uuid
+             ) AS is_member,
+             (SELECT count(*)::int FROM authorized_meetings) AS authorized_meetings,
              h.meeting_id, h.title AS meeting_title, h.started_at AS meeting_started_at,
              h.id AS segment_id, h.start_ms, h.end_ms, h.text
       FROM (SELECT 1) AS one
@@ -152,9 +166,12 @@ export function registerSearchRoutes(
         ORDER BY matched DESC, full_match DESC, full_rank DESC, start_ms ASC, id ASC
       ) h ON true`;
 
+    // Inexistente e inacessível recebem a mesma resposta (precedência 404, INV-07): sem
+    // membership atual no workspace, ou seleção explícita com qualquer reunião fora do
+    // alcance do ator. Nenhum resultado parcial é devolvido.
+    const isMember = rows[0]?.is_member === true;
     const authorizedCount = rows[0]?.authorized_meetings ?? 0;
-    if (authorizedCount !== meetingIds.length) {
-      // Inexistente e inacessível recebem a mesma resposta (precedência 404, INV-07).
+    if (!isMember || (meetingIds !== undefined && authorizedCount !== meetingIds.length)) {
       return reply.code(404).send(createApiError("not_found", NOT_FOUND_MESSAGE));
     }
 

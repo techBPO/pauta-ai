@@ -77,6 +77,8 @@ interface MeetingDetailViewProps {
   questionScopeKey?: string | null;
   onAskQuestion?: (meetingId: string, question: string) => Promise<MeetingAnswer>;
   onRevalidateCitation?: (meetingId: string, segmentId: string) => Promise<void>;
+  /** Trecho a destacar ao abrir a partir da busca, já autorizado no servidor (Spec 006). */
+  focusSegment?: { segmentId: string; nonce: number } | null;
 }
 
 export function MeetingDetailView({
@@ -98,6 +100,7 @@ export function MeetingDetailView({
   questionScopeKey = null,
   onAskQuestion,
   onRevalidateCitation,
+  focusSegment = null,
 }: MeetingDetailViewProps) {
   const { meeting, segments, gaps, notes: initialNotes, latestSummary } = detail;
   const isReadOnly = Boolean(meeting.remoteReadonly);
@@ -223,6 +226,16 @@ export function MeetingDetailView({
     setScrollToSegmentId(segmentIds[0] ?? null);
     setHighlightNonce((n) => n + 1);
   };
+
+  // Abertura pela busca: destaca o trecho só se ele existe neste detalhe autorizado.
+  const focusSegmentId = focusSegment?.segmentId ?? null;
+  const focusNonce = focusSegment?.nonce ?? 0;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reage a cada novo pedido de foco.
+  useEffect(() => {
+    if (focusSegmentId && segments.some((s) => s.id === focusSegmentId)) {
+      handleSelectEvidence([focusSegmentId]);
+    }
+  }, [focusSegmentId, focusNonce]);
 
   const handleTitleBlur = async () => {
     const trimmed = title.trim() || "Reunião sem título";

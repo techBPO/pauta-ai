@@ -11,10 +11,10 @@ use crate::ai::{ActionItemStatus, SummaryActionItem, SummaryDecision, SummaryVer
 use crate::capture::{AudioSource, CaptureGap, CaptureGapKind};
 use crate::logging::{LogValue, Logger};
 use crate::secrets::{PautaSessionCredentials, SecretError, SecretStore};
-use crate::state::{FailureStage, MeetingStatus};
+use crate::state::{FailureStage, MeetingStatus, TranscriptionMode};
 use crate::storage::{
-    MeetingVisibility, RemoteMeetingSnapshot, Storage, StorageError, SyncOperation, iso8601_utc,
-    now_ms, parse_iso8601_utc_ms,
+    MeetingDetailDto, MeetingDto, MeetingVisibility, RemoteMeetingSnapshot, Storage, StorageError,
+    SyncOperation, iso8601_utc, now_ms, parse_iso8601_utc_ms,
 };
 use crate::stt::{SttProvider, TranscriptSegment};
 
@@ -1100,11 +1100,26 @@ impl SyncClient {
         meeting_id: &str,
         query: &str,
     ) -> Result<Vec<SearchHit>, SyncError> {
-        let payload = json!({
-            "workspaceId": workspace_id,
-            "meetingIds": [meeting_id],
-            "query": query,
-        });
+        self.search(account, workspace_id, Some(&[meeting_id.to_owned()]), query)
+    }
+
+    /// `POST /v1/search` (Spec 006 — Fatia 2): `meeting_ids == None` é a busca global no
+    /// workspace; `Some` é uma seleção explícita, enviada inteira no corpo.
+    pub fn search(
+        &self,
+        account: &SearchAccount,
+        workspace_id: &str,
+        meeting_ids: Option<&[String]>,
+        query: &str,
+    ) -> Result<Vec<SearchHit>, SyncError> {
+        let payload = match meeting_ids {
+            Some(ids) => json!({
+                "workspaceId": workspace_id,
+                "meetingIds": ids,
+                "query": query,
+            }),
+            None => json!({ "workspaceId": workspace_id, "query": query }),
+        };
         let (status, mut text, _) =
             self.authed_request_for("POST", "/v1/search", Some(&payload), Some(account))?;
         self.logger
@@ -1146,6 +1161,77 @@ impl SyncClient {
         };
         zero_string(&mut text);
         result
+    }
+
+    /// Carrega o detalhe autorizado para a navegação da busca, sem gravá-lo no SQLite.
+    pub fn get_search_source(
+        &self,
+        account: &SearchAccount,
+        workspace_id: &str,
+        source: &SearchSourceRef,
+    ) -> Result<MeetingDetailDto, SyncError> {
+        if source.meeting_id.is_empty()
+            || source.meeting_id.len() > 128
+            || !source.meeting_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+            })
+            || matches!(source.meeting_id.as_str(), "." | "..")
+        {
+            return Err(SyncError::InvalidResponse);
+        }
+        let path = format!("/v1/meetings/{}", source.meeting_id);
+        let (status, mut text, _) = self.authed_request_for("GET", &path, None, Some(account))?;
+        if status != 200 {
+            let error = Self::parse_api_error(status, &text);
+            zero_string(&mut text);
+            return Err(error);
+        }
+        let remote = serde_json::from_str::<RemoteMeetingDetailApiResponse>(&text);
+        zero_string(&mut text);
+        let snapshot = convert_remote_detail(remote.map_err(|_| SyncError::InvalidResponse)?)
+            .ok_or(SyncError::InvalidResponse)?;
+        if snapshot.id != source.meeting_id
+            || snapshot.workspace_id != workspace_id
+            || !snapshot
+                .segments
+                .iter()
+                .any(|segment| segment.id == source.segment_id && segment.is_final)
+        {
+            return Err(SyncError::Api {
+                status: 404,
+                code: "not_found".into(),
+                message: static_api_error_message(404, "not_found"),
+            });
+        }
+        self.revalidate_sources(account, workspace_id, std::slice::from_ref(source))?;
+        Ok(MeetingDetailDto {
+            meeting: MeetingDto {
+                id: snapshot.id,
+                title: snapshot.title,
+                status: snapshot.status,
+                failed_stage: snapshot.failed_stage,
+                mode: TranscriptionMode::Live,
+                stt_provider: snapshot.stt_provider,
+                billable_duration_ms: snapshot.billable_duration_ms,
+                started_at: iso8601_utc(snapshot.started_at_ms),
+                ended_at: snapshot.ended_at_ms.map(iso8601_utc),
+                duration_ms: snapshot.duration_ms,
+                interrupted: snapshot.interrupted,
+                gap_count: snapshot.gaps.len() as u64,
+                segment_count: snapshot.segments.len() as u64,
+                workspace_id: Some(snapshot.workspace_id),
+                visibility: snapshot.visibility,
+                owner_id: Some(snapshot.owner_id),
+                sync_revision: snapshot.sync_revision,
+                synced_at: None,
+                remote_readonly: true,
+                sync_conflict: None,
+            },
+            segments: snapshot.segments,
+            gaps: snapshot.gaps,
+            notes: snapshot.note.map(|(content, _)| content).unwrap_or_default(),
+            latest_summary: snapshot.latest_summary.map(|(summary, _)| summary),
+        })
     }
 
     /// Executa um ciclo completo de sincronização opt-in (INV-04) SEM segurar o mutex do SQLite

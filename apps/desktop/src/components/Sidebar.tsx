@@ -1,5 +1,15 @@
 import type { SttProvider } from "@pauta/shared";
-import { AlertTriangle, Building2, Check, Eye, Plus, Search, Settings, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Building2,
+  Check,
+  Eye,
+  Plus,
+  Search,
+  Settings,
+  TextSearch,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { MeetingDto, ModelInfo } from "../lib/backend.ts";
 import { formatDurationMs, formatMeetingDate, formatStatusLabel } from "../lib/format.ts";
@@ -14,6 +24,9 @@ interface SidebarProps {
   sttProvider: SttProvider;
   codexConnected: boolean;
   activeWorkspaceName?: string | null;
+  /** Busca global no workspace ativo (Spec 006); ausente sem conta Pauta e workspace. */
+  onOpenSearch?: () => void;
+  searchActive?: boolean;
   onNewMeeting: () => void;
   onSelectMeeting: (id: string) => void;
   onOpenSettings: () => void;
@@ -28,6 +41,8 @@ export function Sidebar({
   sttProvider,
   codexConnected,
   activeWorkspaceName = null,
+  onOpenSearch,
+  searchActive = false,
   onNewMeeting,
   onSelectMeeting,
   onOpenSettings,
@@ -147,6 +162,21 @@ export function Sidebar({
           <Plus className="h-4 w-4" />
           Nova reunião
         </Button>
+        {onOpenSearch && (
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            aria-current={searchActive ? "page" : undefined}
+            className={`mt-1.5 flex w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-2 text-xs font-medium transition-colors ${
+              searchActive
+                ? "bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <TextSearch className="h-3.5 w-3.5" />
+            Buscar nas reuniões
+          </button>
+        )}
       </div>
 
       {showFilter && (

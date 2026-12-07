@@ -14,6 +14,7 @@ import { PillWindow } from "./components/PillWindow.tsx";
 import { SettingsDialog } from "./components/SettingsDialog.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { Button } from "./components/ui/Primitives.tsx";
+import { WorkspaceSearchView } from "./components/WorkspaceSearchView.tsx";
 import {
   type ActionItemStatus,
   type AppStatus,
@@ -38,7 +39,11 @@ import {
   type ThemePreference,
 } from "./lib/theme.ts";
 
-type ViewState = { kind: "empty" } | { kind: "capture" } | { kind: "detail"; meetingId: string };
+type ViewState =
+  | { kind: "empty" }
+  | { kind: "capture" }
+  | { kind: "detail"; meetingId: string; searchScope?: string }
+  | { kind: "search" };
 
 function mergeGaps(existing: CaptureGap[], incoming: CaptureGap[]): CaptureGap[] {
   const byId = new Map(existing.map((g) => [g.id, g]));
@@ -86,6 +91,22 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   useEffect(() => {
     setScopeGeneration((g) => g + 1);
   }, [scopeUserId, scopeWorkspaceId]);
+  // Busca global (Spec 006 — Fatia 2): exige só conta Pauta e workspace ativo, nunca o Codex.
+  const searchScopeKey =
+    backend.searchWorkspace && scopeUserId && scopeWorkspaceId
+      ? `${scopeUserId}|${scopeWorkspaceId}#${scopeGeneration}`
+      : null;
+  const searchScopeRef = useRef<{ key: string | null; workspaceId: string | null }>({
+    key: null,
+    workspaceId: null,
+  });
+  searchScopeRef.current = { key: searchScopeKey, workspaceId: scopeWorkspaceId };
+  const searchViewRef = useRef(false);
+  searchViewRef.current = view.kind === "search";
+  const sourceNavigationRef = useRef(0);
+  const [focusSegment, setFocusSegment] = useState<{ segmentId: string; nonce: number } | null>(
+    null,
+  );
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -616,7 +637,9 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   };
 
   const handleSelectMeeting = async (id: string) => {
+    sourceNavigationRef.current += 1;
     setGlobalError(null);
+    setFocusSegment(null);
     if (
       activeMeeting &&
       activeMeeting.id === id &&
@@ -745,6 +768,8 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
 
   const handleDelete = async (id: string) => {
     await backend.deleteMeeting(id);
+    // Remoção local invalida buscas, respostas e navegações em voo (Spec 006).
+    setScopeGeneration((g) => g + 1);
     setMeetings((prev) => prev.filter((m) => m.id !== id));
     if (selectedDetail?.meeting.id === id) {
       setSelectedDetail(null);
@@ -783,10 +808,60 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   };
 
   const handleAskQuestion = async (meetingId: string, question: string) => {
+    if (view.kind === "detail" && view.searchScope !== undefined && backend.askMeetingsQuestion) {
+      return backend.askMeetingsQuestion([meetingId], question);
+    }
     if (!backend.askMeetingQuestion) {
       throw { code: "not_supported", message: "Perguntas não estão disponíveis nesta versão." };
     }
     return backend.askMeetingQuestion(meetingId, question);
+  };
+
+  const handleSearchWorkspace = async (query: string) => {
+    if (!backend.searchWorkspace) {
+      throw { code: "not_supported", message: "A busca não está disponível nesta versão." };
+    }
+    return backend.searchWorkspace(query);
+  };
+
+  const handleAskMeetings = async (meetingIds: string[], question: string) => {
+    if (!backend.askMeetingsQuestion) {
+      throw { code: "not_supported", message: "Perguntas não estão disponíveis nesta versão." };
+    }
+    return backend.askMeetingsQuestion(meetingIds, question);
+  };
+
+  /**
+   * Abre o detalhe autorizado da fonte no escopo atual, mesmo sem cópia SQLite.
+   */
+  const handleOpenSearchSource = async (meetingId: string, segmentId: string) => {
+    const start = searchScopeRef.current;
+    if (start.key === null || !backend.getSearchSource) return false;
+    const navigation = ++sourceNavigationRef.current;
+    const stillCurrent = () =>
+      searchViewRef.current &&
+      navigation === sourceNavigationRef.current &&
+      searchScopeRef.current.key === start.key &&
+      searchScopeRef.current.workspaceId === start.workspaceId;
+    if (!stillCurrent()) return false;
+    const detail = await backend.getSearchSource(meetingId, segmentId).catch((error: unknown) => {
+      if (!stillCurrent()) return null;
+      throw error;
+    });
+    if (detail === null) return false;
+    if (!stillCurrent()) return false;
+    if (
+      detail.meeting.workspaceId !== start.workspaceId ||
+      detail.meeting.id !== meetingId ||
+      !detail.segments.some((seg) => seg.id === segmentId && seg.final)
+    ) {
+      throw { code: "not_found", message: "Trecho não encontrado." };
+    }
+    setGlobalError(null);
+    setSelectedDetail(detail);
+    setFocusSegment((prev) => ({ segmentId, nonce: (prev?.nonce ?? 0) + 1 }));
+    setView({ kind: "detail", meetingId, searchScope: start.key });
+    return true;
   };
 
   const handleGenerateSummary = async (meetingId: string, templateId: string) => {
@@ -879,6 +954,16 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
         sttProvider={appStatus.sttProvider}
         codexConnected={appStatus.codexConnected}
         activeWorkspaceName={appStatus.account?.activeWorkspaceName ?? null}
+        onOpenSearch={
+          searchScopeKey
+            ? () => {
+                setGlobalError(null);
+                setFocusSegment(null);
+                setView({ kind: "search" });
+              }
+            : undefined
+        }
+        searchActive={view.kind === "search"}
         onNewMeeting={handleOpenNewMeeting}
         onSelectMeeting={(id) => void handleSelectMeeting(id)}
         onOpenSettings={handleOpenSettings}
@@ -942,7 +1027,9 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
               await handleSaveNotes(activeMeeting.id, content);
             }}
           />
-        ) : view.kind === "detail" && selectedDetail ? (
+        ) : view.kind === "detail" &&
+          selectedDetail &&
+          (view.searchScope === undefined || view.searchScope === searchScopeKey) ? (
           <MeetingDetailView
             key={selectedDetail.meeting.id}
             detail={selectedDetail}
@@ -963,6 +1050,18 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             questionScopeKey={questionScopeKeyFor(selectedDetail.meeting)}
             onAskQuestion={handleAskQuestion}
             onRevalidateCitation={backend.revalidateMeetingCitation}
+            focusSegment={focusSegment}
+          />
+        ) : view.kind === "search" && searchScopeKey ? (
+          <WorkspaceSearchView
+            key={searchScopeKey}
+            scopeKey={searchScopeKey}
+            workspaceName={appStatus.account?.activeWorkspaceName ?? null}
+            codexConnected={appStatus.codexConnected}
+            onSearch={handleSearchWorkspace}
+            onAsk={handleAskMeetings}
+            onOpenSource={handleOpenSearchSource}
+            onOpenSettings={handleOpenSettings}
           />
         ) : (
           <div className="animate-surface-in flex flex-1 flex-col items-center justify-center p-8 text-center">

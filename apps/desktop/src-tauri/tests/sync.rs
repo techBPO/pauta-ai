@@ -1236,6 +1236,54 @@ mod search {
     }
 
     #[test]
+    fn nova_fonte_busca_detalhe_atual_e_revalida_antes_de_devolver_a_transcricao() {
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let allow_revalidation = allowed.clone();
+        let server = MockServer::start(move |request| {
+            if request.method == "GET" && request.path == format!("/v1/meetings/{MEETING}") {
+                return (200, json!({
+                    "meeting": {
+                        "id": MEETING, "workspaceId": WS, "ownerId": "owner-synthetic",
+                        "title": "Reunião disponível no servidor", "visibility": "workspace",
+                        "sttProvider": "local_whisper", "status": "transcribed",
+                        "startedAt": "2026-12-07T10:00:00.000Z", "durationMs": 69_000,
+                        "billableDurationMs": 0, "interrupted": false, "syncRevision": 4
+                    },
+                    "segments": [{
+                        "id": "seg-prazo", "startMs": 65_000, "endMs": 69_000,
+                        "text": TEXT_CANARY, "source": "system", "final": true
+                    }],
+                    "gaps": []
+                }).to_string());
+            }
+            assert_eq!(request.path, "/v1/search/revalidate");
+            if allow_revalidation.load(std::sync::atomic::Ordering::SeqCst) {
+                (204, String::new())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let (client, sink) = connected_client(&server);
+        let source = SearchSourceRef {
+            meeting_id: MEETING.into(),
+            segment_id: "seg-prazo".into(),
+        };
+
+        let detail = client.get_search_source(&account(&server), WS, &source).unwrap();
+        assert!(detail.meeting.remote_readonly);
+        assert_eq!(detail.segments[0].start_ms, 65_000);
+        assert_eq!(detail.segments[0].text, TEXT_CANARY);
+        assert_eq!(server.requests().len(), 2);
+        assert!(!sink.lines.lock().unwrap().join("\n").contains(TEXT_CANARY));
+
+        allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            client.get_search_source(&account(&server), WS, &source).unwrap_err().code(),
+            "not_found"
+        );
+    }
+
+    #[test]
     fn busca_envia_pergunta_no_corpo_e_devolve_fonte_sem_logar_conteudo() {
         let server = MockServer::start(|req| {
             if req.path == "/v1/search" {
@@ -1357,6 +1405,51 @@ mod search {
         );
     }
 
+    /// Fatia 2: sem `meetingIds` a busca é global; com eles, a seleção vai inteira no corpo.
+    #[test]
+    fn busca_global_omite_meeting_ids_e_selecao_envia_a_lista_no_corpo() {
+        let server = MockServer::start(|req| {
+            if req.path == "/v1/search" {
+                (200, hits_body(MEETING))
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let (client, sink) = connected_client(&server);
+        let question = format!("cláusula de reajuste {QUERY_CANARY}");
+        let global = client
+            .search(&account(&server), WS, None, &question)
+            .unwrap();
+        assert_eq!(global[0].segment_id, "seg-prazo");
+        let selection = vec![
+            MEETING.to_owned(),
+            "0193a000-0000-7000-8000-00000000beef".to_owned(),
+        ];
+        client
+            .search(&account(&server), WS, Some(&selection), &question)
+            .unwrap();
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        let global_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(global_body, json!({ "workspaceId": WS, "query": question }));
+        let selection_body: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(
+            selection_body,
+            json!({
+                "workspaceId": WS,
+                "meetingIds": [MEETING, "0193a000-0000-7000-8000-00000000beef"],
+                "query": question
+            })
+        );
+        let logs = sink.lines.lock().unwrap().join(
+            "
+",
+        );
+        assert!(!logs.contains(QUERY_CANARY));
+        assert!(!logs.contains(TEXT_CANARY));
+    }
+
     #[test]
     fn busca_recusa_resposta_malformada_da_api() {
         let server =
@@ -1382,6 +1475,10 @@ mod search {
             for stale_account in [changed_user, changed_server] {
                 prop_assert!(matches!(
                     client.search_meeting(&stale_account, WS, MEETING, &question),
+                    Err(SyncError::AccountChanged)
+                ));
+                prop_assert!(matches!(
+                    client.search(&stale_account, WS, None, &question),
                     Err(SyncError::AccountChanged)
                 ));
                 let result = client.revalidate_sources(&stale_account, WS, &[SearchSourceRef {

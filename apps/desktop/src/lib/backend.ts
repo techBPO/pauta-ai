@@ -6,6 +6,7 @@ import type {
   MeetingFailureStage,
   MeetingStatus,
   MeetingVisibility,
+  SearchHit,
   SttProvider,
   TranscriptSegment,
   WorkspaceRole,
@@ -13,7 +14,7 @@ import type {
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type { MeetingVisibility, WorkspaceRole };
+export type { MeetingVisibility, SearchHit, WorkspaceRole };
 export type TranscriptionMode = "live" | "post_meeting";
 export type ModelStatus = "not_installed" | "unverified" | "ready";
 export type SummaryTemplateKind = "technical" | "commercial" | "management" | "custom";
@@ -256,6 +257,11 @@ export interface DesktopBackend {
   generateMeetingSummary(meetingId: string, templateId: string): Promise<SummaryVersion>;
   askMeetingQuestion?(meetingId: string, question: string): Promise<MeetingAnswer>;
   revalidateMeetingCitation?(meetingId: string, segmentId: string): Promise<void>;
+  /** Busca textual global no workspace ativo; exige só a conta Pauta (Spec 006 — Fatia 2). */
+  searchWorkspace?(query: string): Promise<SearchHit[]>;
+  getSearchSource?(meetingId: string, segmentId: string): Promise<MeetingDetailDto>;
+  /** Pergunta explícita sobre uma seleção de reuniões do workspace ativo. */
+  askMeetingsQuestion?(meetingIds: string[], question: string): Promise<MeetingAnswer>;
   updateActionItem(
     id: string,
     title: string,
@@ -368,6 +374,11 @@ export function createTauriBackend(): DesktopBackend {
       invoke<MeetingAnswer>("ask_meeting_question", { meetingId, question }),
     revalidateMeetingCitation: (meetingId, segmentId) =>
       invoke<void>("revalidate_meeting_citation", { meetingId, segmentId }),
+    searchWorkspace: (query) => invoke<SearchHit[]>("search_workspace", { query }),
+    getSearchSource: (meetingId, segmentId) =>
+      invoke<MeetingDetailDto>("get_search_source", { meetingId, segmentId }),
+    askMeetingsQuestion: (meetingIds, question) =>
+      invoke<MeetingAnswer>("ask_meetings_question", { meetingIds, question }),
     updateActionItem: (id, title, assignee, dueDate, status) =>
       invoke<void>("update_action_item", { id, title, assignee, dueDate, status }),
     updateDecisionStatus: (id, status) => invoke<void>("update_decision_status", { id, status }),

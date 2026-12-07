@@ -40,6 +40,7 @@ export {
 } from "./meeting.ts";
 export {
   applySnippetBudget,
+  normalizeMeetingSelection,
   type RevalidateSourcesRequest,
   SEARCH_LIMIT_DEFAULT,
   SEARCH_LIMIT_MAX,
