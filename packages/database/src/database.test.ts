@@ -1,7 +1,9 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { resolveKernelMutexEndpoint, withKernelMutex } from "../scripts/prisma-lock.mjs";
 import { assertDisposableDatabaseUrl, createDatabaseClient, normalizeEmail } from "./index.ts";
 
 describe("@pauta/database (unit)", () => {
@@ -58,5 +60,73 @@ describe("@pauta/database (unit)", () => {
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/descartável/i);
+  });
+
+  it("propriedade (fast-check): withKernelMutex garante exclusão mútua estrita e liberação mesmo em erro (IPC nativo e TCP loopback)", async () => {
+    expect(resolveKernelMutexEndpoint("k", "win32")).toEqual({
+      kind: "ipc",
+      path: expect.stringMatching(/^\\\\\.\\pipe\\pauta-prisma-gen-[a-f0-9]{24}$/),
+    });
+    expect(resolveKernelMutexEndpoint("k", "linux")).toEqual({
+      kind: "ipc",
+      path: expect.stringMatching(/^\0pauta-prisma-gen-[a-f0-9]{24}$/),
+    });
+    const darwinEndpoint = resolveKernelMutexEndpoint("k", "darwin");
+    expect(darwinEndpoint.kind).toBe("tcp");
+    if (darwinEndpoint.kind === "tcp") {
+      expect(darwinEndpoint.host).toBe("127.0.0.1");
+      expect(darwinEndpoint.port).toBeGreaterThanOrEqual(49_152);
+      expect(darwinEndpoint.port).toBeLessThan(65_152);
+    }
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<NodeJS.Platform>(process.platform, "darwin"),
+        fc.array(
+          fc.record({
+            delayMs: fc.integer({ min: 1, max: 10 }),
+            shouldFail: fc.boolean(),
+          }),
+          { minLength: 2, maxLength: 6 },
+        ),
+        async (platform, tasks) => {
+          const key = `test-mutex-${randomUUID()}`;
+          let inFlight = 0;
+          let maxInFlight = 0;
+          let completed = 0;
+
+          const results = await Promise.allSettled(
+            tasks.map((task) =>
+              withKernelMutex(
+                key,
+                async () => {
+                  inFlight += 1;
+                  maxInFlight = Math.max(maxInFlight, inFlight);
+                  await new Promise((r) => setTimeout(r, task.delayMs));
+                  try {
+                    if (task.shouldFail) {
+                      throw new Error("falha simulada");
+                    }
+                    completed += 1;
+                    return "ok";
+                  } finally {
+                    inFlight -= 1;
+                  }
+                },
+                { timeoutMs: 10_000, retryMs: 5, platform },
+              ),
+            ),
+          );
+
+          expect(maxInFlight).toBe(1);
+          expect(inFlight).toBe(0);
+          expect(completed).toBe(tasks.filter((t) => !t.shouldFail).length);
+          expect(results.filter((r) => r.status === "rejected")).toHaveLength(
+            tasks.filter((t) => t.shouldFail).length,
+          );
+        },
+      ),
+      { numRuns: 15 },
+    );
   });
 });
