@@ -204,42 +204,49 @@ export function registerWorkspaceRoutes(
       return reply.code(400).send(createApiError("validation_error", "Dados de membro inválidos."));
     }
 
-    const actorMembership = await prisma.membership.findUnique({
-      where: { workspaceId_userId: { workspaceId, userId: auth.userId } },
-      select: { role: true },
-    });
-
-    const decision = authorizeWorkspaceMemberMutation(
-      { userId: auth.userId, workspaceId, role: actorMembership?.role ?? null },
-      workspaceId,
-      null,
-      parsed.data.role,
-    );
-    if (!decision.allowed) {
-      return reply
-        .code(decision.status)
-        .send(
-          createApiError(
-            decision.code,
-            decision.status === 404
-              ? "Workspace não encontrado."
-              : "Sem permissão para adicionar este papel ao workspace.",
-          ),
-        );
-    }
-
-    const targetUser = await prisma.user.findUnique({
-      where: { email: normalizeEmail(parsed.data.email) },
-      select: { id: true, email: true, name: true },
-    });
-    if (!targetUser) {
-      return reply
-        .code(404)
-        .send(createApiError("not_found", "Usuário não encontrado para o e-mail informado."));
-    }
+    const normalizedEmail = normalizeEmail(parsed.data.email);
 
     try {
-      const created = await prisma.$transaction(async (tx) => {
+      const outcome = await prisma.$transaction(async (tx) => {
+        // Lock exclusivo no workspace garante que um ator removido/rebaixado concorrentemente
+        // não consiga adicionar membros nem recriar a própria associação.
+        const locked = await acquireWorkspaceRowLock(tx, workspaceId);
+        if (!locked) {
+          return { kind: "not_found" as const, message: "Workspace não encontrado." };
+        }
+
+        const actorMembership = await tx.membership.findUnique({
+          where: { workspaceId_userId: { workspaceId, userId: auth.userId } },
+          select: { role: true },
+        });
+
+        const decision = authorizeWorkspaceMemberMutation(
+          { userId: auth.userId, workspaceId, role: actorMembership?.role ?? null },
+          workspaceId,
+          null,
+          parsed.data.role,
+        );
+        if (!decision.allowed) {
+          return {
+            kind: decision.status === 404 ? ("not_found" as const) : ("forbidden" as const),
+            message:
+              decision.status === 404
+                ? "Workspace não encontrado."
+                : "Sem permissão para adicionar este papel ao workspace.",
+          };
+        }
+
+        const targetUser = await tx.user.findUnique({
+          where: { email: normalizedEmail },
+          select: { id: true, email: true, name: true },
+        });
+        if (!targetUser) {
+          return {
+            kind: "not_found" as const,
+            message: "Usuário não encontrado para o e-mail informado.",
+          };
+        }
+
         const membership = await tx.membership.create({
           data: {
             workspaceId,
@@ -259,18 +266,26 @@ export function registerWorkspaceRoutes(
           },
         });
 
-        return membership;
+        return {
+          kind: "created" as const,
+          member: {
+            userId: targetUser.id,
+            email: targetUser.email,
+            name: targetUser.name,
+            role: membership.role,
+            joinedAt: membership.createdAt.toISOString(),
+          },
+        };
       });
 
-      return reply.code(201).send({
-        member: {
-          userId: targetUser.id,
-          email: targetUser.email,
-          name: targetUser.name,
-          role: created.role,
-          joinedAt: created.createdAt.toISOString(),
-        },
-      });
+      if (outcome.kind === "not_found") {
+        return reply.code(404).send(createApiError("not_found", outcome.message));
+      }
+      if (outcome.kind === "forbidden") {
+        return reply.code(403).send(createApiError("forbidden", outcome.message));
+      }
+
+      return reply.code(201).send({ member: outcome.member });
     } catch (err) {
       if (isUniqueConstraintError(err)) {
         return reply

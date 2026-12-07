@@ -34,7 +34,14 @@ export function createRequireAuth(prisma: PrismaClient, authSecret: string) {
 
     const session = await prisma.authSession.findUnique({
       where: { id: claims.sid },
-      select: { id: true, userId: true, revokedAt: true, expiresAt: true, lastUsedAt: true },
+      select: {
+        id: true,
+        userId: true,
+        revokedAt: true,
+        rotatedAt: true,
+        expiresAt: true,
+        lastUsedAt: true,
+      },
     });
 
     const now = new Date();
@@ -42,6 +49,7 @@ export function createRequireAuth(prisma: PrismaClient, authSecret: string) {
       !session ||
       session.userId !== claims.sub ||
       session.revokedAt !== null ||
+      session.rotatedAt !== null ||
       session.expiresAt <= now
     ) {
       await reply.code(401).send(createApiError("unauthorized", "Sessão revogada ou expirada."));

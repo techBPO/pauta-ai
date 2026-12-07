@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
   mkdirSync,
   openSync,
+  readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -16,6 +18,7 @@ const schemaPath = resolve(pkgDir, "prisma", "schema.prisma");
 const generatedClientPath = resolve(distDir, "generated", "prisma", "client.ts");
 const sentinelPath = resolve(distDir, ".prisma-generated.ok");
 const lockPath = resolve(distDir, ".prisma-generate.lock");
+const lockToken = randomUUID();
 
 function isClientFresh() {
   if (!existsSync(sentinelPath) || !existsSync(generatedClientPath) || !existsSync(schemaPath)) {
@@ -28,6 +31,34 @@ function isClientFresh() {
   }
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM significa processo vivo sem permissão de sinal; ESRCH significa processo encerrado.
+    return Boolean(err && typeof err === "object" && "code" in err && err.code === "EPERM");
+  }
+}
+
+function readLockMetadata() {
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      typeof parsed.pid === "number" &&
+      typeof parsed.token === "string"
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Lock pode estar sendo escrito ou já ter sido removido.
+  }
+  return null;
+}
+
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -35,20 +66,22 @@ function sleepSync(ms) {
 mkdirSync(distDir, { recursive: true });
 
 let lockFd = null;
-const deadline = Date.now() + 30_000;
+const deadline = Date.now() + 120_000;
 
 while (lockFd === null) {
   try {
     lockFd = openSync(lockPath, "wx");
+    writeFileSync(lockFd, JSON.stringify({ pid: process.pid, token: lockToken }), "utf8");
   } catch (err) {
     if (err && typeof err === "object" && "code" in err && err.code === "EEXIST") {
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > 30_000) {
+      const meta = readLockMetadata();
+      if (meta && !isProcessAlive(meta.pid)) {
+        try {
           unlinkSync(lockPath);
           continue;
+        } catch {
+          // Outro processo já removeu/recriou.
         }
-      } catch {
-        // Lock já liberado por outro processo.
       }
       if (Date.now() > deadline) {
         console.error("[database] Timeout aguardando lock de prisma generate.");
@@ -61,6 +94,7 @@ while (lockFd === null) {
   }
 }
 
+let exitCode = 0;
 try {
   if (!isClientFresh()) {
     try {
@@ -84,12 +118,12 @@ try {
 
     if (result.error) {
       console.error("[database] Falha ao iniciar prisma generate:", result.error.message);
-      process.exit(1);
+      exitCode = 1;
+    } else if (result.status !== 0) {
+      exitCode = result.status ?? 1;
+    } else {
+      writeFileSync(sentinelPath, `${Date.now()}\n`, "utf8");
     }
-    if (result.status !== 0) {
-      process.exit(result.status ?? 1);
-    }
-    writeFileSync(sentinelPath, `${Date.now()}\n`, "utf8");
   }
 } finally {
   try {
@@ -97,9 +131,17 @@ try {
   } catch {
     // ignore
   }
-  try {
-    unlinkSync(lockPath);
-  } catch {
-    // ignore
+  // Remove o arquivo de lock somente se ainda pertencermos a ele (mesmo token).
+  const currentMeta = readLockMetadata();
+  if (currentMeta?.token === lockToken) {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
   }
+}
+
+if (exitCode !== 0) {
+  process.exit(exitCode);
 }

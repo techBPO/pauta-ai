@@ -185,7 +185,6 @@ export function registerAuthRoutes(
     }
 
     const providedHash = hashRefreshToken(parsed.data.refreshToken);
-    const now = new Date();
 
     const outcome = await prisma.$transaction(async (tx) => {
       const rows = await tx.$queryRaw<LockedSessionRow[]>`
@@ -202,6 +201,8 @@ export function registerAuthRoutes(
         WHERE "refresh_token_hash" = ${providedHash}
         FOR UPDATE
       `;
+      // Captura o relógio APÓS adquirir o lock FOR UPDATE para avaliar a janela de 15s corretamente.
+      const now = new Date();
       const current = rows[0];
       if (!current) {
         return { kind: "unauthorized" as const };

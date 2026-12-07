@@ -184,6 +184,15 @@ describe("@pauta/api (PostgreSQL integration — auth & workspaces)", () => {
     expect(loser.json().error.code).toBe("refresh_already_rotated");
 
     const rotated = winner.json() as { accessToken: string; refreshToken: string };
+
+    // Access token da sessão anterior já rotacionada é imediatamente rejeitado (401)
+    const oldAccessAfterRefresh = await app.inject({
+      method: "GET",
+      url: "/v1/auth/me",
+      headers: { authorization: `Bearer ${reg.accessToken}` },
+    });
+    expect(oldAccessAfterRefresh.statusCode).toBe(401);
+
     // A sessão sucessora continua válida e marca lastUsedAt ao acessar /me
     const meOk = await app.inject({
       method: "GET",
@@ -417,6 +426,30 @@ describe("@pauta/api (PostgreSQL integration — auth & workspaces)", () => {
     expect(
       await db.prisma.meeting.findUnique({ where: { id: workspaceMeetingId } }),
     ).not.toBeNull();
+
+    // Corrida concorrente: owner remove admin enquanto admin tenta se readicionar ao workspace.
+    // Como ambos usam acquireWorkspaceRowLock, admin nunca consegue recuperar a própria associação após remoção.
+    const [removeAdminRes, adminSelfAddRes] = await Promise.all([
+      app.inject({
+        method: "DELETE",
+        url: `/v1/workspaces/${workspaceId}/members/${admin.user.id}`,
+        headers: { authorization: `Bearer ${activeOwnerToken}` },
+      }),
+      app.inject({
+        method: "POST",
+        url: `/v1/workspaces/${workspaceId}/members`,
+        headers: { authorization: `Bearer ${admin.accessToken}` },
+        payload: { email: "admin@example.com", role: "admin" },
+      }),
+    ]);
+    expect(removeAdminRes.statusCode).toBe(204);
+    // Se POST rodou antes, recebe 409 (já membro); se rodou depois, recebe 404 (não é mais membro) — nunca 201!
+    expect([404, 409]).toContain(adminSelfAddRes.statusCode);
+    expect(
+      await db.prisma.membership.findUnique({
+        where: { workspaceId_userId: { workspaceId, userId: admin.user.id } },
+      }),
+    ).toBeNull();
 
     // Audit logs registrados sem conter dados sensíveis
     const audits = await db.prisma.auditLog.findMany({ where: { workspaceId } });

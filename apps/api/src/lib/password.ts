@@ -7,8 +7,10 @@ const KEY_LENGTH = 64;
 const SALT_LENGTH = 16;
 const MAX_MEM = 64 * 1024 * 1024;
 
-// Hash sintético usado quando o e-mail não existe no login para evitar enumeração por tempo.
-let dummyHashPromise: Promise<string> | null = null;
+// Hash sintético pré-computado (N=16384, r=8, p=1) usado quando o e-mail não existe no
+// login, garantindo exatamente 1 chamada scrypt inclusive na primeira requisição fria.
+const DUMMY_PASSWORD_HASH =
+  "scrypt$16384$8$1$00112233445566778899aabbccddeeff$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 function scryptAsync(
   password: string,
@@ -89,9 +91,5 @@ export async function verifyPassword(password: string, storedHash: string): Prom
 }
 
 export async function verifyDummyPassword(password: string): Promise<void> {
-  if (!dummyHashPromise) {
-    dummyHashPromise = hashPassword("pauta-dummy-password-equalizer");
-  }
-  const dummy = await dummyHashPromise;
-  await verifyPassword(password, dummy);
+  await verifyPassword(password, DUMMY_PASSWORD_HASH);
 }
