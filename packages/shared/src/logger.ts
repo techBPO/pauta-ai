@@ -4,7 +4,7 @@ const CIRCULAR = "[CIRCULAR]";
 const STATIC_EVENT_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
 
 const SENSITIVE_KEY_PATTERN =
-  /(^|[_-])(text|transcript|segment|segments|note|notes|token|bearer|secret|password|passwd|authorization|auth|apikey|api_key|cookie|credential|credentials)($|[_-])/i;
+  /(^|[_-])(text|transcript|segment|segments|note|notes|summary|token|bearer|secret|password|passwd|authorization|auth|apikey|api_key|cookie|credential|credentials)($|[_-])/i;
 
 function isSensitiveKey(key: string): boolean {
   const normalized = key.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();

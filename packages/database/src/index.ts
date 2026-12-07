@@ -1,0 +1,94 @@
+import { PrismaPg } from "@prisma/adapter-pg";
+import { Pool } from "pg";
+import { type Prisma, PrismaClient } from "../dist/generated/prisma/client.ts";
+
+export type {
+  ActionItem,
+  AuditLog,
+  AuthSession,
+  CaptureGap,
+  Decision,
+  DeletedMeetingTombstone,
+  Meeting,
+  MeetingShare,
+  MeetingType,
+  MeetingVisibility,
+  Membership,
+  Note,
+  SummaryVersion,
+  TranscriptSegment,
+  User,
+  Workspace,
+  WorkspaceRole,
+} from "../dist/generated/prisma/client.ts";
+export { Prisma, PrismaClient } from "../dist/generated/prisma/client.ts";
+
+export interface DatabaseHandle {
+  prisma: PrismaClient;
+  pool: Pool;
+  disconnect: () => Promise<void>;
+}
+
+export type TransactionClient = Prisma.TransactionClient;
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function createDatabaseClient(databaseUrl: string): DatabaseHandle {
+  const trimmed = databaseUrl.trim();
+  if (!trimmed) {
+    throw new Error("DATABASE_URL é obrigatória para inicializar o @pauta/database.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("DATABASE_URL inválida para inicializar o @pauta/database.");
+  }
+
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    throw new Error(
+      `DATABASE_URL inválida: protocolo "${parsed.protocol}" não é PostgreSQL (use postgres:// ou postgresql://).`,
+    );
+  }
+
+  const pool = new Pool({ connectionString: trimmed });
+  const adapter = new PrismaPg(pool);
+  const prisma = new PrismaClient({ adapter });
+
+  return {
+    prisma,
+    pool,
+    disconnect: async () => {
+      await prisma.$disconnect();
+      await pool.end();
+    },
+  };
+}
+
+/**
+ * Adquire lock transacional por `meetingId` para serializar mutações concorrentes
+ * (`PUT` vs `DELETE` e limpeza em cascata) evitando ressurreição pós-exclusão (INV-11).
+ */
+export async function acquireMeetingAdvisoryLock(
+  tx: TransactionClient,
+  meetingId: string,
+): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${meetingId}, 0))`;
+}
+
+/**
+ * Adquire lock exclusivo na linha do workspace dentro da transação para serializar
+ * alterações de membros e garantir proteção concorrente ao último `owner` (INV-16).
+ */
+export async function acquireWorkspaceRowLock(
+  tx: TransactionClient,
+  workspaceId: string,
+): Promise<boolean> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "workspaces" WHERE "id" = ${workspaceId} FOR UPDATE
+  `;
+  return rows.length > 0;
+}
