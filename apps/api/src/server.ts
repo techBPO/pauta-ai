@@ -97,9 +97,13 @@ export function buildServer(options: BuildServerOptions): FastifyInstance {
       })
     : null;
   app.decorate("embeddingIndexer", embeddingIndexer);
-  // Encerramento limpo: nenhuma passada continua gravando depois de `app.close()`.
+  // Encerramento limpo: drena o indexador antes de liberar o motor local (sessão ONNX).
   app.addHook("onClose", async () => {
-    await embeddingIndexer?.close();
+    try {
+      await embeddingIndexer?.close();
+    } finally {
+      await embeddingProvider?.close?.();
+    }
   });
 
   registerHealthRoutes(app);

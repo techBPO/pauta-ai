@@ -717,6 +717,152 @@ describe("@pauta/api (PostgreSQL integration — busca semântica e índices, Sp
     expect(await db.prisma.meeting.count({ where: { id: purged } })).toBe(0);
     expect(await vectorRows()).toEqual([]);
   });
+
+  it("corrida: purga do workspace durante a inferência não deixa vetor órfão nem trava a remoção", async () => {
+    const s = await seedScenario();
+    const meetingId = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Privada em purga concorrente",
+      "private",
+      [],
+    );
+    const held = provider.hold();
+    const sync = await putSegments(s.member.accessToken, meetingId, [
+      { id: "seg-purga-corrida", startMs: 0, text: "Trecho privado durante remoção de membro." },
+    ]);
+    expect(sync.statusCode).toBe(200);
+    await held.entered;
+
+    const remove = await app.inject({
+      method: "DELETE",
+      url: `/v1/workspaces/${s.workspaceId}/members/${s.member.user.id}`,
+      headers: { authorization: `Bearer ${s.owner.accessToken}` },
+    });
+    expect(remove.statusCode).toBe(204);
+    held.release();
+    await indexer().whenIdle();
+
+    expect(await db.prisma.meeting.count({ where: { id: meetingId } })).toBe(0);
+    expect((await vectorRows()).map((r) => r.segment_id)).toEqual(["seg-abertura", "seg-prazo"]);
+  });
+
+  it("não vetoriza a consulta quando o ator não tem acesso ao workspace ou à seleção", async () => {
+    const s = await seedScenario();
+    const privateMeetingId = await putMeeting(
+      s.member.accessToken,
+      s.workspaceId,
+      "Privada inacessível ao viewer",
+      "private",
+      [{ id: "seg-priv-precheck", startMs: 0, text: "Trecho privado." }],
+    );
+    let embedCalls = 0;
+    const countingProvider: EmbeddingProvider = {
+      modelVersion: provider.modelVersion,
+      async embed(texts) {
+        embedCalls += 1;
+        return provider.embed(texts);
+      },
+    };
+    const isolated = buildServer({
+      prisma: db.prisma,
+      config: TEST_CONFIG,
+      embeddingProvider: countingProvider,
+      logSink: () => {},
+    });
+    await isolated.ready();
+    try {
+      const foreignWs = await isolated.inject({
+        method: "POST",
+        url: "/v1/search",
+        headers: { authorization: `Bearer ${s.outsider.accessToken}` },
+        payload: { workspaceId: s.workspaceId, query: "prazo" },
+      });
+      expect(foreignWs.statusCode).toBe(404);
+      expect(embedCalls).toBe(0);
+
+      const inaccessibleSelection = await isolated.inject({
+        method: "POST",
+        url: "/v1/search",
+        headers: { authorization: `Bearer ${s.viewer.accessToken}` },
+        payload: {
+          workspaceId: s.workspaceId,
+          meetingIds: [s.openMeetingId, privateMeetingId],
+          query: "prazo",
+        },
+      });
+      expect(inaccessibleSelection.statusCode).toBe(404);
+      expect(embedCalls).toBe(0);
+    } finally {
+      await isolated.close();
+    }
+  });
+
+  it("app.close() drena o indexador antes de fechar o provedor e falha no logSink não gera unhandledRejection", async () => {
+    const s = await seedScenario();
+    const events: string[] = [];
+    const rejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const flakyProvider: EmbeddingProvider = {
+      modelVersion: provider.modelVersion,
+      async embed() {
+        events.push("embed:start");
+        await new Promise((r) => setTimeout(r, 25));
+        events.push("embed:fail");
+        throw new Error("falha simulada de inferência");
+      },
+      async close() {
+        events.push("provider:close");
+      },
+    };
+
+    const isolated = buildServer({
+      prisma: db.prisma,
+      config: TEST_CONFIG,
+      embeddingProvider: flakyProvider,
+      logSink: () => {
+        throw new Error("falha simulada no destino de log");
+      },
+    });
+    await isolated.ready();
+    try {
+      const mId = createLocalId();
+      await db.prisma.meeting.create({
+        data: {
+          id: mId,
+          workspaceId: s.workspaceId,
+          ownerId: s.member.user.id,
+          title: "Teste shutdown",
+          visibility: "workspace",
+          status: "transcribed",
+          startedAt: new Date("2026-12-07T10:00:00.000Z"),
+        },
+      });
+      await db.prisma.transcriptSegment.create({
+        data: {
+          id: "seg-shutdown",
+          meetingId: mId,
+          startMs: 0,
+          endMs: 1_000,
+          text: "Segmento para testar shutdown e logSink.",
+          source: "microphone",
+          final: true,
+        },
+      });
+
+      isolated.embeddingIndexer?.schedule(mId);
+      await new Promise((r) => setTimeout(r, 5));
+      await isolated.close();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(events).toEqual(["embed:start", "embed:fail", "provider:close"]);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 /**

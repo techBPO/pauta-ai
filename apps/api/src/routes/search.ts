@@ -216,6 +216,28 @@ export function registerSearchRoutes(
       return reply.code(400).send(createApiError("validation_error", "Busca inválida."));
     }
     const { workspaceId, meetingIds, query, limit } = parsed.data;
+
+    // Pré-validação de escopo antes de gastar CPU local vetorizando a consulta.
+    // A consulta principal abaixo continua materializando a mesma autorização (defesa em profundidade).
+    if (embeddingProvider) {
+      const precheck = await prisma.$queryRaw<
+        Array<{ is_member: boolean; authorized_meetings: number }>
+      >`
+        WITH authorized_meetings AS MATERIALIZED (
+          ${authorizedMeetingsSql(auth.userId, workspaceId, meetingIds)}
+        )
+        SELECT EXISTS (
+                 SELECT 1 FROM memberships mb
+                 WHERE mb.workspace_id = ${workspaceId}::uuid AND mb.user_id = ${auth.userId}::uuid
+               ) AS is_member,
+               (SELECT count(*)::int FROM authorized_meetings) AS authorized_meetings`;
+      const preMember = precheck[0]?.is_member === true;
+      const preAuthorized = precheck[0]?.authorized_meetings ?? 0;
+      if (!preMember || (meetingIds !== undefined && preAuthorized !== meetingIds.length)) {
+        return reply.code(404).send(createApiError("not_found", NOT_FOUND_MESSAGE));
+      }
+    }
+
     const queryVector = await embedQuery(query);
     const hitsSql =
       queryVector === null

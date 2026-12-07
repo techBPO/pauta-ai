@@ -65,6 +65,14 @@ export function createEmbeddingIndexer(deps: {
   const pendingMeetings = new Set<string>();
   let worker: Promise<void> | null = null;
 
+  function safeLog(emit: () => void): void {
+    try {
+      emit();
+    } catch {
+      // Falha do destino de log nunca pode gerar rejeição não tratada no worker.
+    }
+  }
+
   async function readBatch(cursor: string, meetingId: string | null): Promise<PendingRow[]> {
     return prisma.$queryRaw<PendingRow[]>`
       SELECT s.id, s.meeting_id, m.workspace_id::text AS workspace_id, s.text
@@ -134,11 +142,13 @@ export function createEmbeddingIndexer(deps: {
         );
       } catch (err) {
         result.failed += rows.length;
-        logger.warn("embedding.index.failed", {
-          errorCode: embeddingErrorCode(err),
-          batch: rows.length,
-          modelVersion,
-        });
+        safeLog(() =>
+          logger.warn("embedding.index.failed", {
+            errorCode: embeddingErrorCode(err),
+            batch: rows.length,
+            modelVersion,
+          }),
+        );
         continue;
       }
 
@@ -188,17 +198,23 @@ export function createEmbeddingIndexer(deps: {
         try {
           const result = await runPass(scope);
           if (result.indexed > 0 || result.failed > 0) {
-            logger.info("embedding.index.completed", { ...result, modelVersion });
+            safeLog(() => logger.info("embedding.index.completed", { ...result, modelVersion }));
           }
         } catch (err) {
           // Erro de banco na passada: registra e segue; a próxima passada retoma o pendente.
-          logger.error("embedding.index.error", { errorCode: embeddingErrorCode(err) });
+          safeLog(() =>
+            logger.error("embedding.index.error", { errorCode: embeddingErrorCode(err) }),
+          );
         }
       }
-    })().finally(() => {
-      worker = null;
-      if (!closed && (pendingAll || pendingMeetings.size > 0)) startWorker();
-    });
+    })()
+      .catch(() => {
+        // Garantia terminal contra unhandledRejection em qualquer caminho inesperado.
+      })
+      .finally(() => {
+        worker = null;
+        if (!closed && (pendingAll || pendingMeetings.size > 0)) startWorker();
+      });
   }
 
   return {
