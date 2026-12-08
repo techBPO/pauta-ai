@@ -169,6 +169,101 @@ describe("@pauta/database (PostgreSQL integration)", () => {
     expect(Object.keys(tombstone ?? {}).sort()).toEqual(["deletedAt", "meetingId"]);
   });
 
+  it("segment_embeddings: pgvector 384d, PK (segmento, versão do modelo), sem cópia de texto e cascata na exclusão da reunião", async () => {
+    const extension = await db.prisma.$queryRaw<Array<{ extname: string }>>`
+      SELECT extname FROM pg_extension WHERE extname = 'vector'
+    `;
+    expect(extension).toEqual([{ extname: "vector" }]);
+
+    // A relação vetorial guarda só vínculo, versão, vetor e hash: nunca texto ou título.
+    const columns = await db.prisma.$queryRaw<Array<{ column_name: string; type: string }>>`
+      SELECT a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS type
+      FROM pg_attribute a
+      WHERE a.attrelid = 'segment_embeddings'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+      ORDER BY a.attnum
+    `;
+    expect(columns).toEqual([
+      { column_name: "segment_id", type: "text" },
+      { column_name: "model_version", type: "text" },
+      { column_name: "embedding", type: "vector(384)" },
+      { column_name: "content_sha256", type: "text" },
+      { column_name: "created_at", type: "timestamp(3) without time zone" },
+      { column_name: "updated_at", type: "timestamp(3) without time zone" },
+    ]);
+    const pk = await db.prisma.$queryRaw<Array<{ def: string }>>`
+      SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+      WHERE conrelid = 'segment_embeddings'::regclass AND contype = 'p'
+    `;
+    expect(pk).toEqual([{ def: "PRIMARY KEY (segment_id, model_version)" }]);
+    // Busca exata: nenhum índice aproximado (HNSW/IVFFlat) sem benchmark.
+    const indexes = await db.prisma.$queryRaw<Array<{ indexdef: string }>>`
+      SELECT indexdef FROM pg_indexes WHERE tablename = 'segment_embeddings'
+    `;
+    expect(indexes.map((i) => i.indexdef).join("\n")).not.toMatch(/hnsw|ivfflat|gin/i);
+
+    const owner = await db.prisma.user.create({
+      data: { email: "vetor@example.com", name: "Vetor", passwordHash: "scrypt:salt:hash" },
+    });
+    const workspace = await db.prisma.workspace.create({
+      data: { name: "WS Vetor", slug: "ws-vetor" },
+    });
+    await db.prisma.membership.create({
+      data: { workspaceId: workspace.id, userId: owner.id, role: "owner" },
+    });
+    const meetingId = createLocalId();
+    await db.prisma.meeting.create({
+      data: {
+        id: meetingId,
+        workspaceId: workspace.id,
+        ownerId: owner.id,
+        title: "Vetores",
+        status: "transcribed",
+        startedAt: new Date("2026-12-07T10:00:00.000Z"),
+        segments: {
+          create: {
+            id: "seg-vetor",
+            startMs: 0,
+            endMs: 1_000,
+            text: "Texto sintético.",
+            source: "microphone",
+          },
+        },
+      },
+    });
+
+    const unit = `[${Array.from({ length: 384 }, (_, i) => (i === 0 ? 1 : 0)).join(",")}]`;
+    const sha = "a".repeat(64);
+    const insert = (segmentId: string, modelVersion: string, vector: string, hash = sha) =>
+      db.prisma.$executeRaw`
+        INSERT INTO segment_embeddings (segment_id, model_version, embedding, content_sha256)
+        VALUES (${segmentId}, ${modelVersion}, ${vector}::vector, ${hash})
+      `;
+
+    expect(await insert("seg-vetor", "modelo-a", unit)).toBe(1);
+    // Mesmo segmento em outra versão de modelo convive; mesma versão duplicada é rejeitada.
+    expect(await insert("seg-vetor", "modelo-b", unit)).toBe(1);
+    await expect(insert("seg-vetor", "modelo-a", unit)).rejects.toThrow();
+    // Dimensão diferente de 384, versão vazia, hash malformado e segmento inexistente.
+    await expect(insert("seg-vetor", "modelo-c", "[1,0,0]")).rejects.toThrow();
+    await expect(insert("seg-vetor", "", unit)).rejects.toThrow();
+    await expect(insert("seg-vetor", "modelo-d", unit, "nao-hex")).rejects.toThrow();
+    await expect(insert("seg-inexistente", "modelo-a", unit)).rejects.toThrow();
+
+    const count = async () =>
+      (
+        await db.prisma.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM segment_embeddings
+        `
+      )[0]?.n;
+    expect(await count()).toBe(2);
+
+    await db.prisma.$transaction(async (tx) => {
+      await acquireMeetingAdvisoryLock(tx, meetingId);
+      await tx.meeting.delete({ where: { id: meetingId } });
+    });
+    expect(await count()).toBe(0);
+  });
+
   it("impõe FK composta (summary_version_id, meeting_id), coerência status/failed_stage (INV-06), INV-02 e UUID nativo", async () => {
     const user = await db.prisma.user.create({
       data: {

@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path";
+
 export interface ApiConfig {
   databaseUrl: string;
   authSecret: string;
@@ -6,6 +8,11 @@ export interface ApiConfig {
   accessTokenTtlSec: number;
   refreshTokenTtlSec: number;
   refreshGraceWindowSec: number;
+  /**
+   * Diretório absoluto com o ONNX QUInt8 e o `tokenizer.json` pinados (Spec 006). Ausente:
+   * a busca roda só pelo texto. Nunca há download automático do modelo.
+   */
+  embeddingModelDir?: string;
 }
 
 const MIN_AUTH_SECRET_BYTES = 32;
@@ -30,7 +37,13 @@ export function loadApiConfig(env: Record<string, string | undefined>): ApiConfi
     throw new Error(`PAUTA_API_PORT inválida: "${rawPort ?? ""}".`);
   }
 
+  const rawModelDir = env.PAUTA_EMBEDDING_MODEL_DIR?.trim();
+  if (rawModelDir && !isAbsolute(rawModelDir)) {
+    throw new Error("PAUTA_EMBEDDING_MODEL_DIR deve ser um caminho absoluto.");
+  }
+
   return {
+    ...(rawModelDir ? { embeddingModelDir: rawModelDir } : {}),
     databaseUrl,
     authSecret,
     host,

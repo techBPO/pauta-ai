@@ -32,6 +32,27 @@ describe("@pauta/api security primitives", () => {
     expect(cfg.port).toBe(3333);
     expect(cfg.accessTokenTtlSec).toBe(900);
     expect(cfg.refreshGraceWindowSec).toBe(15);
+    // Sem diretório de modelo, a busca semântica fica desligada (só busca textual).
+    expect(cfg.embeddingModelDir).toBeUndefined();
+  });
+
+  it("loadApiConfig aceita só caminho absoluto para o modelo local de embeddings", () => {
+    const base = {
+      DATABASE_URL: "postgresql://pauta:dev@127.0.0.1:5432/pauta",
+      PAUTA_AUTH_SECRET: VALID_SECRET,
+    };
+    const absolute = process.platform === "win32" ? "C:\\modelos\\minilm" : "/srv/modelos/minilm";
+    expect(
+      loadApiConfig({ ...base, PAUTA_EMBEDDING_MODEL_DIR: `  ${absolute}  ` }).embeddingModelDir,
+    ).toBe(absolute);
+    expect(loadApiConfig({ ...base, PAUTA_EMBEDDING_MODEL_DIR: "   " }).embeddingModelDir).toBe(
+      undefined,
+    );
+    for (const invalid of ["modelos/minilm", "./minilm", "..\\minilm"]) {
+      expect(() => loadApiConfig({ ...base, PAUTA_EMBEDDING_MODEL_DIR: invalid })).toThrow(
+        /PAUTA_EMBEDDING_MODEL_DIR/,
+      );
+    }
   });
 
   it("hashPassword/verifyPassword usa scrypt com salt único por chamada e rejeita senha errada ou hash corrompido", async () => {

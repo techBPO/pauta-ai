@@ -22,6 +22,17 @@ export {
   type MeetingAuthzTarget,
   type WorkspaceActor,
 } from "./authz.ts";
+export {
+  EMBEDDING_DIMENSION,
+  EMBEDDING_MODEL,
+  EMBEDDING_MODEL_VERSION,
+  type EmbeddingRejection,
+  type EmbeddingValidation,
+  formatPgVector,
+  l2Normalize,
+  meanPoolMasked,
+  validateEmbedding,
+} from "./embedding.ts";
 export { createLocalId } from "./id.ts";
 export { createSafeLogger, type LogLevel, type SafeLogger, sanitizeLogPayload } from "./logger.ts";
 export {
@@ -49,6 +60,8 @@ export {
   SEARCH_MEETING_SELECTION_MAX,
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_REVALIDATE_MAX_SOURCES,
+  SEARCH_RRF_K,
+  SEARCH_SEMANTIC_MIN_COSINE,
   SEARCH_SNIPPET_MAX_BYTES,
   SEARCH_TOTAL_MAX_BYTES,
   type SearchHit,

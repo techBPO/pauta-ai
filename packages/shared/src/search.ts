@@ -19,6 +19,14 @@ export const SEARCH_LIMIT_MAX = 12;
 export const SEARCH_SNIPPET_MAX_BYTES = 1_200;
 /** Teto de bytes UTF-8 somando todos os trechos de uma resposta. */
 export const SEARCH_TOTAL_MAX_BYTES = 8_000;
+/**
+ * Cosseno mínimo para um trecho entrar pela busca semântica (Fatia 3). Calibrado no corpus
+ * pt-BR do benchmark com o MiniLM QUInt8: as fontes recuperadas no top-5 ficaram acima de
+ * 0,37 e consultas sem relação abaixo disso; trechos só textuais não dependem do limiar.
+ */
+export const SEARCH_SEMANTIC_MIN_COSINE = 0.35;
+/** Constante da Reciprocal Rank Fusion que combina os ranks textual e semântico. */
+export const SEARCH_RRF_K = 60;
 /** A revalidação cobre no máximo o conjunto de um turno. */
 export const SEARCH_REVALIDATE_MAX_SOURCES = SEARCH_LIMIT_MAX;
 

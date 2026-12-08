@@ -146,18 +146,34 @@ model DeletedMeetingTombstone {
 }
 
 model TranscriptSegment {
-  id        String  @id
-  meetingId String  @map("meeting_id")
-  startMs   Int     @map("start_ms")
-  endMs     Int     @map("end_ms")
-  text      String
-  source    String
-  speakerId String? @map("speaker_id")
-  final     Boolean @default(true)
-  meeting   Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  id         String             @id
+  meetingId  String             @map("meeting_id")
+  startMs    Int                @map("start_ms")
+  endMs      Int                @map("end_ms")
+  text       String
+  source     String
+  speakerId  String?            @map("speaker_id")
+  final      Boolean            @default(true)
+  meeting    Meeting            @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  embeddings SegmentEmbedding[]
 
   @@index([meetingId, startMs])
   @@map("transcript_segments")
+}
+
+/// Vetor local de um segmento final (Spec 006). Guarda só o vínculo, a versão do modelo,
+/// o vetor e o SHA-256 do texto de origem; nunca texto da transcrição ou título.
+model SegmentEmbedding {
+  segmentId     String                     @map("segment_id")
+  modelVersion  String                     @map("model_version")
+  embedding     Unsupported("vector(384)")
+  contentSha256 String                     @map("content_sha256")
+  createdAt     DateTime                   @default(now()) @map("created_at")
+  updatedAt     DateTime                   @default(now()) @map("updated_at")
+  segment       TranscriptSegment          @relation(fields: [segmentId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([segmentId, modelVersion])
+  @@map("segment_embeddings")
 }
 
 model CaptureGap {
