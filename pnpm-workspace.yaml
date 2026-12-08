@@ -5,6 +5,8 @@ packages:
 allowBuilds:
   "@prisma/engines": true
   esbuild: true
+  # msgpackr inclui um decodificador JavaScript; a aceleração nativa é opcional.
+  msgpackr-extract: false
   prisma: true
   # Binários CPU já vêm no pacote; o postinstall só baixaria o provedor CUDA da rede (Spec 006).
   onnxruntime-node: false

@@ -2,6 +2,7 @@ import { validateMeetingSummary } from "@pauta/ai-engine";
 import {
   acquireMeetingAdvisoryLock,
   acquireWorkspaceShareLock,
+  latestSummaryOrder,
   Prisma,
   type PrismaClient,
   type TransactionClient,
@@ -23,6 +24,7 @@ import {
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { EmbeddingIndexer } from "../lib/embedding-indexer.ts";
+import { meetingReadScope } from "../lib/meeting-read-scope.ts";
 import {
   decodeMeetingCursor,
   encodeMeetingCursor,
@@ -432,19 +434,7 @@ export function registerMeetingRoutes(
     }
 
     // INV-07: filtro de membership ativa, tenant e visibilidade aplicado diretamente no SQL.
-    const andClauses: Prisma.MeetingWhereInput[] = [
-      { workspaceId },
-      { workspace: { memberships: { some: { userId: auth.userId } } } },
-      {
-        OR: [
-          { ownerId: auth.userId },
-          { visibility: "workspace" },
-          {
-            AND: [{ visibility: "shared" }, { shares: { some: { userId: auth.userId } } }],
-          },
-        ],
-      },
-    ];
+    const andClauses = [meetingReadScope(auth.userId, workspaceId)];
 
     if (decodedCursor) {
       const cursorDate = new Date(decodedCursor.startedAt);
@@ -736,7 +726,7 @@ export function registerMeetingRoutes(
         gaps: { orderBy: [{ startMs: "asc" }, { id: "asc" }] },
         note: true,
         summaryVersions: {
-          orderBy: { createdAt: "desc" },
+          orderBy: latestSummaryOrder,
           take: 1,
           include: {
             decisions: { orderBy: { id: "asc" } },

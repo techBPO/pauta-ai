@@ -16,5 +16,15 @@ services:
     volumes:
       - pauta_postgres_data:/var/lib/postgresql/data
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${PAUTA_REDIS_PORT:-6379}:6379"
+    volumes:
+      - pauta_redis_data:/data
+
 volumes:
   pauta_postgres_data:
+  pauta_redis_data:
