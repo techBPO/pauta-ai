@@ -9,6 +9,7 @@ import { registerSafeRequestLogging } from "./plugins/logger.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
 import { registerAutomationRoutes } from "./routes/automations.ts";
 import { registerHealthRoutes } from "./routes/health.ts";
+import { registerMeetingKnowledgeRoute } from "./routes/meeting-knowledge.ts";
 import { registerMeetingRoutes } from "./routes/meetings.ts";
 import { registerSearchRoutes } from "./routes/search.ts";
 import { registerWorkspaceRoutes } from "./routes/workspaces.ts";
@@ -117,6 +118,7 @@ export function buildServer(options: BuildServerOptions): FastifyInstance {
   });
   registerWorkspaceRoutes(app, { prisma, requireAuth });
   registerMeetingRoutes(app, { prisma, requireAuth, embeddingIndexer });
+  registerMeetingKnowledgeRoute(app, { prisma, requireAuth });
   registerSearchRoutes(app, { prisma, requireAuth, embeddingProvider, logger: safeLogger });
 
   return app;
