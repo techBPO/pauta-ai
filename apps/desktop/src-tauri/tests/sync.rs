@@ -1490,3 +1490,65 @@ mod search {
         }
     }
 }
+
+mod automation_ui {
+    use super::*;
+    use pauta_desktop::sync::{AutomationRequest, SearchAccount};
+
+    const WS: &str = "00000000-0000-7000-8000-0000000000aa";
+    const RUN: &str = "00000000-0000-7000-8000-0000000000bb";
+
+    fn connected(server: &MockServer) -> (SyncClient, SearchAccount, Arc<MemoryLogSink>) {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let credentials = sample_creds(&server.base_url, "token-sintetico", "ref", now_ms() + 600_000);
+        let account = SearchAccount {
+            user_id: credentials.user_id.clone(),
+            api_base_url: credentials.api_base_url.clone(),
+        };
+        secrets.set_pauta_session(&credentials).unwrap();
+        let sink = Arc::new(MemoryLogSink::default());
+        (SyncClient::new(secrets, Logger::new(sink.clone())), account, sink)
+    }
+
+    #[test]
+    fn aprova_somente_no_workspace_e_na_conta_da_revisao() {
+        let server = MockServer::start(|_| (200, r#"{"run":{"id":"synthetic"}}"#.into()));
+        let (client, account, sink) = connected(&server);
+        let approve = || AutomationRequest::Approve {
+            id: RUN.into(),
+            clickup_assignee_id: Some("404".into()),
+        };
+        let other = SearchAccount { user_id: "different-account".into(), ..account.clone() };
+        assert!(matches!(client.automation_request(&other, WS, approve()), Err(SyncError::AccountChanged)));
+        assert!(server.requests().is_empty());
+        let result = client.automation_request(&account, WS, approve()).unwrap();
+        assert_eq!(result["run"]["id"], "synthetic");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, format!("/v1/automation-runs/{RUN}/approve?workspaceId={WS}"));
+        assert_eq!(request.auth.as_deref(), Some("Bearer token-sintetico"));
+        assert_eq!(serde_json::from_str::<Value>(&request.body).unwrap(), json!({ "clickupAssigneeId": "404" }));
+        assert!(!sink.lines.lock().unwrap().join("\n").contains("token-sintetico"));
+    }
+
+    proptest! {
+        #[test]
+        fn rejeita_identificadores_arbitrarios_sem_rede(segment in "[a-zA-Z0-9]{1,24}") {
+            let server = MockServer::start(|_| (200, "{}".into()));
+            let (client, account, _) = connected(&server);
+            let invalid = format!("{RUN}/{segment}");
+            prop_assert!(client.automation_request(
+                &account, WS, AutomationRequest::Review { id: invalid.clone() },
+            ).is_err(), "ID de execução inválido");
+            prop_assert!(client.automation_request(
+                &account, &invalid, AutomationRequest::ListRuns { cursor: None },
+            ).is_err(), "ID de workspace inválido");
+            prop_assert!(client.automation_request(
+                &account, WS, AutomationRequest::ListRules { cursor: Some(invalid) },
+            ).is_err(), "cursor inválido");
+            prop_assert!(server.requests().is_empty());
+        }
+    }
+}

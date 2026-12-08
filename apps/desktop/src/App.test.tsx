@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import type { AutomationRule, AutomationRun, WorkspaceRole } from "@pauta/shared";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
 import { MeetingQuestionPanel } from "./components/MeetingQuestionPanel.tsx";
@@ -2879,5 +2881,244 @@ describe("Pauta Desktop UI (Spec 006 — Fatia 2: busca global e várias reuniõ
       expect(screen.queryByRole("button", { name: /Buscar nas reuniões/i })).toBeNull();
       cleanup();
     }
+  });
+});
+
+describe("Pauta Desktop UI (Spec 007 — Automações)", () => {
+  const scope = {
+    workspaceId: "00000000-0000-7000-8000-0000000000aa",
+    userId: "00000000-0000-7000-8000-000000000001",
+    apiBaseUrl: "http://127.0.0.1:3000",
+  };
+  const otherWorkspace = "00000000-0000-7000-8000-0000000000bb";
+  const rule: AutomationRule = {
+    id: "00000000-0000-7000-8000-000000000002",
+    workspaceId: scope.workspaceId,
+    name: "Notificar decisões",
+    action: "webhook",
+    meetingType: null,
+    requiresDecision: true,
+    requiresActionItem: false,
+    enabled: true,
+    revision: 1,
+    webhookOrigin: "https://receiver.example",
+    clickup: null,
+  };
+  const run: AutomationRun = {
+    id: "00000000-0000-7000-8000-000000000003",
+    meetingId: "m-sync",
+    meetingTitle: "Planejamento do piloto",
+    summaryVersionId: "summary-1",
+    summaryRevision: 3,
+    ruleId: rule.id,
+    ruleRevision: 1,
+    action: "clickup",
+    actionItemId: "item-1",
+    status: "pending_approval",
+    canApprove: true,
+    clickup: { workspaceId: "101", listId: "202", assigneeId: null },
+    webhookOrigin: null,
+    createdAt: "2026-12-07T10:00:00.000Z",
+    approvedAt: null,
+    delivery: null,
+  };
+  const delivered: AutomationRun = {
+    ...run,
+    status: "approved",
+    canApprove: false,
+    approvedAt: "2026-12-07T10:01:00.000Z",
+    delivery: {
+      status: "delivered",
+      attempts: 1,
+      code: null,
+      httpStatus: 200,
+      endedAt: "2026-12-07T10:01:00.000Z",
+      externalTaskId: "task_007",
+    },
+  };
+
+  function setup(role: WorkspaceRole, withMeeting = false) {
+    let workspaceId = scope.workspaceId;
+    const status = (): AppStatus => ({
+      ...READY_STATUS,
+      account: {
+        connected: true,
+        sessionExpired: false,
+        apiBaseUrl: scope.apiBaseUrl,
+        userId: scope.userId,
+        userEmail: "owner@example.com",
+        userName: "Pessoa sintética",
+        activeWorkspaceId: workspaceId,
+        activeWorkspaceName: workspaceId === otherWorkspace ? "Time B" : "Time A",
+        activeWorkspaceRole: role,
+        pendingSyncCount: 0,
+        lastSyncedAt: null,
+      },
+    });
+    const oldMeeting: MeetingDetailDto = {
+      meeting: {
+        id: "previous-meeting",
+        title: "Reunião anterior",
+        status: "transcribed",
+        failedStage: null,
+        mode: "live",
+        startedAt: "2026-12-07T09:00:00.000Z",
+        endedAt: "2026-12-07T09:15:00.000Z",
+        durationMs: 900_000,
+        interrupted: false,
+        gapCount: 0,
+        segmentCount: 0,
+      },
+      segments: [],
+      gaps: [],
+      notes: "",
+      latestSummary: null,
+    };
+    const { backend } = createMockBackend(status(), withMeeting ? [oldMeeting] : []);
+    backend.getAppStatus = vi.fn(async () => status());
+    backend.pautaListWorkspaces = vi.fn(async () => [
+      { id: scope.workspaceId, name: "Time A", slug: "time-a", role },
+      { id: otherWorkspace, name: "Time B", slug: "time-b", role },
+    ]);
+    backend.pautaSelectWorkspace = vi.fn(async (id) => {
+      if (id) {
+        workspaceId = id;
+        backend.listMeetings = vi.fn(async () => []);
+      }
+      return null;
+    });
+    const automations = {
+      listRules: vi.fn(async () => ({ items: [] as AutomationRule[], nextCursor: null })),
+      saveRule: vi.fn(async () => ({ rule })),
+      listRuns: vi.fn<
+        (...args: unknown[]) => Promise<{ items: AutomationRun[]; nextCursor: string | null }>
+      >(async () => ({ items: [run], nextCursor: null })),
+      review: vi.fn(async () => ({ run, actionItemTitle: "Preparar checklist do piloto" })),
+      approve: vi.fn(async () => ({ run: delivered })),
+    };
+    Object.assign(backend, { automations });
+    const user = userEvent.setup();
+    render(<App backend={backend} />);
+    async function open() {
+      await user.click(await screen.findByRole("button", { name: "Automações" }));
+    }
+    return { user, automations, open };
+  }
+
+  it("cria uma regra webhook e preserva as credenciais salvas ao editar", async () => {
+    const { user, automations, open } = setup("owner");
+    await open();
+    await user.click(screen.getByRole("button", { name: "Regras" }));
+    await user.click(await screen.findByRole("button", { name: "Nova regra" }));
+    await user.type(screen.getByLabelText("Nome da regra"), rule.name);
+    await user.type(screen.getByLabelText("Destino HTTPS"), "https://receiver.example/events");
+    const secret = screen.getByLabelText("Segredo de assinatura");
+    expect(secret).toHaveAttribute("type", "password");
+    await user.type(secret, "CANARIO_SINTETICO_WEBHOOK_DESKTOP_007");
+    await user.click(screen.getByRole("checkbox", { name: "Exige decisão confirmada" }));
+    await user.click(screen.getByRole("button", { name: "Salvar regra" }));
+    expect(automations.saveRule).toHaveBeenCalledWith(scope, null, {
+      name: rule.name,
+      action: "webhook",
+      meetingType: null,
+      requiresDecision: true,
+      requiresActionItem: false,
+      enabled: true,
+      webhook: {
+        url: "https://receiver.example/events",
+        signingSecret: "CANARIO_SINTETICO_WEBHOOK_DESKTOP_007",
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: `Editar ${rule.name}` }));
+    expect(screen.queryByLabelText("Segredo de assinatura")).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: "Regra ativa" }));
+    await user.click(screen.getByRole("button", { name: "Salvar regra" }));
+    expect(automations.saveRule).toHaveBeenLastCalledWith(
+      scope,
+      { id: rule.id, revision: 1 },
+      {
+        name: rule.name,
+        action: "webhook",
+        meetingType: null,
+        requiresDecision: true,
+        requiresActionItem: false,
+        enabled: false,
+      },
+    );
+  });
+
+  it("revisa a ação ClickUp, exige responsável e mostra a entrega", async () => {
+    const { user, automations, open } = setup("member");
+    await open();
+    expect(screen.queryByRole("button", { name: "Regras" })).toBeNull();
+    await user.click(await screen.findByRole("button", { name: `Revisar ${run.meetingTitle}` }));
+    expect(await screen.findByText("Preparar checklist do piloto")).toBeInTheDocument();
+    expect(automations.review).toHaveBeenCalledWith(scope, run.id);
+    const approve = screen.getByRole("button", { name: "Aprovar envio" });
+    expect(approve).toBeDisabled();
+    expect(automations.approve).not.toHaveBeenCalled();
+    await user.type(screen.getByLabelText("ID do responsável no ClickUp"), "404");
+    await user.click(approve);
+    expect(automations.approve).toHaveBeenCalledWith(scope, run.id, "404");
+    expect(await screen.findByText("Entregue")).toBeInTheDocument();
+    expect(screen.getByText("task_007")).toBeInTheDocument();
+  });
+
+  it("descarta uma revisão tardia ao trocar de workspace e impede a aprovação pelo escopo antigo", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.nat().map((id) => `Tarefa privada ${id}`),
+        fc.boolean(),
+        async (title, withMeeting) => {
+          const { user, automations, open } = setup("member", withMeeting);
+          let resolveReview: (value: { run: AutomationRun; actionItemTitle: string }) => void =
+            () => {};
+          automations.review.mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                resolveReview = resolve;
+              }),
+          );
+          automations.listRuns.mockImplementation(async (requestedScope) => ({
+            items: (requestedScope as typeof scope).workspaceId === scope.workspaceId ? [run] : [],
+            nextCursor: null,
+          }));
+          try {
+            if (withMeeting) {
+              await user.click(await screen.findByText("Reunião anterior"));
+              expect(await screen.findByLabelText(/Anotações manuais/i)).toBeInTheDocument();
+            }
+            await open();
+            await user.click(
+              await screen.findByRole("button", { name: `Revisar ${run.meetingTitle}` }),
+            );
+            await user.click(screen.getByRole("button", { name: /Ajustes/i }));
+            const select = await screen.findByLabelText(/Workspace ativo/i);
+            await user.selectOptions(select, otherWorkspace);
+            await waitFor(() =>
+              expect(automations.listRuns).toHaveBeenCalledWith(
+                { ...scope, workspaceId: otherWorkspace },
+                undefined,
+              ),
+            );
+            await user.keyboard("{Escape}");
+            await act(async () => resolveReview({ run, actionItemTitle: title }));
+            expect(screen.queryByText(title)).not.toBeInTheDocument();
+            expect(screen.queryByRole("button", { name: "Aprovar envio" })).toBeNull();
+            expect(automations.approve).not.toHaveBeenCalled();
+          } finally {
+            cleanup();
+          }
+        },
+      ),
+      {
+        numRuns: 2,
+        examples: [
+          ["Tarefa privada A", true],
+          ["Tarefa privada B", false],
+        ],
+      },
+    );
   });
 });

@@ -8,7 +8,10 @@
 //!   por `meeting_id`, descarte em `410 Gone`, registro de conflito em `409 Conflict`
 //!   e purga imediata com `secure_delete` de cópias `remote_readonly` revogadas.
 
+mod automation;
 pub mod client;
+
+pub use automation::{AutomationRequest, AutomationScope};
 
 pub use client::{
     AuthResult, MAX_GAPS_PER_BATCH, MAX_SEGMENTS_BATCH_BYTES, MAX_SEGMENTS_PER_BATCH,

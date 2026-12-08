@@ -22,6 +22,14 @@ export {
   type MeetingAuthzTarget,
   type WorkspaceActor,
 } from "./authz.ts";
+export type {
+  AutomationAction,
+  AutomationDeliveryStatus,
+  AutomationReview,
+  AutomationRule,
+  AutomationRuleInput,
+  AutomationRun,
+} from "./automation.ts";
 export {
   EMBEDDING_DIMENSION,
   EMBEDDING_MODEL,

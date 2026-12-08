@@ -745,7 +745,7 @@ impl SyncClient {
 
     /// Mapeia erros da API usando apenas código estruturado + mensagens estáticas locais,
     /// nunca exibindo nem persistindo texto arbitrário vindo de um servidor remoto.
-    fn parse_api_error(status: u16, body: &str) -> SyncError {
+    pub(super) fn parse_api_error(status: u16, body: &str) -> SyncError {
         let code = serde_json::from_str::<ApiErrorEnvelope>(body)
             .map(|env| env.error.code)
             .unwrap_or_else(|_| format!("http_{status}"));
@@ -853,7 +853,7 @@ impl SyncClient {
         self.authed_request_for(method, path, body, None)
     }
 
-    fn authed_request_for(
+    pub(super) fn authed_request_for(
         &self,
         method: &str,
         path: &str,
