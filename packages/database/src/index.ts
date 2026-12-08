@@ -24,6 +24,14 @@ export type {
 export { Prisma, PrismaClient } from "../dist/generated/prisma/client.ts";
 export { isCurrentAutomationRun } from "./automation-run.ts";
 export {
+  type ClickupConfig,
+  isClickupAccessToken,
+  isClickupNumericId,
+  readClickupConfig,
+  readClickupKey,
+  sealClickupConfig,
+} from "./clickup-config.ts";
+export {
   assertDisposableDatabaseUrl,
   type DisposableDatabaseTarget,
 } from "./disposable.ts";

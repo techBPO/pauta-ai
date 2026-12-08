@@ -1,4 +1,4 @@
-import { createDatabaseClient, readWebhookKey } from "@pauta/database";
+import { createDatabaseClient, readClickupKey, readWebhookKey } from "@pauta/database";
 import { createSafeLogger } from "@pauta/shared";
 import { startAutomationWorker } from "./worker.ts";
 
@@ -12,7 +12,14 @@ if (!databaseUrl || !redisUrl) {
   const db = createDatabaseClient(databaseUrl);
   try {
     const webhookKey = readWebhookKey(process.env.PAUTA_WEBHOOK_KEY);
-    const worker = startAutomationWorker({ prisma: db.prisma, redisUrl, logger, webhookKey });
+    const clickupKey = readClickupKey(process.env.PAUTA_CLICKUP_KEY);
+    const worker = startAutomationWorker({
+      prisma: db.prisma,
+      redisUrl,
+      logger,
+      webhookKey,
+      clickupKey,
+    });
     async function shutdown() {
       try {
         await worker.close();

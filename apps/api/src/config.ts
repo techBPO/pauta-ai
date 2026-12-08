@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { readWebhookKey } from "@pauta/database";
+import { readClickupKey, readWebhookKey } from "@pauta/database";
 
 export interface ApiConfig {
   databaseUrl: string;
@@ -15,6 +15,7 @@ export interface ApiConfig {
    */
   embeddingModelDir?: string;
   webhookKey?: Buffer;
+  clickupKey?: Buffer;
 }
 
 const MIN_AUTH_SECRET_BYTES = 32;
@@ -47,6 +48,7 @@ export function loadApiConfig(env: Record<string, string | undefined>): ApiConfi
   return {
     ...(rawModelDir ? { embeddingModelDir: rawModelDir } : {}),
     webhookKey: readWebhookKey(env.PAUTA_WEBHOOK_KEY),
+    clickupKey: readClickupKey(env.PAUTA_CLICKUP_KEY),
     databaseUrl,
     authSecret,
     host,
