@@ -1307,6 +1307,9 @@ export function registerMeetingRoutes(
               openQuestionsJson: body.openQuestions,
               topicsJson: body.topics,
               revision: 1,
+              outboxEvents: {
+                create: { eventType: "meeting_processed", summaryRevision: 1 },
+              },
               decisions: {
                 create: body.decisions.map((d) => ({
                   id: d.id,
@@ -1386,6 +1389,7 @@ export function registerMeetingRoutes(
         await tx.decision.deleteMany({ where: { summaryVersionId: existingSummary.id } });
         await tx.actionItem.deleteMany({ where: { summaryVersionId: existingSummary.id } });
 
+        const nextRevision = existingSummary.revision + 1;
         const updated = await tx.summaryVersion.update({
           where: { id: existingSummary.id },
           data: {
@@ -1393,7 +1397,10 @@ export function registerMeetingRoutes(
             summary: body.summary,
             openQuestionsJson: body.openQuestions,
             topicsJson: body.topics,
-            revision: existingSummary.revision + 1,
+            revision: nextRevision,
+            outboxEvents: {
+              create: { eventType: "meeting_processed", summaryRevision: nextRevision },
+            },
             decisions: {
               create: body.decisions.map((d) => ({
                 id: d.id,

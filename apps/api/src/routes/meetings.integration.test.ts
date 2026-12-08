@@ -4,6 +4,7 @@ import {
   type DatabaseHandle,
 } from "@pauta/database";
 import { createLocalId } from "@pauta/shared";
+import fc from "fast-check";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { ApiConfig } from "../config.ts";
@@ -77,6 +78,159 @@ describe("@pauta/api (PostgreSQL integration — meetings sync, sharing & deleti
       accessToken: string;
     };
   }
+
+  async function setupSummaryWriter(email: string, slug: string) {
+    const owner = await setupUser(email, "Autor do resumo");
+    const headers = { authorization: `Bearer ${owner.accessToken}` };
+    const workspace = await app.inject({
+      method: "POST",
+      url: "/v1/workspaces",
+      headers,
+      payload: { name: "Workspace de automações", slug },
+    });
+    expect(workspace.statusCode).toBe(201);
+    const workspaceId: string = workspace.json().workspace.id;
+
+    return async () => {
+      const meetingId = createLocalId();
+      const meetingUrl = `/v1/meetings/${meetingId}`;
+      const meeting = await app.inject({
+        method: "PUT",
+        url: meetingUrl,
+        headers,
+        payload: {
+          workspaceId,
+          title: "Reunião sintética",
+          status: "transcribed",
+          startedAt: "2026-12-07T12:00:00.000Z",
+        },
+      });
+      expect(meeting.statusCode).toBe(201);
+      return { headers, meetingUrl };
+    };
+  }
+
+  function readSummaryEvents(summaryVersionId: string) {
+    return db.prisma.$queryRaw<Array<{ event: Record<string, unknown> }>>`
+      SELECT to_jsonb(event) AS event
+      FROM automation_outbox_events AS event
+      WHERE summary_version_id = ${summaryVersionId}
+      ORDER BY summary_revision
+    `;
+  }
+
+  it("registra um evento por revisão de resumo, inclusive sob reenvios simultâneos", async () => {
+    const createMeeting = await setupSummaryWriter("outbox@example.com", "outbox-test");
+    const outsider = await setupUser("outside-outbox@example.com", "Outro workspace");
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.integer({ min: 1, max: 4 }), { minLength: 1, maxLength: 4 }),
+        async (copiesPerRevision) => {
+          const { headers, meetingUrl } = await createMeeting();
+          const summaryVersionId = createLocalId();
+          const payload = {
+            summaryVersionId,
+            templateId: "technical",
+            summary: "Resumo privado sintético",
+            decisions: [],
+            actionItems: [],
+            openQuestions: [],
+            topics: [],
+          };
+          const denied = await app.inject({
+            method: "PUT",
+            url: `${meetingUrl}/summary`,
+            headers: { authorization: `Bearer ${outsider.accessToken}` },
+            payload,
+          });
+          expect(denied.statusCode).toBe(404);
+          expect(await readSummaryEvents(summaryVersionId)).toEqual([]);
+
+          for (const [index, copies] of copiesPerRevision.entries()) {
+            const responses = await Promise.all(
+              Array.from({ length: copies }, () =>
+                app.inject({
+                  method: "PUT",
+                  url: `${meetingUrl}/summary`,
+                  headers,
+                  payload: {
+                    ...payload,
+                    summary: `${payload.summary} ${index}`,
+                    baseRevision: index === 0 ? undefined : index,
+                  },
+                }),
+              ),
+            );
+            expect(responses.map((response) => response.statusCode).sort()).toEqual([
+              ...Array<number>(index === 0 ? copies - 1 : copies).fill(200),
+              ...(index === 0 ? [201] : []),
+            ]);
+          }
+
+          expect(await readSummaryEvents(summaryVersionId)).toEqual(
+            copiesPerRevision.map((_, index) => ({
+              event: {
+                id: expect.any(String),
+                event_type: "meeting.processed",
+                summary_version_id: summaryVersionId,
+                summary_revision: index + 1,
+                created_at: expect.any(String),
+              },
+            })),
+          );
+          const removed = await app.inject({ method: "DELETE", url: meetingUrl, headers });
+          expect(removed.statusCode).toBe(204);
+          expect(await readSummaryEvents(summaryVersionId)).toEqual([]);
+        },
+      ),
+      { numRuns: 12, examples: [[[4, 4]]] },
+    );
+  }, 15_000);
+
+  it("desfaz a alteração do resumo quando o banco recusa o evento da mesma revisão", async () => {
+    const createMeeting = await setupSummaryWriter("rollback@example.com", "outbox-rollback");
+    const { headers, meetingUrl } = await createMeeting();
+    const summaryVersionId = createLocalId();
+    const payload = {
+      summaryVersionId,
+      templateId: "technical",
+      summary: "Resumo anterior",
+      decisions: [],
+      actionItems: [],
+      openQuestions: [],
+      topics: [],
+    };
+    const first = await app.inject({
+      method: "PUT",
+      url: `${meetingUrl}/summary`,
+      headers,
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+
+    await db.prisma.$executeRaw`
+      ALTER TABLE automation_outbox_events ADD CONSTRAINT reject_outbox_edit
+      CHECK (summary_revision = 1)
+    `;
+    try {
+      const response = await app.inject({
+        method: "PUT",
+        url: `${meetingUrl}/summary`,
+        headers,
+        payload: { ...payload, baseRevision: 1, summary: "Edição que deve ser desfeita" },
+      });
+      expect(response.statusCode).toBe(500);
+      const detail = await app.inject({ method: "GET", url: meetingUrl, headers });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json().latestSummary).toMatchObject({ summary: payload.summary, revision: 1 });
+      expect(await readSummaryEvents(summaryVersionId)).toHaveLength(1);
+    } finally {
+      await db.prisma.$executeRaw`
+        ALTER TABLE automation_outbox_events DROP CONSTRAINT reject_outbox_edit
+      `;
+    }
+  });
 
   it("isolamento INV-07 (admin não lê private, ex-membro recebe 404, viewer 403) e paginação determinística", async () => {
     const owner = await setupUser("owner@example.com", "Owner");
