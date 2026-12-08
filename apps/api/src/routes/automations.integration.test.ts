@@ -184,6 +184,42 @@ describe("automações (PostgreSQL)", () => {
     };
   }
 
+  it("expõe o título confirmado na prévia restrita à revisão e ao workspace", async () => {
+    const f = await fixture();
+    await f.createRule({
+      action: "clickup",
+      clickup: { workspaceId: "101", listId: "202", accessToken: "CANARIO_TOKEN_CLICKUP_PREVIA" },
+    });
+    const { processAutomationEvent } = await import("@pauta/worker");
+    await processAutomationEvent(db.prisma, await f.saveSummary());
+    const [run] = await f.listRuns();
+    expect(run).toMatchObject({ meetingTitle: "Reunião sintética", canApprove: true });
+    const runUrl = `/v1/automation-runs/${run?.id}`;
+    const preview = await app.inject({
+      url: `${runUrl}/review?workspaceId=${f.workspaceId}`,
+      headers: f.headers,
+    });
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json()).toEqual({ run, actionItemTitle: f.item.title });
+    expect(preview.body).not.toContain("CANARIO_TOKEN_CLICKUP_PREVIA");
+    expect(preview.body).not.toContain("CANARIO_DO_RESUMO_SINTETICO");
+
+    const wrongWorkspace = createLocalId();
+    const mismatched = await app.inject({
+      method: "POST",
+      url: `${runUrl}/approve?workspaceId=${wrongWorkspace}`,
+      headers: f.headers,
+      payload: { clickupAssigneeId: "404" },
+    });
+    expect(mismatched.statusCode).toBe(404);
+    await f.saveSummary(1);
+    const stale = await app.inject({
+      url: `${runUrl}/review?workspaceId=${f.workspaceId}`,
+      headers: f.headers,
+    });
+    expect(stale.statusCode).toBe(409);
+  });
+
   it.skipIf(!redisUrl)(
     "cria no ClickUp uma única tarefa com responsável confirmado",
     async () => {

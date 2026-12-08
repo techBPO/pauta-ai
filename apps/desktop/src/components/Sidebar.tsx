@@ -8,6 +8,7 @@ import {
   Search,
   Settings,
   TextSearch,
+  Workflow,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -27,6 +28,8 @@ interface SidebarProps {
   /** Busca global no workspace ativo (Spec 006); ausente sem conta Pauta e workspace. */
   onOpenSearch?: () => void;
   searchActive?: boolean;
+  onOpenAutomations?: () => void;
+  automationsActive?: boolean;
   onNewMeeting: () => void;
   onSelectMeeting: (id: string) => void;
   onOpenSettings: () => void;
@@ -43,6 +46,8 @@ export function Sidebar({
   activeWorkspaceName = null,
   onOpenSearch,
   searchActive = false,
+  onOpenAutomations,
+  automationsActive = false,
   onNewMeeting,
   onSelectMeeting,
   onOpenSettings,
@@ -176,6 +181,18 @@ export function Sidebar({
             <TextSearch className="h-3.5 w-3.5" />
             Buscar nas reuniões
           </button>
+        )}
+        {onOpenAutomations && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onOpenAutomations}
+            aria-current={automationsActive ? "page" : undefined}
+            className="mt-1.5 w-full justify-start px-2.5 aria-[current=page]:bg-[var(--bg-subtle)]"
+          >
+            <Workflow className="h-3.5 w-3.5" aria-hidden="true" />
+            Automações
+          </Button>
         )}
       </div>
 

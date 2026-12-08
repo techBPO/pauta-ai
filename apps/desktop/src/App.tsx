@@ -8,6 +8,7 @@ import type {
 import { Mic, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActiveCaptureView } from "./components/ActiveCaptureView.tsx";
+import { AutomationsView } from "./components/AutomationsView.tsx";
 import { MeetingDetailView } from "./components/MeetingDetailView.tsx";
 import { OnboardingWizard } from "./components/OnboardingWizard.tsx";
 import { PillWindow } from "./components/PillWindow.tsx";
@@ -43,7 +44,8 @@ type ViewState =
   | { kind: "empty" }
   | { kind: "capture" }
   | { kind: "detail"; meetingId: string; searchScope?: string }
-  | { kind: "search" };
+  | { kind: "search" }
+  | { kind: "automations" };
 
 function mergeGaps(existing: CaptureGap[], incoming: CaptureGap[]): CaptureGap[] {
   const byId = new Map(existing.map((g) => [g.id, g]));
@@ -83,10 +85,16 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   // Geração do escopo da conta Pauta: muda a cada reconciliação de conta/workspace e a
   // cada troca de usuário ou workspace, descartando respostas de pergunta em voo (Spec 006).
   const [scopeGeneration, setScopeGeneration] = useState(0);
+  const [changingPautaScope, setChangingPautaScope] = useState(false);
   const scopeUserId = appStatus?.account?.connected ? appStatus.account.userId : null;
   const scopeWorkspaceId = appStatus?.account?.connected
     ? appStatus.account.activeWorkspaceId
     : null;
+  const scopeApiBaseUrl = appStatus?.account?.apiBaseUrl;
+  const automationScope = useMemo(() => {
+    if (changingPautaScope || !scopeUserId || !scopeWorkspaceId || !scopeApiBaseUrl) return null;
+    return { userId: scopeUserId, workspaceId: scopeWorkspaceId, apiBaseUrl: scopeApiBaseUrl };
+  }, [changingPautaScope, scopeUserId, scopeWorkspaceId, scopeApiBaseUrl]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a geração muda quando conta ou workspace mudam.
   useEffect(() => {
     setScopeGeneration((g) => g + 1);
@@ -436,7 +444,11 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       setMeetings(list);
       if (selectedDetail && !list.some((m) => m.id === selectedDetail.meeting.id)) {
         setSelectedDetail(null);
-        setView({ kind: "empty" });
+        setView((current) =>
+          current.kind === "detail" && current.meetingId === selectedDetail.meeting.id
+            ? { kind: "empty" }
+            : current,
+        );
       }
     }
   };
@@ -444,18 +456,21 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const handlePautaLogout = async () => {
     if (!backend.pautaLogout) return;
     setSettingsError(null);
+    setChangingPautaScope(true);
     try {
       await backend.pautaLogout();
     } catch (err) {
       setSettingsError(extractErrorMessage(err));
     } finally {
       await reconcileAccountAndMeetings();
+      setChangingPautaScope(false);
     }
   };
 
   const handleCreateWorkspace = async (name: string, slug: string) => {
     if (!backend.pautaCreateWorkspace) return;
     setSettingsError(null);
+    setChangingPautaScope(true);
     try {
       const created = await backend.pautaCreateWorkspace(name, slug);
       setWorkspaces((prev) => [...prev.filter((w) => w.id !== created.id), created]);
@@ -464,6 +479,7 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
       throw err;
     } finally {
       await reconcileAccountAndMeetings();
+      setChangingPautaScope(false);
     }
   };
 
@@ -481,12 +497,14 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
   const handleSelectWorkspace = async (workspaceId: string | null) => {
     if (!backend.pautaSelectWorkspace) return;
     setSettingsError(null);
+    setChangingPautaScope(true);
     try {
       await backend.pautaSelectWorkspace(workspaceId);
     } catch (err) {
       setSettingsError(extractErrorMessage(err));
     } finally {
       await reconcileAccountAndMeetings();
+      setChangingPautaScope(false);
     }
   };
 
@@ -964,6 +982,15 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             : undefined
         }
         searchActive={view.kind === "search"}
+        onOpenAutomations={
+          backend.automations && automationScope
+            ? () => {
+                setGlobalError(null);
+                setView({ kind: "automations" });
+              }
+            : undefined
+        }
+        automationsActive={view.kind === "automations"}
         onNewMeeting={handleOpenNewMeeting}
         onSelectMeeting={(id) => void handleSelectMeeting(id)}
         onOpenSettings={handleOpenSettings}
@@ -1051,6 +1078,14 @@ export function App({ backend: injectedBackend }: { backend?: DesktopBackend } =
             onAskQuestion={handleAskQuestion}
             onRevalidateCitation={backend.revalidateMeetingCitation}
             focusSegment={focusSegment}
+          />
+        ) : view.kind === "automations" && backend.automations && automationScope ? (
+          <AutomationsView
+            key={`${automationScope.apiBaseUrl}|${automationScope.userId}|${automationScope.workspaceId}|${appStatus.account?.activeWorkspaceRole}#${scopeGeneration}`}
+            backend={backend.automations}
+            scope={automationScope}
+            workspaceName={appStatus.account?.activeWorkspaceName ?? null}
+            role={appStatus.account?.activeWorkspaceRole ?? null}
           />
         ) : view.kind === "search" && searchScopeKey ? (
           <WorkspaceSearchView

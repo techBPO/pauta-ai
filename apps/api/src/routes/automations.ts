@@ -18,7 +18,12 @@ import {
   type TransactionClient,
   type WebhookConfig,
 } from "@pauta/database";
-import { createApiError, MEETING_TYPES, type WorkspaceRole } from "@pauta/shared";
+import {
+  type AutomationRun,
+  createApiError,
+  MEETING_TYPES,
+  type WorkspaceRole,
+} from "@pauta/shared";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { meetingReadScope } from "../lib/meeting-read-scope.ts";
@@ -126,6 +131,7 @@ const runSelect = {
           meeting: {
             select: {
               id: true,
+              title: true,
               ownerId: true,
               workspaceId: true,
               summaryVersions: { orderBy: latestSummaryOrder, take: 1, select: { id: true } },
@@ -139,12 +145,15 @@ const runSelect = {
 
 type Run = Prisma.AutomationRunGetPayload<{ select: typeof runSelect }>;
 
-function serializeRun(run: Run) {
+function serializeRun(run: Run, actor: { userId: string; role: WorkspaceRole }): AutomationRun {
   const { summaryVersion, summaryRevision } = run.event;
+  const current = isCurrentAutomationRun(run);
+  const configured = run.action === "webhook" ? run.webhookOrigin : run.clickupListId;
 
   return {
     id: run.id,
     meetingId: summaryVersion.meeting.id,
+    meetingTitle: summaryVersion.meeting.title,
     summaryVersionId: summaryVersion.id,
     summaryRevision,
     ruleId: run.ruleId,
@@ -172,12 +181,15 @@ function serializeRun(run: Run) {
           endedAt: run.deliveryEndedAt?.toISOString() ?? null,
         }
       : null,
-    status: isCurrentAutomationRun(run)
-      ? run.approvedAt
-        ? "approved"
-        : "pending_approval"
-      : "superseded",
-  } as const;
+    status: current ? (run.approvedAt ? "approved" : "pending_approval") : "superseded",
+    canApprove: Boolean(
+      current &&
+        !run.approvedAt &&
+        configured &&
+        actor.role !== "viewer" &&
+        actor.userId === summaryVersion.meeting.ownerId,
+    ),
+  };
 }
 
 function encryptedDestination(key: Buffer, id: string, config: WebhookConfig) {
@@ -437,8 +449,8 @@ export function registerAutomationRoutes(
     const parsed = listSchema.safeParse(req.query);
     if (!parsed.success) return reply.code(400).send(invalidInput);
     const { workspaceId, cursor, limit } = parsed.data;
-    if (!(await workspaceRole(prisma, auth.userId, workspaceId)))
-      return reply.code(404).send(missingWorkspace);
+    const role = await workspaceRole(prisma, auth.userId, workspaceId);
+    if (!role) return reply.code(404).send(missingWorkspace);
 
     const rows = await prisma.automationRun.findMany({
       where: {
@@ -451,7 +463,61 @@ export function registerAutomationRoutes(
       select: runSelect,
     });
     const { items, nextCursor } = paginate(rows, limit);
-    return { items: items.map(serializeRun), nextCursor };
+    return {
+      items: items.map((run) => serializeRun(run, { userId: auth.userId, role })),
+      nextCursor,
+    };
+  });
+
+  app.get("/v1/automation-runs/:id/review", async (req, reply) => {
+    const auth = await requireAuth(req, reply);
+    if (!auth) return;
+    const { id } = req.params as { id: string };
+    const parsed = workspaceSchema.safeParse(req.query);
+    if (!parsed.success) return reply.code(400).send(invalidInput);
+    if (!isValidUuid(id)) return reply.code(404).send(missingRun);
+    const { workspaceId } = parsed.data;
+
+    const review = await prisma.$transaction(
+      async (tx) => {
+        const role = await workspaceRole(tx, auth.userId, workspaceId);
+        if (!role) return { error: 404 } as const;
+        const run = await tx.automationRun.findUnique({
+          where: {
+            id,
+            event: { summaryVersion: { meeting: meetingReadScope(auth.userId, workspaceId) } },
+          },
+          select: runSelect,
+        });
+        if (!run) return { error: 404 } as const;
+        const current = serializeRun(run, { userId: auth.userId, role });
+        if (role === "viewer" || auth.userId !== run.event.summaryVersion.meeting.ownerId)
+          return { error: 403 } as const;
+        if (!current.canApprove) return { error: 409 } as const;
+        const item =
+          run.action === "clickup"
+            ? await tx.actionItem.findFirst({
+                where: {
+                  id: run.itemKey,
+                  meetingId: current.meetingId,
+                  summaryVersionId: current.summaryVersionId,
+                  status: "confirmed",
+                },
+                select: { title: true },
+              })
+            : null;
+        if (run.action === "clickup" && !item) return { error: 409 } as const;
+        return { run: current, actionItemTitle: item?.title ?? null };
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
+    if (review.error === 404) return reply.code(404).send(missingRun);
+    if (review.error === 403)
+      return reply
+        .code(403)
+        .send(createApiError("forbidden", "Só o autor da reunião pode revisar para aprovação."));
+    if (review.error === 409) return reply.code(409).send(staleRun);
+    return review;
   });
 
   app.post("/v1/automation-runs/:id/approve", async (req, reply) => {
@@ -460,9 +526,15 @@ export function registerAutomationRoutes(
     const { id } = req.params as { id: string };
     if (!isValidUuid(id)) return reply.code(404).send(missingRun);
     const parsed = approvalSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return reply.code(400).send(invalidInput);
+    const workspace = workspaceSchema.partial().safeParse(req.query);
+    if (!parsed.success || !workspace.success) return reply.code(400).send(invalidInput);
     const { clickupAssigneeId } = parsed.data;
-    const scope = { id, event: { summaryVersion: { meeting: meetingReadScope(auth.userId) } } };
+    const scope = {
+      id,
+      event: {
+        summaryVersion: { meeting: meetingReadScope(auth.userId, workspace.data.workspaceId) },
+      },
+    };
 
     const outcome = await prisma.$transaction(async (tx) => {
       const reference = await tx.automationRun.findUnique({
@@ -491,7 +563,8 @@ export function registerAutomationRoutes(
       if (role === "viewer" || run.event.summaryVersion.meeting.ownerId !== auth.userId) {
         return { error: 403 } as const;
       }
-      const current = serializeRun(run);
+      const actor = { userId: auth.userId, role };
+      const current = serializeRun(run, actor);
       if (current.status === "superseded") return { error: 409 } as const;
       if (run.action === "webhook" && clickupAssigneeId) return { error: 400 } as const;
       if (current.status === "approved") {
@@ -521,7 +594,7 @@ export function registerAutomationRoutes(
         data: { approvedAt, approvedById: auth.userId, clickupAssigneeId, ...delivery },
         select: runSelect,
       });
-      return { run: serializeRun(approved) };
+      return { run: serializeRun(approved, actor) };
     });
     if (outcome.error === 404) return reply.code(404).send(missingRun);
     if (outcome.error === 403) {

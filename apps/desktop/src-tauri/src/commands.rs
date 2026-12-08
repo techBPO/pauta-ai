@@ -49,8 +49,9 @@ use crate::stt::model::{DownloadProgress, ModelError, ModelStatus, ModelStore, S
 use crate::stt::whisper::WhisperCli;
 use crate::stt::{DeepgramRegion, SttProvider, TranscriptSegment};
 use crate::sync::{
-    AuthResult, PautaAccountStatus, SearchAccount, SearchHit, SearchSourceRef, SharingUpdateResult, SyncClient,
-    SyncError, SyncReport, WorkspaceMemberDto, WorkspaceSummary,
+    AuthResult, AutomationRequest, AutomationScope, PautaAccountStatus, SearchAccount, SearchHit,
+    SearchSourceRef, SharingUpdateResult, SyncClient, SyncError, SyncReport, WorkspaceMemberDto,
+    WorkspaceSummary,
 };
 
 const SETTING_CONSENT: &str = "consent_accepted";
@@ -1282,32 +1283,37 @@ impl DesktopChatEnv {
     }
 }
 
+fn capture_pauta_scope(
+    secrets: &dyn SecretStore,
+    storage: &Mutex<Storage>,
+    scope_epoch: &AtomicU64,
+) -> Option<ChatScope> {
+    let epoch = scope_epoch.load(Ordering::SeqCst);
+    let session = secrets.get_pauta_session().ok().flatten()?;
+    let workspace_id = storage
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_setting(SETTING_PAUTA_WORKSPACE_ID)
+        .ok()
+        .flatten()
+        .filter(|w| !w.trim().is_empty())?;
+    if scope_epoch.load(Ordering::SeqCst) != epoch {
+        return None;
+    }
+    Some(ChatScope {
+        account: SearchAccount {
+            user_id: session.user_id.clone(),
+            api_base_url: session.api_base_url.clone(),
+        },
+        workspace_id,
+        epoch,
+    })
+}
+
 impl ChatEnvironment for DesktopChatEnv {
     fn scope(&self) -> Option<ChatScope> {
-        // A geração é lida primeiro: uma mudança concorrente sempre a incrementa depois.
-        let epoch = self.scope_epoch.load(Ordering::SeqCst);
-        let session = self.secrets.get_pauta_session().ok().flatten()?;
-        let workspace_id = self
-            .storage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_setting(SETTING_PAUTA_WORKSPACE_ID)
-            .ok()
-            .flatten()
-            .filter(|w| !w.trim().is_empty())?;
-        if self.scope_epoch.load(Ordering::SeqCst) != epoch
-            || self.codex_session.generation() != self.codex_generation
-        {
-            return None;
-        }
-        Some(ChatScope {
-            account: SearchAccount {
-                user_id: session.user_id.clone(),
-                api_base_url: session.api_base_url.clone(),
-            },
-            workspace_id,
-            epoch,
-        })
+        let scope = capture_pauta_scope(self.secrets.as_ref(), &self.storage, &self.scope_epoch)?;
+        (self.codex_session.generation() == self.codex_generation).then_some(scope)
     }
 
     fn codex_connected(&self) -> bool {
@@ -1423,6 +1429,38 @@ fn finish_chat_command<T>(state: &AppState, res: Result<T, ChatError>) -> CmdRes
         }
         Err(err) => Err(err.into()),
     }
+}
+
+#[tauri::command]
+async fn pauta_automation_request(
+    state: State<'_, AppState>,
+    scope: AutomationScope,
+    request: AutomationRequest,
+) -> CmdResult<serde_json::Value> {
+    let sync = state.sync.clone();
+    let secrets = state.secrets.clone();
+    let storage = state.storage.clone();
+    let epoch = state.scope_epoch.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let current = || capture_pauta_scope(secrets.as_ref(), &storage, &epoch);
+        let initial = current().ok_or(SyncError::NotConnected)?;
+        if initial.workspace_id != scope.workspace_id
+            || initial.account.user_id != scope.user_id
+            || initial.account.api_base_url != scope.api_base_url
+        {
+            return Err(SyncError::AccountChanged);
+        }
+        let response = sync.automation_request(&initial.account, &initial.workspace_id, request);
+        if !matches!(response, Err(SyncError::SessionExpired))
+            && current().as_ref() != Some(&initial)
+        {
+            return Err(SyncError::AccountChanged);
+        }
+        response
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "falha interna"))?;
+    finish_chat_command(&state, result.map_err(ChatError::Sync))
 }
 
 /// Busca textual global no workspace ativo (Spec 006 — Fatia 2). Exige só a sessão Pauta;
@@ -1966,6 +2004,7 @@ pub fn run() {
             update_action_item,
             update_decision_status,
             pauta_get_account_status,
+            pauta_automation_request,
             pauta_register,
             pauta_login,
             pauta_logout,

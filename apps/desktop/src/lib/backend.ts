@@ -1,11 +1,16 @@
 import type {
   AudioSource,
+  AutomationReview,
+  AutomationRule,
+  AutomationRuleInput,
+  AutomationRun,
   CaptureGap,
   DeepgramRegion,
   Meeting,
   MeetingFailureStage,
   MeetingStatus,
   MeetingVisibility,
+  PaginatedResponse,
   SearchHit,
   SttProvider,
   TranscriptSegment,
@@ -19,6 +24,28 @@ export type TranscriptionMode = "live" | "post_meeting";
 export type ModelStatus = "not_installed" | "unverified" | "ready";
 export type SummaryTemplateKind = "technical" | "commercial" | "management" | "custom";
 export type ActionItemStatus = "pending_review" | "confirmed" | "dismissed";
+
+export interface AutomationScope {
+  apiBaseUrl: string;
+  userId: string;
+  workspaceId: string;
+}
+
+export interface AutomationBackend {
+  listRules(scope: AutomationScope, cursor?: string): Promise<PaginatedResponse<AutomationRule>>;
+  listRuns(scope: AutomationScope, cursor?: string): Promise<PaginatedResponse<AutomationRun>>;
+  saveRule(
+    scope: AutomationScope,
+    current: Pick<AutomationRule, "id" | "revision"> | null,
+    input: AutomationRuleInput,
+  ): Promise<{ rule: AutomationRule }>;
+  review(scope: AutomationScope, id: string): Promise<AutomationReview>;
+  approve(
+    scope: AutomationScope,
+    id: string,
+    clickupAssigneeId?: string,
+  ): Promise<{ run: AutomationRun }>;
+}
 
 export interface PautaAccountStatus {
   connected: boolean;
@@ -286,6 +313,7 @@ export interface DesktopBackend {
   deleteMeeting(id: string): Promise<boolean>;
   focusMain(): Promise<void>;
   pautaGetAccountStatus?(): Promise<PautaAccountStatus>;
+  automations?: AutomationBackend;
   pautaRegister?(
     apiBaseUrl: string,
     name: string,
@@ -398,6 +426,24 @@ export function createTauriBackend(): DesktopBackend {
     deleteMeeting: (id) => invoke<boolean>("delete_meeting", { id }),
     focusMain: () => invoke<void>("focus_main"),
     pautaGetAccountStatus: () => invoke<PautaAccountStatus>("pauta_get_account_status"),
+    automations: {
+      listRules: (scope, cursor) =>
+        invoke("pauta_automation_request", { scope, request: { kind: "listRules", cursor } }),
+      listRuns: (scope, cursor) =>
+        invoke("pauta_automation_request", { scope, request: { kind: "listRuns", cursor } }),
+      saveRule: (scope, current, input) =>
+        invoke("pauta_automation_request", {
+          scope,
+          request: { kind: "saveRule", id: current?.id, baseRevision: current?.revision, input },
+        }),
+      review: (scope, id) =>
+        invoke("pauta_automation_request", { scope, request: { kind: "review", id } }),
+      approve: (scope, id, clickupAssigneeId) =>
+        invoke("pauta_automation_request", {
+          scope,
+          request: { kind: "approve", id, clickupAssigneeId },
+        }),
+    },
     pautaRegister: (apiBaseUrl, name, email, password) =>
       invoke<AuthResult>("pauta_register", { apiBaseUrl, name, email, password }),
     pautaLogin: (apiBaseUrl, email, password) =>
