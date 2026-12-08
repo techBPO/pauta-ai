@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { readWebhookKey } from "@pauta/database";
 
 export interface ApiConfig {
   databaseUrl: string;
@@ -13,6 +14,7 @@ export interface ApiConfig {
    * a busca roda só pelo texto. Nunca há download automático do modelo.
    */
   embeddingModelDir?: string;
+  webhookKey?: Buffer;
 }
 
 const MIN_AUTH_SECRET_BYTES = 32;
@@ -44,6 +46,7 @@ export function loadApiConfig(env: Record<string, string | undefined>): ApiConfi
 
   return {
     ...(rawModelDir ? { embeddingModelDir: rawModelDir } : {}),
+    webhookKey: readWebhookKey(env.PAUTA_WEBHOOK_KEY),
     databaseUrl,
     authSecret,
     host,
