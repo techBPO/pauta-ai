@@ -27,6 +27,12 @@ enum MeetingVisibility {
   workspace
 }
 
+enum AutomationEventType {
+  meeting_processed @map("meeting.processed")
+
+  @@map("automation_event_type")
+}
+
 model User {
   id            String         @id @default(uuid()) @db.Uuid
   email         String         @unique
@@ -202,22 +208,35 @@ model Note {
 }
 
 model SummaryVersion {
-  id                String       @id
-  meetingId         String       @map("meeting_id")
-  templateId        String       @map("template_id")
+  id                String                  @id
+  meetingId         String                  @map("meeting_id")
+  templateId        String                  @map("template_id")
   summary           String
-  openQuestionsJson Json         @map("open_questions_json")
-  topicsJson        Json         @map("topics_json")
-  revision          Int          @default(1)
-  createdAt         DateTime     @default(now()) @map("created_at")
-  updatedAt         DateTime     @updatedAt @map("updated_at")
-  meeting           Meeting      @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  openQuestionsJson Json                    @map("open_questions_json")
+  topicsJson        Json                    @map("topics_json")
+  revision          Int                     @default(1)
+  createdAt         DateTime                @default(now()) @map("created_at")
+  updatedAt         DateTime                @updatedAt @map("updated_at")
+  meeting           Meeting                 @relation(fields: [meetingId], references: [id], onDelete: Cascade)
   decisions         Decision[]
   actionItems       ActionItem[]
+  outboxEvents      AutomationOutboxEvent[]
 
   @@unique([id, meetingId])
   @@index([meetingId, createdAt(sort: Desc)])
   @@map("summary_versions")
+}
+
+model AutomationOutboxEvent {
+  id               String              @id @default(uuid()) @db.Uuid
+  eventType        AutomationEventType @map("event_type")
+  summaryVersionId String              @map("summary_version_id")
+  summaryRevision  Int                 @map("summary_revision")
+  createdAt        DateTime            @default(now()) @map("created_at")
+  summaryVersion   SummaryVersion      @relation(fields: [summaryVersionId], references: [id], onDelete: Cascade)
+
+  @@unique([summaryVersionId, summaryRevision, eventType], map: "automation_outbox_events_summary_revision_key")
+  @@map("automation_outbox_events")
 }
 
 model Decision {
