@@ -238,7 +238,7 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
     });
   }
 
-  it("MCP stdio anuncia apenas busca, retorna fonte autorizada e respeita logout no mesmo processo", async () => {
+  it("MCP stdio anuncia as ferramentas somente leitura e respeita logout no mesmo processo", async () => {
     const s = await seedScenario();
     const client = new Client({ name: "pauta-integration", version: "1.0.0" });
     const transport = mcpTransport(s.workspaceId, s.owner.accessToken);
@@ -247,8 +247,13 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
     try {
       await client.connect(transport);
       const { tools } = await client.listTools();
-      expect(tools.map((tool) => tool.name)).toEqual(["search_meetings"]);
-      expect(tools[0]?.annotations?.readOnlyHint).toBe(true);
+      expect(tools.map((tool) => tool.name).sort()).toEqual([
+        "get_meeting",
+        "list_action_items",
+        "list_decisions",
+        "search_meetings",
+      ]);
+      expect(tools.every((tool) => tool.annotations?.readOnlyHint === true)).toBe(true);
       const request = {
         name: "search_meetings",
         arguments: { query: `prazo do contrato ${QUERY_CANARY}` },
@@ -283,6 +288,178 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
       for (const value of [QUERY_CANARY, "quinze de março", s.owner.accessToken]) {
         expect(logs).not.toContain(value);
       }
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("MCP stdio lê detalhes e lista itens confirmados da versão atual com paginação", async () => {
+    const s = await seedScenario();
+    const note = await app.inject({
+      method: "PUT",
+      url: `/v1/meetings/${s.openMeetingId}/notes`,
+      headers: { authorization: `Bearer ${s.member.accessToken}` },
+      payload: { content: "Nota sintética fora da projeção" },
+    });
+    expect(note.statusCode).toBeLessThan(300);
+
+    for (const version of ["old", "current"]) {
+      const summary = await app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${s.openMeetingId}/summary`,
+        headers: { authorization: `Bearer ${s.member.accessToken}` },
+        payload: {
+          summaryVersionId: `version-${version}`,
+          templateId: "technical",
+          summary: version === "current" ? "Renovação em março." : "Resumo anterior.",
+          decisions: [
+            { id: `${version}-a`, text: "Aprovar", segmentIds: ["seg-prazo"], status: "confirmed" },
+            {
+              id: `${version}-b`,
+              text: "Pendente",
+              segmentIds: ["seg-prazo"],
+              status: "pending_review",
+            },
+            { id: `${version}-c`, text: "Agendar", segmentIds: ["seg-prazo"], status: "confirmed" },
+            {
+              id: `${version}-d`,
+              text: "Descartada",
+              segmentIds: ["seg-prazo"],
+              status: "dismissed",
+            },
+          ],
+          actionItems: [
+            {
+              id: `${version}-task`,
+              title: "Enviar minuta",
+              assignee: null,
+              dueDate: null,
+              segmentIds: ["seg-prazo"],
+              status: "confirmed",
+            },
+            {
+              id: `${version}-draft`,
+              title: "Tarefa pendente",
+              assignee: "Rui",
+              dueDate: null,
+              segmentIds: ["seg-prazo"],
+              status: "pending_review",
+            },
+          ],
+          topics: [],
+          openQuestions: [],
+        },
+      });
+      expect(summary.statusCode).toBe(201);
+    }
+    const client = new Client({ name: "pauta-integration", version: "1.0.0" });
+    const args = { meetingId: s.openMeetingId };
+    try {
+      await client.connect(mcpTransport(s.workspaceId, s.viewer.accessToken));
+      const detail = await client.callTool({ name: "get_meeting", arguments: args });
+      expect(detail.structuredContent).toEqual({
+        meeting: {
+          id: s.openMeetingId,
+          title: "Renovação do contrato",
+          type: "general",
+          status: "transcribed",
+          visibility: "workspace",
+          startedAt: "2026-12-07T10:00:00.000Z",
+          endedAt: null,
+          durationMs: 0,
+        },
+        summary: { id: "version-current", revision: 1, text: "Renovação em março." },
+      });
+      const first = await client.callTool({
+        name: "list_decisions",
+        arguments: { ...args, limit: 1 },
+      });
+      const summary = { id: "version-current", revision: 1 };
+      expect(first.structuredContent).toEqual({
+        meetingId: s.openMeetingId,
+        summary,
+        items: [{ id: "current-a", text: "Aprovar", segmentIds: ["seg-prazo"] }],
+        nextCursor: "current-a",
+      });
+      const second = await client.callTool({
+        name: "list_decisions",
+        arguments: { ...args, limit: 1, cursor: "current-a" },
+      });
+      expect(second.structuredContent).toEqual({
+        meetingId: s.openMeetingId,
+        summary,
+        items: [{ id: "current-c", text: "Agendar", segmentIds: ["seg-prazo"] }],
+        nextCursor: null,
+      });
+      const tasks = await client.callTool({ name: "list_action_items", arguments: args });
+      expect(tasks.structuredContent).toEqual({
+        meetingId: s.openMeetingId,
+        summary,
+        items: [
+          {
+            id: "current-task",
+            title: "Enviar minuta",
+            assignee: null,
+            dueDate: null,
+            segmentIds: ["seg-prazo"],
+          },
+        ],
+        nextCursor: null,
+      });
+      const meetingId = await putMeeting(
+        s.member.accessToken,
+        s.workspaceId,
+        "Sem resumo",
+        "workspace",
+        [],
+      );
+      const empty = await client.callTool({ name: "list_action_items", arguments: { meetingId } });
+      expect(empty.structuredContent).toEqual({
+        meetingId,
+        summary: null,
+        items: [],
+        nextCursor: null,
+      });
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("MCP stdio mantém as leituras no workspace configurado e revalida acesso a cada chamada", async () => {
+    const s = await seedScenario();
+    await addMember(s.outsider.accessToken, s.otherWorkspaceId, "leitora@example.com", "viewer");
+    const sharing = (visibility: string, sharedWithUserIds: string[], baseRevision: number) =>
+      app.inject({
+        method: "PUT",
+        url: `/v1/meetings/${s.privateMeetingId}/sharing`,
+        headers: { authorization: `Bearer ${s.member.accessToken}` },
+        payload: { visibility, sharedWithUserIds, baseRevision },
+      });
+    const client = new Client({ name: "pauta-integration", version: "1.0.0" });
+    const names = ["get_meeting", "list_decisions", "list_action_items"] as const;
+    const read = (name: (typeof names)[number], meetingId: string) =>
+      client.callTool({ name, arguments: { meetingId } });
+    try {
+      await client.connect(mcpTransport(s.workspaceId, s.viewer.accessToken));
+      expect((await sharing("shared", [s.viewer.user.id], 1)).statusCode).toBe(200);
+      for (const name of names) {
+        expect((await read(name, s.privateMeetingId)).isError).toBeFalsy();
+      }
+      expect((await sharing("private", [], 2)).statusCode).toBe(200);
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom(...names),
+          fc.constantFrom(s.privateMeetingId, s.foreignMeetingId, "reuniao-inexistente"),
+          async (name, meetingId) => {
+            const denied = await read(name, meetingId);
+            expect(denied.isError).toBe(true);
+            expect(denied.structuredContent).toBeUndefined();
+            expect(denied.content).toEqual([{ type: "text", text: "Reunião Pauta indisponível." }]);
+          },
+        ),
+        { examples: names.map((name) => [name, s.foreignMeetingId]), numRuns: 20 },
+      );
     } finally {
       await client.close();
     }
