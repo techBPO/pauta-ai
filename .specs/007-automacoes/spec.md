@@ -18,3 +18,10 @@ Uma regra cadastrada por formulário reage ao processamento de uma reunião, pre
 ## Aceite
 
 Com uma reunião sintética, uma regra prepara uma ação. Reenvios concorrentes, reinício do worker e retries preservam a identidade da execução. Sem aprovação válida, com acesso revogado ou após edição da revisão aprovada, o destino recebe zero chamadas. Após uma aprovação válida, um conector simulado recebe a ação esperada e o histórico mostra o resultado. Usar PostgreSQL e Redis descartáveis nos testes.
+
+## Fatia 2
+
+- `POST /v1/automations` cria uma regra. `GET /v1/automations?workspaceId=…` lista e `PUT /v1/automations/:id?workspaceId=…` atualiza por `baseRevision`. A regra declara uma ação, um tipo opcional de reunião e filtros opcionais por decisão ou tarefa confirmada.
+- `GET /v1/automation-runs?workspaceId=…` lista as execuções das reuniões que o solicitante pode ler. `POST /v1/automation-runs/:id/approve` aceita a aprovação da pessoa proprietária da reunião com permissão de escrita. Mudança de regra, desativação ou nova revisão de resumo invalida a execução anterior. Ativar regras afeta eventos futuros.
+- A fila carrega somente o ID do evento. A criação das execuções e o registro de processamento são atômicos no PostgreSQL. O publicador volta a oferecer eventos sem processamento após cinco minutos. O BullMQ mantém na fila de falhas os jobs que esgotam cinco tentativas. A aprovação é persistida, e o envio por conectores começa na Fatia 3, quando a configuração do destino deve integrar a revisão aprovada.
+- Em desenvolvimento, `docker compose -f infra/docker-compose.yml up -d redis` inicia o Redis 7. Execute `pnpm --filter @pauta/worker start` com `DATABASE_URL` e `PAUTA_REDIS_URL` configuradas. O teste com a fila real usa `PAUTA_TEST_REDIS_URL` apontando para Redis descartável em loopback ao rodar a integração da API.

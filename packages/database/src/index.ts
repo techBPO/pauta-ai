@@ -35,6 +35,11 @@ export interface DatabaseHandle {
 
 export type TransactionClient = Prisma.TransactionClient;
 
+export const latestSummaryOrder = [
+  { createdAt: "desc" },
+  { id: "desc" },
+] satisfies Prisma.SummaryVersionOrderByWithRelationInput[];
+
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }

@@ -7,6 +7,7 @@ import type { EmbeddingProvider } from "./lib/embeddings.ts";
 import { createRequireAuth } from "./plugins/auth.ts";
 import { registerSafeRequestLogging } from "./plugins/logger.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
+import { registerAutomationRoutes } from "./routes/automations.ts";
 import { registerHealthRoutes } from "./routes/health.ts";
 import { registerMeetingRoutes } from "./routes/meetings.ts";
 import { registerSearchRoutes } from "./routes/search.ts";
@@ -108,6 +109,7 @@ export function buildServer(options: BuildServerOptions): FastifyInstance {
 
   registerHealthRoutes(app);
   registerAuthRoutes(app, { prisma, config, requireAuth });
+  registerAutomationRoutes(app, { prisma, requireAuth });
   registerWorkspaceRoutes(app, { prisma, requireAuth });
   registerMeetingRoutes(app, { prisma, requireAuth, embeddingIndexer });
   registerSearchRoutes(app, { prisma, requireAuth, embeddingProvider, logger: safeLogger });

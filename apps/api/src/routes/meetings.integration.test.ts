@@ -176,6 +176,8 @@ describe("@pauta/api (PostgreSQL integration — meetings sync, sharing & deleti
                 summary_version_id: summaryVersionId,
                 summary_revision: index + 1,
                 created_at: expect.any(String),
+                next_queue_at: expect.any(String),
+                processed_at: null,
               },
             })),
           );
