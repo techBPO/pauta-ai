@@ -1,3 +1,6 @@
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   assertDisposableDatabaseUrl,
   createDatabaseClient,
@@ -42,6 +45,7 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
   let db: DatabaseHandle;
   let app: FastifyInstance;
   let logLines: string[];
+  let apiUrl: string;
 
   beforeAll(async () => {
     db = createDatabaseClient(TEST_CONFIG.databaseUrl);
@@ -51,7 +55,7 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
       config: TEST_CONFIG,
       logSink: (line) => logLines.push(line),
     });
-    await app.ready();
+    apiUrl = await app.listen({ host: "127.0.0.1", port: 0 });
   });
 
   beforeEach(async () => {
@@ -220,6 +224,112 @@ describe("@pauta/api (PostgreSQL integration — busca textual e revalidação, 
       foreignMeetingId,
     };
   }
+
+  function mcpTransport(workspaceId: string, token: string) {
+    return new StdioClientTransport({
+      command: process.execPath,
+      args: [fileURLToPath(new URL("../mcp/main.ts", import.meta.url))],
+      env: {
+        PAUTA_MCP_API_URL: apiUrl,
+        PAUTA_MCP_WORKSPACE_ID: workspaceId,
+        PAUTA_MCP_ACCESS_TOKEN: token,
+      },
+      stderr: "pipe",
+    });
+  }
+
+  it("MCP stdio anuncia apenas busca, retorna fonte autorizada e respeita logout no mesmo processo", async () => {
+    const s = await seedScenario();
+    const client = new Client({ name: "pauta-integration", version: "1.0.0" });
+    const transport = mcpTransport(s.workspaceId, s.owner.accessToken);
+    const stderr: string[] = [];
+    transport.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString("utf8")));
+    try {
+      await client.connect(transport);
+      const { tools } = await client.listTools();
+      expect(tools.map((tool) => tool.name)).toEqual(["search_meetings"]);
+      expect(tools[0]?.annotations?.readOnlyHint).toBe(true);
+      const request = {
+        name: "search_meetings",
+        arguments: { query: `prazo do contrato ${QUERY_CANARY}` },
+      };
+      const result = await client.callTool(request);
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        items: [
+          {
+            meetingId: s.openMeetingId,
+            meetingTitle: "Renovação do contrato",
+            meetingStartedAt: "2026-12-07T10:00:00.000Z",
+            segmentId: "seg-prazo",
+            startMs: 65_000,
+            endMs: 69_000,
+            text: "O prazo do contrato ficou para quinze de março.",
+            truncated: false,
+          },
+        ],
+      });
+
+      const logout = await app.inject({
+        method: "POST",
+        url: "/v1/auth/logout",
+        headers: { authorization: `Bearer ${s.owner.accessToken}` },
+      });
+      expect(logout.statusCode).toBe(204);
+      const denied = await client.callTool(request);
+      expect(denied.isError).toBe(true);
+      expect(denied.structuredContent).toBeUndefined();
+      const logs = [...logLines, ...stderr].join("\n");
+      for (const value of [QUERY_CANARY, "quinze de março", s.owner.accessToken]) {
+        expect(logs).not.toContain(value);
+      }
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("MCP stdio mantém o resultado quando só mudam reuniões sem acesso e bloqueia após remoção do membro", async () => {
+    const s = await seedScenario();
+    const client = new Client({ name: "pauta-integration", version: "1.0.0" });
+    const request = {
+      name: "search_meetings",
+      arguments: { query: "prazo do contrato", limit: 1 },
+    };
+    try {
+      await client.connect(mcpTransport(s.workspaceId, s.viewer.accessToken));
+      await fc.assert(
+        fc.asyncProperty(fc.boolean(), fc.integer({ min: 0, max: 60_000 }), async (foreign, ms) => {
+          await putMeeting(
+            foreign ? s.outsider.accessToken : s.member.accessToken,
+            foreign ? s.otherWorkspaceId : s.workspaceId,
+            "Reunião fora do escopo",
+            foreign ? "workspace" : "private",
+            [{ id: createLocalId(), startMs: ms, text: "Prazo do contrato. Prazo do contrato." }],
+          );
+          const result = await client.callTool(request);
+          expect(result.isError).toBeFalsy();
+          expect(result.structuredContent).toEqual({
+            items: [
+              expect.objectContaining({ meetingId: s.openMeetingId, segmentId: "seg-prazo" }),
+            ],
+          });
+        }),
+        { numRuns: 20 },
+      );
+
+      const removed = await app.inject({
+        method: "DELETE",
+        url: `/v1/workspaces/${s.workspaceId}/members/${s.viewer.user.id}`,
+        headers: { authorization: `Bearer ${s.owner.accessToken}` },
+      });
+      expect(removed.statusCode).toBe(204);
+      const denied = await client.callTool(request);
+      expect(denied.isError).toBe(true);
+      expect(denied.structuredContent).toBeUndefined();
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
 
   it("encontra o fato do segmento final com timestamp e título da fonte, ignora parcial e não loga conteúdo", async () => {
     const s = await seedScenario();
