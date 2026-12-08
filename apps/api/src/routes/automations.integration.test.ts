@@ -10,6 +10,7 @@ const databaseUrl = process.env.DATABASE_URL;
 assertDisposableDatabaseUrl(databaseUrl);
 const redisUrl = process.env.PAUTA_TEST_REDIS_URL;
 const webhookKey = Buffer.alloc(32, 7);
+const clickupKey = Buffer.alloc(32, 9);
 const signingSecret = "CANARIO_HMAC_WEBHOOK_SINTETICO_007";
 const webhookUrl = "https://receiver.example/private-path-canary";
 
@@ -32,6 +33,7 @@ describe("automações (PostgreSQL)", () => {
         refreshTokenTtlSec: 3600,
         refreshGraceWindowSec: 15,
         webhookKey,
+        clickupKey,
       },
       logSink: (line) => logs.push(line),
     });
@@ -161,7 +163,11 @@ describe("automações (PostgreSQL)", () => {
         status: string;
         approvedAt: string | null;
         webhookOrigin: string | null;
-        delivery: { status: string; httpStatus: number | null } | null;
+        delivery: {
+          status: string;
+          httpStatus: number | null;
+          externalTaskId: string | null;
+        } | null;
       }>;
     }
     return {
@@ -177,6 +183,144 @@ describe("automações (PostgreSQL)", () => {
       listRuns,
     };
   }
+
+  it.skipIf(!redisUrl)(
+    "cria no ClickUp uma única tarefa com responsável confirmado",
+    async () => {
+      const endpoint = new URL(redisUrl ?? "");
+      expect(endpoint.hostname).toBe("127.0.0.1");
+      const f = await fixture();
+      const accessToken = "CANARIO_TOKEN_CLICKUP_SINTETICO";
+      await f.createRule({
+        action: "clickup",
+        clickup: {
+          workspaceId: "101",
+          listId: "202",
+          accessToken,
+        },
+      });
+
+      const rules = await app.inject({ method: "GET", url: f.rulesUrl, headers: f.headers });
+      expect(rules.json().items).toContainEqual(
+        expect.objectContaining({
+          clickup: { workspaceId: "101", listId: "202" },
+        }),
+      );
+      expect(rules.body).not.toContain(accessToken);
+
+      const { startAutomationWorker } = await import("@pauta/worker");
+      const posts: unknown[] = [];
+      let malformedResponse = false;
+      const clickupFetch: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        expect(url.origin).toBe("https://api.clickup.com");
+        expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${accessToken}`);
+        expect(init?.redirect).toBe("error");
+        switch (url.pathname) {
+          case "/api/v2/list/202":
+            return Response.json({ id: "202", space: { id: "303" } });
+          case "/api/v2/team/101/space":
+            return Response.json({ spaces: [{ id: "303" }] });
+          case "/api/v2/list/202/member":
+            return Response.json({ members: [{ id: 404 }] });
+          case "/api/v2/list/202/task":
+            expect(init?.method).toBe("POST");
+            posts.push(JSON.parse(String(init?.body)));
+            return Response.json(malformedResponse ? {} : { id: "task_007" });
+          default:
+            throw new Error("Rota ClickUp inesperada no teste.");
+        }
+      };
+      const settings = {
+        prisma: db.prisma,
+        redisUrl: endpoint.href,
+        queuePrefix: `pauta-test-${createLocalId()}`,
+        pollIntervalMs: 50,
+        clickupKey,
+        clickupFetch,
+        logger: createSafeLogger((line) => logs.push(line)),
+      };
+
+      const worker = startAutomationWorker(settings);
+      let firstRunId: string;
+      try {
+        await f.saveSummary();
+        await expect.poll(async () => (await f.listRuns()).length).toBe(1);
+        const [run] = await f.listRuns();
+        if (!run) throw new Error("Execução ClickUp de teste ausente.");
+        firstRunId = run.id;
+        const approveUrl = `/v1/automation-runs/${run.id}/approve`;
+        const noAssignee = await app.inject({
+          method: "POST",
+          url: approveUrl,
+          headers: f.headers,
+        });
+        expect(noAssignee.statusCode).toBe(400);
+        expect((await f.listRuns())[0]?.status).toBe("pending_approval");
+        expect(posts).toEqual([]);
+
+        const approve = () =>
+          app.inject({
+            method: "POST",
+            url: approveUrl,
+            headers: f.headers,
+            payload: { clickupAssigneeId: "404" },
+          });
+        for (const response of await Promise.all([approve(), approve(), approve()])) {
+          expect(response.statusCode).toBe(200);
+        }
+        await expect
+          .poll(async () => (await f.listRuns())[0]?.delivery?.externalTaskId)
+          .toBe("task_007");
+        expect(posts).toEqual([
+          {
+            name: f.item.title,
+            assignees: [404],
+            description: `Pauta run ${run.id}`,
+          },
+        ]);
+        const changed = await app.inject({
+          method: "POST",
+          url: approveUrl,
+          headers: f.headers,
+          payload: { clickupAssigneeId: "405" },
+        });
+        expect(changed.statusCode).toBe(409);
+      } finally {
+        await worker.close();
+      }
+
+      const restarted = startAutomationWorker(settings);
+      try {
+        malformedResponse = true;
+        await f.saveSummary(1);
+        await expect.poll(async () => (await f.listRuns()).length).toBe(2);
+        const next = (await f.listRuns()).find((run) => run.id !== firstRunId);
+        if (!next) throw new Error("Segunda execução ClickUp ausente.");
+        expect(
+          (
+            await app.inject({
+              method: "POST",
+              url: `/v1/automation-runs/${next.id}/approve`,
+              headers: f.headers,
+              payload: { clickupAssigneeId: "404" },
+            })
+          ).statusCode,
+        ).toBe(200);
+        await expect
+          .poll(
+            async () => (await f.listRuns()).find((run) => run.id === next.id)?.delivery?.status,
+          )
+          .toBe("uncertain");
+        expect(posts).toHaveLength(2);
+        expect(logs.join("\n")).not.toContain(accessToken);
+        expect(logs.join("\n")).not.toContain(f.item.title);
+      } finally {
+        await restarted.close();
+      }
+    },
+    25_000,
+  );
 
   it.skipIf(!redisUrl)(
     "entrega somente após a aprovação, assina o payload e preserva o histórico no restart",
@@ -274,6 +418,47 @@ describe("automações (PostgreSQL)", () => {
     },
     25_000,
   );
+
+  it("cancela uma aprovação obsoleta antes de consultar o ClickUp", async () => {
+    const f = await fixture();
+    await f.createRule({
+      action: "clickup",
+      clickup: {
+        workspaceId: "101",
+        listId: "202",
+        accessToken: "CANARIO_TOKEN_CLICKUP_SINTETICO",
+      },
+    });
+    const { deliverClickup, processAutomationEvent } = await import("@pauta/worker");
+    await processAutomationEvent(db.prisma, await f.saveSummary());
+    const [run] = await f.listRuns();
+    if (!run) throw new Error("Execução de teste ausente.");
+    const authorized = await app.inject({
+      method: "POST",
+      url: `/v1/automation-runs/${run.id}/approve`,
+      headers: f.headers,
+      payload: { clickupAssigneeId: "404" },
+    });
+    expect(authorized.statusCode).toBe(200);
+    await f.saveSummary(1);
+
+    const requests: string[] = [];
+    await deliverClickup(db.prisma, run.id, clickupKey, async (input, init) => {
+      requests.push(init?.method ?? "GET");
+      switch (new URL(String(input)).pathname) {
+        case "/api/v2/list/202":
+          return Response.json({ id: "202", space: { id: "303" } });
+        case "/api/v2/team/101/space":
+          return Response.json({ spaces: [{ id: "303" }] });
+        case "/api/v2/list/202/member":
+          return Response.json({ members: [{ id: 404 }] });
+        default:
+          return Response.json({ id: "unexpected-task" });
+      }
+    });
+    expect(requests).toEqual([]);
+    expect((await f.listRuns())[0]?.delivery?.status).toBe("cancelled");
+  });
 
   it("cancela a entrega de uma revisão alterada e não reenvia uma tentativa incerta", async () => {
     const f = await fixture();

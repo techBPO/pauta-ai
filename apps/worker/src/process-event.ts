@@ -56,7 +56,14 @@ export async function processAutomationEvent(prisma: PrismaClient, eventId: stri
           ...(summary.decisions.length === 0 && { requiresDecision: false }),
           ...(summary.actionItems.length === 0 && { requiresActionItem: false }),
         },
-        select: { id: true, revision: true, action: true, webhookOrigin: true },
+        select: {
+          id: true,
+          revision: true,
+          action: true,
+          webhookOrigin: true,
+          clickupWorkspaceId: true,
+          clickupListId: true,
+        },
       });
 
       const runs: Prisma.AutomationRunCreateManyInput[] = rules.flatMap((rule) => {
@@ -68,6 +75,8 @@ export async function processAutomationEvent(prisma: PrismaClient, eventId: stri
           action: rule.action,
           itemKey,
           webhookOrigin: rule.webhookOrigin,
+          clickupWorkspaceId: rule.clickupWorkspaceId,
+          clickupListId: rule.clickupListId,
         }));
       });
       if (runs.length > 0) {
