@@ -56,7 +56,7 @@ export async function processAutomationEvent(prisma: PrismaClient, eventId: stri
           ...(summary.decisions.length === 0 && { requiresDecision: false }),
           ...(summary.actionItems.length === 0 && { requiresActionItem: false }),
         },
-        select: { id: true, revision: true, action: true },
+        select: { id: true, revision: true, action: true, webhookOrigin: true },
       });
 
       const runs: Prisma.AutomationRunCreateManyInput[] = rules.flatMap((rule) => {
@@ -67,6 +67,7 @@ export async function processAutomationEvent(prisma: PrismaClient, eventId: stri
           ruleRevision: rule.revision,
           action: rule.action,
           itemKey,
+          webhookOrigin: rule.webhookOrigin,
         }));
       });
       if (runs.length > 0) {

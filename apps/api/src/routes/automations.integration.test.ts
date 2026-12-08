@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { assertDisposableDatabaseUrl, createDatabaseClient } from "@pauta/database";
 import { createLocalId, createSafeLogger } from "@pauta/shared";
 import fc from "fast-check";
@@ -8,6 +9,9 @@ import { buildServer } from "../server.ts";
 const databaseUrl = process.env.DATABASE_URL;
 assertDisposableDatabaseUrl(databaseUrl);
 const redisUrl = process.env.PAUTA_TEST_REDIS_URL;
+const webhookKey = Buffer.alloc(32, 7);
+const signingSecret = "CANARIO_HMAC_WEBHOOK_SINTETICO_007";
+const webhookUrl = "https://receiver.example/private-path-canary";
 
 describe("automações (PostgreSQL)", () => {
   let app: FastifyInstance;
@@ -27,6 +31,7 @@ describe("automações (PostgreSQL)", () => {
         accessTokenTtlSec: 900,
         refreshTokenTtlSec: 3600,
         refreshGraceWindowSec: 15,
+        webhookKey,
       },
       logSink: (line) => logs.push(line),
     });
@@ -155,6 +160,8 @@ describe("automações (PostgreSQL)", () => {
         actionItemId: string | null;
         status: string;
         approvedAt: string | null;
+        webhookOrigin: string | null;
+        delivery: { status: string; httpStatus: number | null } | null;
       }>;
     }
     return {
@@ -170,6 +177,169 @@ describe("automações (PostgreSQL)", () => {
       listRuns,
     };
   }
+
+  it.skipIf(!redisUrl)(
+    "entrega somente após a aprovação, assina o payload e preserva o histórico no restart",
+    async () => {
+      const endpoint = new URL(redisUrl ?? "");
+      expect(endpoint.hostname).toBe("127.0.0.1");
+      const f = await fixture();
+      const rule = await f.createRule({ webhook: { url: webhookUrl, signingSecret } });
+      const listed = await app.inject({ method: "GET", url: f.rulesUrl, headers: f.headers });
+      expect(listed.json().items).toContainEqual(
+        expect.objectContaining({
+          id: rule.id,
+          webhookOrigin: "https://receiver.example",
+        }),
+      );
+      expect(listed.body).not.toContain("private-path-canary");
+      expect(listed.body).not.toContain(signingSecret);
+
+      const sent: Array<{ url: string; body: string; headers: Record<string, string> }> = [];
+      const { startAutomationWorker } = await import("@pauta/worker");
+      const options = {
+        prisma: db.prisma,
+        redisUrl: endpoint.href,
+        queuePrefix: `pauta-test-${createLocalId()}`,
+        pollIntervalMs: 50,
+        webhookKey,
+        prepareWebhook: async (url: string) => ({
+          kind: "ready" as const,
+          async send(body: string, headers: Record<string, string>) {
+            sent.push({ url, body, headers });
+            return 204;
+          },
+        }),
+        logger: createSafeLogger((line) => logs.push(line)),
+      };
+      const worker = startAutomationWorker(options);
+      let deliveredRunId: string;
+      try {
+        await f.saveSummary();
+        await expect.poll(async () => (await f.listRuns()).length).toBe(1);
+        const [run] = await f.listRuns();
+        if (!run) throw new Error("Execução de teste ausente.");
+        deliveredRunId = run.id;
+        expect(run).toMatchObject({
+          status: "pending_approval",
+          webhookOrigin: "https://receiver.example",
+        });
+        expect(sent).toEqual([]);
+        const approve = () =>
+          app.inject({
+            method: "POST",
+            url: `/v1/automation-runs/${run.id}/approve`,
+            headers: f.headers,
+          });
+        for (const response of await Promise.all([approve(), approve(), approve()])) {
+          expect(response.statusCode).toBe(200);
+        }
+        await expect.poll(async () => (await f.listRuns())[0]?.delivery?.status).toBe("delivered");
+      } finally {
+        await worker.close();
+      }
+
+      const restarted = startAutomationWorker(options);
+      try {
+        await f.saveSummary(1);
+        await expect.poll(async () => (await f.listRuns()).length).toBe(2);
+        expect(await f.listRuns()).toContainEqual(
+          expect.objectContaining({
+            id: deliveredRunId,
+            delivery: expect.objectContaining({ status: "delivered", httpStatus: 204 }),
+          }),
+        );
+        expect(sent).toHaveLength(1);
+        const [delivery] = sent;
+        if (!delivery) throw new Error("Entrega de teste ausente.");
+        expect(delivery.url).toBe(webhookUrl);
+        expect(JSON.parse(delivery.body)).toEqual({
+          id: deliveredRunId,
+          type: "meeting.processed",
+          meetingId: f.meetingId,
+          summaryVersionId: expect.any(String),
+          summaryRevision: 1,
+        });
+        const timestamp = delivery.headers["x-pauta-timestamp"];
+        expect(timestamp).toMatch(/^\d+$/);
+        const expected = createHmac("sha256", signingSecret)
+          .update(`${timestamp}.${deliveredRunId}.${delivery.body}`)
+          .digest("hex");
+        expect(delivery.headers["x-pauta-signature"]).toBe(`sha256=${expected}`);
+        expect(delivery.headers["x-pauta-delivery-id"]).toBe(deliveredRunId);
+        expect(logs.join("\n")).not.toMatch(/CANARIO|private-path-canary/);
+      } finally {
+        await restarted.close();
+      }
+    },
+    25_000,
+  );
+
+  it("cancela a entrega de uma revisão alterada e não reenvia uma tentativa incerta", async () => {
+    const f = await fixture();
+    await f.createRule({ webhook: { url: webhookUrl, signingSecret } });
+    const { deliverWebhook, processAutomationEvent } = await import("@pauta/worker");
+    const original = await f.saveSummary();
+    await processAutomationEvent(db.prisma, original);
+    const [stale] = await f.listRuns();
+    if (!stale) throw new Error("Execução de teste ausente.");
+    const approve = (id: string) =>
+      app.inject({
+        method: "POST",
+        url: `/v1/automation-runs/${id}/approve`,
+        headers: f.headers,
+      });
+    expect((await approve(stale.id)).statusCode).toBe(200);
+
+    let nextEvent = "";
+    let sends = 0;
+    await deliverWebhook(db.prisma, stale.id, webhookKey, async () => {
+      nextEvent = await f.saveSummary(1);
+      return {
+        kind: "ready",
+        async send() {
+          sends += 1;
+          return 204;
+        },
+      };
+    });
+    expect(sends).toBe(0);
+    expect(await f.listRuns()).toContainEqual(
+      expect.objectContaining({
+        id: stale.id,
+        delivery: expect.objectContaining({ status: "cancelled", httpStatus: null }),
+      }),
+    );
+
+    await processAutomationEvent(db.prisma, nextEvent);
+    const next = (await f.listRuns()).find((run) => run.id !== stale.id);
+    if (!next) throw new Error("Segunda execução de teste ausente.");
+    expect((await approve(next.id)).statusCode).toBe(200);
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 2, max: 5 }), async (copies) => {
+        await Promise.all(
+          Array.from({ length: copies }, () =>
+            deliverWebhook(db.prisma, next.id, webhookKey, async () => ({
+              kind: "ready",
+              async send() {
+                sends += 1;
+                throw new Error("CANARIO_FALHA_SINTETICA_WEBHOOK");
+              },
+            })),
+          ),
+        );
+        expect(sends).toBe(1);
+        expect(await f.listRuns()).toContainEqual(
+          expect.objectContaining({
+            id: next.id,
+            delivery: expect.objectContaining({ status: "uncertain", httpStatus: null }),
+          }),
+        );
+      }),
+      { numRuns: 6 },
+    );
+    expect(logs.join("\n")).not.toContain("CANARIO_FALHA_SINTETICA_WEBHOOK");
+  }, 20_000);
 
   it("só gestores configuram regras e a leitura e aprovação respeitam a reunião", async () => {
     const f = await fixture();

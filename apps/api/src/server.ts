@@ -109,7 +109,7 @@ export function buildServer(options: BuildServerOptions): FastifyInstance {
 
   registerHealthRoutes(app);
   registerAuthRoutes(app, { prisma, config, requireAuth });
-  registerAutomationRoutes(app, { prisma, requireAuth });
+  registerAutomationRoutes(app, { prisma, requireAuth, webhookKey: config.webhookKey });
   registerWorkspaceRoutes(app, { prisma, requireAuth });
   registerMeetingRoutes(app, { prisma, requireAuth, embeddingIndexer });
   registerSearchRoutes(app, { prisma, requireAuth, embeddingProvider, logger: safeLogger });

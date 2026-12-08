@@ -1,11 +1,17 @@
+import { randomUUID } from "node:crypto";
 import {
   acquireMeetingAdvisoryLock,
   acquireWorkspaceRowLock,
   acquireWorkspaceShareLock,
+  isCurrentAutomationRun,
   latestSummaryOrder,
   type Prisma,
   type PrismaClient,
+  parseWebhookUrl,
+  readWebhookConfig,
+  sealWebhookConfig,
   type TransactionClient,
+  type WebhookConfig,
 } from "@pauta/database";
 import { createApiError, MEETING_TYPES, type WorkspaceRole } from "@pauta/shared";
 import type { FastifyInstance } from "fastify";
@@ -26,6 +32,21 @@ const ruleSchema = z.strictObject({
   requiresDecision: z.boolean().default(false),
   requiresActionItem: z.boolean().default(false),
   enabled: z.boolean().default(true),
+  webhook: z
+    .strictObject({
+      url: z.string().transform((value, ctx) => {
+        const url = parseWebhookUrl(value);
+        if (url) return url.href;
+        ctx.addIssue({ code: "custom", message: "Destino HTTPS inválido." });
+        return z.NEVER;
+      }),
+      signingSecret: z
+        .string()
+        .max(256)
+        .refine((value) => Buffer.byteLength(value) >= 32),
+    })
+    .nullable()
+    .optional(),
 });
 const createRuleSchema = ruleSchema.extend({ workspaceId: z.uuid() });
 const updateRuleSchema = ruleSchema.extend({
@@ -42,6 +63,7 @@ const ruleSelect = {
   requiresActionItem: true,
   enabled: true,
   revision: true,
+  webhookOrigin: true,
 } satisfies Prisma.AutomationRuleSelect;
 
 const runSelect = {
@@ -52,6 +74,12 @@ const runSelect = {
   ruleRevision: true,
   action: true,
   itemKey: true,
+  webhookOrigin: true,
+  deliveryStatus: true,
+  deliveryAttempts: true,
+  deliveryCode: true,
+  deliveryHttpStatus: true,
+  deliveryEndedAt: true,
   rule: { select: { workspaceId: true, enabled: true, revision: true } },
   event: {
     select: {
@@ -78,12 +106,6 @@ type Run = Prisma.AutomationRunGetPayload<{ select: typeof runSelect }>;
 
 function serializeRun(run: Run) {
   const { summaryVersion, summaryRevision } = run.event;
-  const isCurrent =
-    run.rule.enabled &&
-    run.rule.revision === run.ruleRevision &&
-    run.rule.workspaceId === summaryVersion.meeting.workspaceId &&
-    summaryVersion.revision === summaryRevision &&
-    summaryVersion.meeting.summaryVersions[0]?.id === summaryVersion.id;
 
   return {
     id: run.id,
@@ -96,8 +118,39 @@ function serializeRun(run: Run) {
     actionItemId: run.itemKey || null,
     createdAt: run.createdAt.toISOString(),
     approvedAt: run.approvedAt?.toISOString() ?? null,
-    status: isCurrent ? (run.approvedAt ? "approved" : "pending_approval") : "superseded",
+    webhookOrigin: run.webhookOrigin,
+    delivery: run.deliveryStatus
+      ? {
+          status: run.deliveryStatus,
+          attempts: run.deliveryAttempts,
+          code: run.deliveryCode,
+          httpStatus: run.deliveryHttpStatus,
+          endedAt: run.deliveryEndedAt?.toISOString() ?? null,
+        }
+      : null,
+    status: isCurrentAutomationRun(run)
+      ? run.approvedAt
+        ? "approved"
+        : "pending_approval"
+      : "superseded",
   } as const;
+}
+
+function encryptedDestination(key: Buffer, id: string, config: WebhookConfig) {
+  return {
+    webhookOrigin: new URL(config.url).origin,
+    webhookConfigBox: sealWebhookConfig(key, id, config),
+  };
+}
+
+function sameWebhook(key: Buffer, id: string, box: string | null, config: WebhookConfig) {
+  if (!box) return false;
+  try {
+    const existing = readWebhookConfig(key, id, box);
+    return existing.url === config.url && existing.signingSecret === config.signingSecret;
+  } catch {
+    return false;
+  }
 }
 
 function paginate<T extends { id: string }>(rows: T[], limit: number) {
@@ -129,13 +182,22 @@ const forbiddenRule = createApiError("forbidden", "Sem permissão para gerenciar
 const invalidInput = createApiError("validation_error", "Dados de automação inválidos.");
 const staleRule = createApiError("stale_revision", "A regra foi alterada.");
 const staleRun = createApiError("stale_revision", "Esta execução foi substituída.");
+const webhookUnavailable = createApiError(
+  "webhook_unavailable",
+  "A configuração de webhooks está indisponível.",
+);
 
 export function registerAutomationRoutes(
   app: FastifyInstance,
   {
     prisma,
     requireAuth,
-  }: { prisma: PrismaClient; requireAuth: ReturnType<typeof createRequireAuth> },
+    webhookKey,
+  }: {
+    prisma: PrismaClient;
+    requireAuth: ReturnType<typeof createRequireAuth>;
+    webhookKey?: Buffer;
+  },
 ) {
   app.get("/v1/automations", async (req, reply) => {
     const auth = await requireAuth(req, reply);
@@ -167,22 +229,28 @@ export function registerAutomationRoutes(
     if (!auth) return;
     const parsed = createRuleSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send(invalidInput);
-    const { workspaceId } = parsed.data;
+    const { workspaceId, webhook, ...data } = parsed.data;
+    if (webhook && data.action !== "webhook") return reply.code(400).send(invalidInput);
 
     const outcome = await prisma.$transaction(async (tx) => {
       if (!(await acquireWorkspaceRowLock(tx, workspaceId))) return { error: 404 } as const;
       const role = await workspaceRole(tx, auth.userId, workspaceId);
       if (!role) return { error: 404 } as const;
       if (role !== "owner" && role !== "admin") return { error: 403 } as const;
+      if (webhook && !webhookKey) return { error: 503 } as const;
+      const id = randomUUID();
+      const destination =
+        webhook && webhookKey ? encryptedDestination(webhookKey, id, webhook) : {};
       const effectiveAt = await currentDatabaseTime(tx);
       const rule = await tx.automationRule.create({
-        data: { ...parsed.data, effectiveAt },
+        data: { id, workspaceId, ...data, ...destination, effectiveAt },
         select: ruleSelect,
       });
       return { rule };
     });
     if (outcome.error === 404) return reply.code(404).send(missingWorkspace);
     if (outcome.error === 403) return reply.code(403).send(forbiddenRule);
+    if (outcome.error === 503) return reply.code(503).send(webhookUnavailable);
     return reply.code(201).send(outcome);
   });
 
@@ -195,18 +263,26 @@ export function registerAutomationRoutes(
     if (!scope.success || !parsed.success) return reply.code(400).send(invalidInput);
     if (!isValidUuid(id)) return reply.code(404).send(missingRule);
     const { workspaceId } = scope.data;
-    const { baseRevision, ...data } = parsed.data;
+    const { baseRevision, webhook, ...data } = parsed.data;
+    if (webhook && data.action !== "webhook") return reply.code(400).send(invalidInput);
 
     const outcome = await prisma.$transaction(async (tx) => {
       if (!(await acquireWorkspaceRowLock(tx, workspaceId))) return { error: 404 } as const;
       const role = await workspaceRole(tx, auth.userId, workspaceId);
       if (!role) return { error: 404 } as const;
       if (role !== "owner" && role !== "admin") return { error: 403 } as const;
-      const current = await tx.automationRule.findUnique({
+      const stored = await tx.automationRule.findUnique({
         where: { id, workspaceId },
-        select: ruleSelect,
+        select: { ...ruleSelect, webhookConfigBox: true },
       });
-      if (!current) return { error: 404 } as const;
+      if (!stored) return { error: 404 } as const;
+      if (webhook && !webhookKey) return { error: 503 } as const;
+      const { webhookConfigBox, ...current } = stored;
+      const clearDestination = webhook === null || data.action !== "webhook";
+      const sameDestination =
+        webhook && webhookKey
+          ? sameWebhook(webhookKey, id, webhookConfigBox, webhook)
+          : !clearDestination || webhookConfigBox === null;
       const verdict = evaluateOptimisticRevision({
         baseRevision,
         currentRevision: current.revision,
@@ -216,14 +292,21 @@ export function registerAutomationRoutes(
           current.meetingType === data.meetingType &&
           current.requiresDecision === data.requiresDecision &&
           current.requiresActionItem === data.requiresActionItem &&
-          current.enabled === data.enabled,
+          current.enabled === data.enabled &&
+          sameDestination,
       });
       if (verdict === "conflict") return { error: 409 } as const;
       if (verdict === "noop") return { rule: current };
+      const destination =
+        webhook && webhookKey && !sameDestination
+          ? encryptedDestination(webhookKey, id, webhook)
+          : clearDestination
+            ? { webhookOrigin: null, webhookConfigBox: null }
+            : {};
       const effectiveAt = await currentDatabaseTime(tx);
       const rule = await tx.automationRule.update({
         where: { id },
-        data: { ...data, revision: { increment: 1 }, effectiveAt },
+        data: { ...data, ...destination, revision: { increment: 1 }, effectiveAt },
         select: ruleSelect,
       });
       return { rule };
@@ -231,6 +314,7 @@ export function registerAutomationRoutes(
     if (outcome.error === 404) return reply.code(404).send(missingRule);
     if (outcome.error === 403) return reply.code(403).send(forbiddenRule);
     if (outcome.error === 409) return reply.code(409).send(staleRule);
+    if (outcome.error === 503) return reply.code(503).send(webhookUnavailable);
     return outcome;
   });
 
@@ -294,10 +378,20 @@ export function registerAutomationRoutes(
       const current = serializeRun(run);
       if (current.status === "superseded") return { error: 409 } as const;
       if (current.status === "approved") return { run: current };
+      if (run.webhookOrigin && !webhookKey) return { error: 503 } as const;
+      const approvedAt = new Date();
+      const delivery =
+        run.webhookOrigin && run.action === "webhook"
+          ? {
+              deliveryStatus: "queued" as const,
+              deliveryNextAt: approvedAt,
+              deliveryReadyAt: approvedAt,
+            }
+          : {};
 
       const approved = await tx.automationRun.update({
         where: { id },
-        data: { approvedAt: new Date(), approvedById: auth.userId },
+        data: { approvedAt, approvedById: auth.userId, ...delivery },
         select: runSelect,
       });
       return { run: serializeRun(approved) };
@@ -309,6 +403,7 @@ export function registerAutomationRoutes(
         .send(createApiError("forbidden", "Só o autor da reunião pode aprovar a execução."));
     }
     if (outcome.error === 409) return reply.code(409).send(staleRun);
+    if (outcome.error === 503) return reply.code(503).send(webhookUnavailable);
     return outcome;
   });
 }

@@ -1,14 +1,17 @@
 import type { PrismaClient } from "@pauta/database";
 import { createSafeLogger, type SafeLogger } from "@pauta/shared";
 import { Queue, UnrecoverableError, Worker } from "bullmq";
+import { deliverWebhook } from "./deliver-webhook.ts";
 import { processAutomationEvent } from "./process-event.ts";
 
+export { deliverWebhook } from "./deliver-webhook.ts";
 export { processAutomationEvent } from "./process-event.ts";
 
 const QUEUE_NAME = "pauta-automation-events";
 const BATCH_SIZE = 50;
 const REPUBLISH_AFTER_MS = 5 * 60_000;
 const EVENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+type AutomationJob = { eventId?: string; runId?: string };
 
 function redisConnection(redisUrl: string) {
   try {
@@ -44,10 +47,18 @@ export function startAutomationWorker(options: {
   logger?: SafeLogger;
   pollIntervalMs?: number;
   queuePrefix?: string;
+  webhookKey?: Buffer;
+  prepareWebhook?: Parameters<typeof deliverWebhook>[3];
 }): { close(): Promise<void> } {
-  const { prisma, logger = createSafeLogger(), pollIntervalMs = 1_000, queuePrefix } = options;
+  const {
+    prisma,
+    logger = createSafeLogger(),
+    pollIntervalMs = 1_000,
+    queuePrefix,
+    webhookKey,
+  } = options;
   const connection = redisConnection(options.redisUrl);
-  const queue = new Queue<{ eventId: string }>(QUEUE_NAME, {
+  const queue = new Queue<AutomationJob>(QUEUE_NAME, {
     prefix: queuePrefix,
     connection: { ...connection, maxRetriesPerRequest: 1, commandTimeout: 3_000 },
     defaultJobOptions: {
@@ -57,9 +68,23 @@ export function startAutomationWorker(options: {
       removeOnFail: false,
     },
   });
-  const worker = new Worker<{ eventId: string }>(
+  const worker = new Worker<AutomationJob>(
     QUEUE_NAME,
     async (job) => {
+      if (
+        job.name === "webhook.delivery" &&
+        typeof job.data?.runId === "string" &&
+        EVENT_ID_PATTERN.test(job.data.runId)
+      ) {
+        if (webhookKey) {
+          try {
+            await deliverWebhook(prisma, job.data.runId, webhookKey, options.prepareWebhook);
+          } catch {
+            throw new Error("automation_webhook_delivery_failed");
+          }
+        }
+        return;
+      }
       if (
         job.name !== "meeting.processed" ||
         typeof job.data?.eventId !== "string" ||
@@ -120,6 +145,36 @@ export function startAutomationWorker(options: {
       await prisma.automationOutboxEvent.updateMany({
         where: { id: event.id, processedAt: null, nextQueueAt: event.nextQueueAt },
         data: { nextQueueAt: new Date(Date.now() + REPUBLISH_AFTER_MS) },
+      });
+    }
+    if (webhookKey && !stopped) await publishWebhooks();
+  }
+
+  async function publishWebhooks() {
+    const now = new Date();
+    await prisma.automationRun.updateMany({
+      where: {
+        deliveryStatus: "sending",
+        deliveryStartedAt: { lt: new Date(now.getTime() - 60_000) },
+      },
+      data: {
+        deliveryStatus: "uncertain",
+        deliveryCode: "sender_interrupted",
+        deliveryEndedAt: now,
+      },
+    });
+    const runs = await prisma.automationRun.findMany({
+      where: { deliveryStatus: "queued", deliveryNextAt: { lte: now } },
+      orderBy: [{ deliveryNextAt: "asc" }, { id: "asc" }],
+      take: BATCH_SIZE,
+      select: { id: true, deliveryNextAt: true },
+    });
+    for (const run of runs) {
+      if (stopped) break;
+      await queue.add("webhook.delivery", { runId: run.id }, { jobId: `webhook-${run.id}` });
+      await prisma.automationRun.updateMany({
+        where: { id: run.id, deliveryStatus: "queued", deliveryNextAt: run.deliveryNextAt },
+        data: { deliveryNextAt: new Date(Date.now() + REPUBLISH_AFTER_MS) },
       });
     }
   }

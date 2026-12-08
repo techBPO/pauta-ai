@@ -22,10 +22,18 @@ export type {
   WorkspaceRole,
 } from "../dist/generated/prisma/client.ts";
 export { Prisma, PrismaClient } from "../dist/generated/prisma/client.ts";
+export { isCurrentAutomationRun } from "./automation-run.ts";
 export {
   assertDisposableDatabaseUrl,
   type DisposableDatabaseTarget,
 } from "./disposable.ts";
+export {
+  parseWebhookUrl,
+  readWebhookConfig,
+  readWebhookKey,
+  sealWebhookConfig,
+  type WebhookConfig,
+} from "./webhook-config.ts";
 
 export interface DatabaseHandle {
   prisma: PrismaClient;
