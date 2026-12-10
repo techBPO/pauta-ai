@@ -18,3 +18,24 @@ O painel mantém o token em memória e volta ao login quando a sessão expira, a
 - Rode `pnpm --filter @pauta/web dev` e abra `http://127.0.0.1:5173`. Em desenvolvimento, o Vite encaminha `/v1` para a API local.
 - Para gerar os arquivos estáticos, rode `pnpm --filter @pauta/web build`. Sirva `apps/web/dist` na mesma origem HTTPS que encaminha `/v1` para a API Pauta.
 - Rode `pnpm verify` com PostgreSQL e Redis descartáveis. Os testes de interface cobrem login, paginação, logout, expiração sinalizada pela API e respostas fora de ordem na troca de workspace.
+
+## Fatia 2 — Instalador Windows
+
+### Empacotamento para teste local
+
+Em um Windows x64 com Rust MSVC, as ferramentas C++ do Visual Studio e as dependências do monorepo, rode a partir da raiz:
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm --filter @pauta/desktop installer:windows:local
+```
+
+O comando usa o Tauri CLI 2.13.0, recompila o frontend e gera um instalador NSIS para o usuário atual. O artefato fica em `apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. O primeiro empacotamento pode baixar as ferramentas do NSIS. Durante a instalação, o WebView2 pode precisar de rede se o runtime ainda estiver ausente. [Instaladores Windows do Tauri](https://v2.tauri.app/distribute/windows-installer/)
+
+O artefato local é gerado sem assinatura e serve para validação interna. Ele contém o executável do Pauta e a licença. O Whisper local ainda precisa de `whisper-cli.exe` e das DLLs da distribuição CPU x64 na subpasta `whisper` do diretório de dados do Pauta. O usuário pode baixar o modelo no onboarding. Para testar resumos, provisione o Codex App Server no ambiente do usuário.
+
+### Assinatura e entrega do piloto
+
+A proposta para o piloto é usar um certificado de assinatura de código da organização, se disponível, distribuir por um canal interno com acesso controlado e instalar manualmente cada versão aprovada. A confirmação do certificado, do canal e das atualizações está na [issue #8](https://github.com/techBPO/pauta-ai/issues/8).
+
+Após a decisão, configure o Tauri para assinar o executável já preparado para NSIS e o instalador com Authenticode e timestamp RFC 3161 em SHA-256. Verifique ambos com `signtool verify /pa /all /tw` e confira a identidade do publicador. Numa VM limpa, valide instalação, abertura, gravação e transcrição com dados sintéticos, reinstalação com preservação dos dados e desinstalação antes de distribuir. [Assinatura Windows no Tauri](https://v2.tauri.app/distribute/sign/windows/) · [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
