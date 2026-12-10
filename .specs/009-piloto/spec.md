@@ -32,7 +32,7 @@ pnpm --filter @pauta/desktop installer:windows:local
 
 O comando usa o Tauri CLI 2.13.0, recompila o frontend e gera um instalador NSIS para o usuário atual. O artefato fica em `apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. O primeiro empacotamento pode baixar as ferramentas do NSIS. Durante a instalação, o WebView2 pode precisar de rede se o runtime ainda estiver ausente. [Instaladores Windows do Tauri](https://v2.tauri.app/distribute/windows-installer/)
 
-O artefato local é gerado sem assinatura e serve para validação interna. Ele contém o executável do Pauta e a licença. O Whisper local ainda precisa de `whisper-cli.exe` e das DLLs da distribuição CPU x64 na subpasta `whisper` do diretório de dados do Pauta. O usuário pode baixar o modelo no onboarding. Para testar resumos, provisione o Codex App Server no ambiente do usuário.
+O artefato local é gerado sem assinatura e serve para validação interna. O build confere o SHA-256 do Whisper.cpp CPU x64 `b5907` e inclui o CLI, as DLLs necessárias e a licença MIT em `whisper/`. O motor usa o Microsoft Visual C++ Redistributable x64. O usuário pode baixar o modelo no onboarding. Para testar resumos, provisione o Codex App Server no ambiente do usuário. [Release do Whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907)
 
 ### Assinatura e entrega do piloto
 

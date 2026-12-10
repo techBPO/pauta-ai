@@ -8,7 +8,8 @@
     "targets": ["nsis"],
     "useLocalToolsDir": true,
     "resources": {
-      "../../../LICENSE": "LICENSE"
+      "../../../LICENSE": "LICENSE",
+      "../third-party/whisper.cpp-LICENSE": "whisper/LICENSE.txt"
     },
     "windows": {
       "nsis": {

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "vite build",
-    "installer:windows:local": "tauri build --config src-tauri/tauri.pilot-local.conf.json --target x86_64-pc-windows-msvc --ci --no-sign -- --locked",
+    "installer:windows:local": "node scripts/build-windows-local.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
