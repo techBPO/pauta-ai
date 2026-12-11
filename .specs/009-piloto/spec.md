@@ -48,4 +48,18 @@ pnpm --filter @pauta/desktop installer:windows:pilot
 
 O Tauri assina o executável preparado para NSIS e o instalador com Authenticode, SHA-256 e timestamp RFC 3161. O comando só move o candidato para `apps/desktop/src-tauri/target/pilot-releases/` quando o Windows confirma uma assinatura Authenticode válida do certificado indicado, com timestamp, tanto no instalador quanto no executável extraído. O comando imprime o SHA-256 do candidato.
 
-Numa VM limpa, valide instalação, abertura, gravação e transcrição com dados sintéticos, reinstalação com preservação dos dados e desinstalação antes de distribuir. [Assinatura Windows no Tauri](https://v2.tauri.app/distribute/sign/windows/) · [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
+### Ensaio de instalação em Windows limpo
+
+Prepare uma VM Windows x64 descartável com WebView2, Visual C++ Redistributable x64 e a cadeia de confiança do publicador. Copie o instalador assinado e o script `testar-instalador.ps1` para a VM. Use o SHA-256 emitido pelo build e o thumbprint público autorizado. Rode o script na sessão interativa da VM.
+
+```powershell
+.\testar-instalador.ps1 `
+  -Installer 'C:\Piloto\Pauta-setup.exe' `
+  -ExpectedSha256 '<SHA-256 emitido pelo build>' `
+  -PublisherThumbprint '<thumbprint aprovado>' `
+  -RunInDisposableVm
+```
+
+O ensaio verifica a assinatura antes de executar o instalador. Em seguida, confirma o registro da instalação, a presença do Whisper, a assinatura do aplicativo instalado e a abertura da janela com SQLite inicializado. O teste reinstala a mesma versão, compara o arquivo SQLite antes de reabrir o aplicativo e confirma a remoção do executável e do registro após desinstalar. Sem `-RunInDisposableVm`, o script executa apenas a verificação do artefato. [Parâmetros do instalador NSIS](https://nsis.sourceforge.io/Docs/Chapter3.html)
+
+Restaure o snapshot limpo para o ensaio funcional. Abra o Pauta, selecione a transcrição local, baixe o modelo pelo onboarding e grave áudio sintético curto em pt-BR. Confirme que aparecem trechos com timestamps e que a reunião reaparece com os mesmos trechos após fechar o aplicativo, reinstalar a mesma versão e reabri-lo. Registre a versão, o SHA-256 e o resultado das etapas, sem incluir áudio ou transcrições no relatório. [Assinatura Windows no Tauri](https://v2.tauri.app/distribute/sign/windows/) · [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
