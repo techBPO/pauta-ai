@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { finishPilotInstaller, preparePilotSigning } from "./windows-pilot-signing.mjs";
 
 const whisperArchive = {
   url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
@@ -41,8 +42,10 @@ export function stageWhisper(archive, directory) {
   );
 }
 
-async function buildWindowsLocal() {
+async function buildWindowsInstaller(mode) {
   if (process.platform !== "win32") throw new Error("O instalador do Pauta exige Windows.");
+  if (mode !== undefined && mode !== "--pilot") throw new Error("Modo de empacotamento inválido.");
+  const signing = mode === "--pilot" ? preparePilotSigning(process.env) : null;
 
   const response = await fetch(whisperArchive.url, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok) throw new Error(`Falha ao baixar o Whisper b5907 (HTTP ${response.status}).`);
@@ -58,9 +61,14 @@ async function buildWindowsLocal() {
   try {
     const resources = stageWhisper(archive, join(staging, "runtime"));
     const overlay = join(staging, "bundle.json");
-    writeFileSync(overlay, JSON.stringify({ bundle: { resources } }));
+    writeFileSync(
+      overlay,
+      JSON.stringify({ bundle: { resources, ...(signing && { windows: signing.windows }) } }),
+    );
 
     const cli = fileURLToPath(import.meta.resolve("@tauri-apps/cli/tauri.js"));
+    // O candidato assinado usa um target novo para que nenhum artefato anterior possa ser promovido.
+    const cargoTarget = join(staging, "cargo");
     execFileSync(
       process.execPath,
       [
@@ -73,17 +81,35 @@ async function buildWindowsLocal() {
         "--target",
         "x86_64-pc-windows-msvc",
         "--ci",
-        "--no-sign",
+        ...(signing ? [] : ["--no-sign"]),
         "--",
         "--locked",
       ],
-      { cwd: desktop, stdio: "inherit" },
+      {
+        cwd: desktop,
+        stdio: "inherit",
+        env: signing ? { ...process.env, CARGO_TARGET_DIR: cargoTarget } : process.env,
+      },
     );
+    if (signing) {
+      const { destination, sha256 } = finishPilotInstaller(
+        cargoTarget,
+        staging,
+        resolvedTarget,
+        signing,
+      );
+      console.log(`Instalador do piloto verificado: ${destination}\nSHA-256: ${sha256}`);
+    }
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  await buildWindowsLocal();
+  try {
+    await buildWindowsInstaller(process.argv[2]);
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }
