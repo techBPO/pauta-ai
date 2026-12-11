@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { stageWhisper } from "../apps/desktop/scripts/build-windows-local.mjs";
+import { stageWhisper } from "../apps/desktop/scripts/build-windows-installer.mjs";
 
 it("rejeita arquivos diferentes do release fixado antes de extrair o motor", () => {
   const temporary = mkdtempSync(join(tmpdir(), "pauta-whisper-test-"));

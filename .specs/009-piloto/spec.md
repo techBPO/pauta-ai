@@ -38,4 +38,14 @@ O artefato local é gerado sem assinatura e serve para validação interna. O bu
 
 A proposta para o piloto é usar um certificado de assinatura de código da organização, se disponível, distribuir por um canal interno com acesso controlado e instalar manualmente cada versão aprovada. A confirmação do certificado, do canal e das atualizações está na [issue #8](https://github.com/techBPO/pauta-ai/issues/8).
 
-Após a decisão, configure o Tauri para assinar o executável já preparado para NSIS e o instalador com Authenticode e timestamp RFC 3161 em SHA-256. Verifique ambos com `signtool verify /pa /all /tw` e confira a identidade do publicador. Numa VM limpa, valide instalação, abertura, gravação e transcrição com dados sintéticos, reinstalação com preservação dos dados e desinstalação antes de distribuir. [Assinatura Windows no Tauri](https://v2.tauri.app/distribute/sign/windows/) · [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
+Após a decisão, use Windows com o Windows SDK, o 7-Zip e o certificado aprovado disponível em `Cert:\CurrentUser\My`. Configure o thumbprint público e a URL RFC 3161 fornecida pelo provedor, sem credenciais. A variável `PAUTA_WINDOWS_7ZIP` pode indicar o caminho do `7z.exe` se estiver fora de `Program Files\7-Zip`.
+
+```powershell
+$env:PAUTA_WINDOWS_CERT_THUMBPRINT = '<thumbprint aprovado>'
+$env:PAUTA_WINDOWS_TIMESTAMP_URL = '<URL RFC 3161>'
+pnpm --filter @pauta/desktop installer:windows:pilot
+```
+
+O Tauri assina o executável preparado para NSIS e o instalador com Authenticode, SHA-256 e timestamp RFC 3161. O comando só move o candidato para `apps/desktop/src-tauri/target/pilot-releases/` quando o Windows confirma uma assinatura Authenticode válida do certificado indicado, com timestamp, tanto no instalador quanto no executável extraído. O comando imprime o SHA-256 do candidato.
+
+Numa VM limpa, valide instalação, abertura, gravação e transcrição com dados sintéticos, reinstalação com preservação dos dados e desinstalação antes de distribuir. [Assinatura Windows no Tauri](https://v2.tauri.app/distribute/sign/windows/) · [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
